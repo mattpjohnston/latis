@@ -1,10 +1,14 @@
 package scanner
 
 import (
+	"bytes"
+	"regexp"
 	"strings"
 
 	"github.com/odvcencio/gotreesitter"
 )
+
+var rePythonOpenSlice = regexp.MustCompile(`^\s*(\d+)\s*:\s*$`)
 
 type appFlowLowerer struct {
 	*flowFile
@@ -20,7 +24,30 @@ func lowerAppFlow(ext string, data []byte) *flowFile {
 		return nil
 	}
 	l := &appFlowLowerer{flowFile: newFlowFile(), lang: lang, src: src}
+	l.isPython = ext == ".py"
+	if bytes.Contains(bytes.ToLower(src), []byte("latis-exempt")) {
+		l.comments(tree.RootNode())
+	}
 	return l.finish(l.seq(tree.RootNode()))
+}
+
+func (l *appFlowLowerer) comments(root *gotreesitter.Node) {
+	for stack := []*gotreesitter.Node{root}; len(stack) > 0; {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n.Type(l.lang) == "comment" {
+			l.noteExemption(mappedLine(n, nil), n.Text(l.src))
+		}
+		for i := 0; i < n.ChildCount(); i++ {
+			stack = append(stack, n.Child(i))
+		}
+	}
+}
+
+// scoped marks a node whose declarations end with it.
+func scoped(n *flowNode) *flowNode {
+	n.scope = true
+	return n
 }
 
 func (l *appFlowLowerer) field(n *gotreesitter.Node, name string) *gotreesitter.Node {
@@ -77,6 +104,8 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 	switch kind {
 	case "identifier", "this", "shorthand_property_identifier_pattern":
 		return flowNamed(flowName, line, n.Text(l.src))
+	case "import": // await import("module")
+		return flowNamed(flowName, line, "require")
 	case "undefined", "null", "none", "true", "false", "integer", "float", "number":
 		return flowNamed(flowLiteral, line, n.Text(l.src))
 	case "shorthand_property_identifier":
@@ -97,7 +126,11 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 	case "subscript", "subscript_expression":
 		kids := l.named(n)
 		if len(kids) < 2 || kids[len(kids)-1].Type(l.lang) == "slice" {
-			return flowOf(flowSlice, line, l.first(n))
+			from := ""
+			if m := rePythonOpenSlice.FindStringSubmatch(l.text(kids[len(kids)-1])); m != nil {
+				from = m[1]
+			}
+			return flowNamed(flowSlice, line, from, l.first(n))
 		}
 		return flowOf(flowIndex, line, l.node(kids[0]), l.node(kids[len(kids)-1]))
 	case "call", "call_expression", "new_expression":
@@ -136,9 +169,13 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		if len(kids) == 0 {
 			return nil
 		}
-		return flowOf(flowList, line, append(l.all(kids[1:]), l.node(kids[0]))...)
+		return scoped(flowOf(flowList, line, append(l.all(kids[1:]), l.node(kids[0]))...))
 	case "for_in_clause":
-		return flowOf(flowSeq, line, flowOf(flowAssign, line, l.node(l.field(n, "left")), l.node(l.field(n, "right"))))
+		clause := flowOf(flowAssign, line, l.node(l.field(n, "left")), l.node(l.field(n, "right")))
+		clause.local = true
+		return flowOf(flowSeq, line, clause)
+	case "statement_block":
+		return scoped(l.seq(n))
 	case "binary_operator", "binary_expression", "boolean_operator":
 		return l.binary(n, line, l.op(n, "operator"), l.field(n, "left"), l.field(n, "right"))
 	case "comparison_operator":
@@ -343,6 +380,10 @@ func (l *appFlowLowerer) assignment(n *gotreesitter.Node, line int) *flowNode {
 		left, right = l.field(n, "name"), l.field(n, "value")
 	}
 	target, value := l.node(left), l.node(right)
+	parent := n.Parent()
+	local := parent != nil && parent.Type(l.lang) == "lexical_declaration"
+	l.noteRequire(target, value)
+	l.noteOrigin(target, value)
 	if strings.HasPrefix(n.Type(l.lang), "augmented") {
 		value = l.join(line, l.node(left), value)
 	}
@@ -353,10 +394,42 @@ func (l *appFlowLowerer) assignment(n *gotreesitter.Node, line int) *flowNode {
 		out := flowOf(flowSeq, line)
 		for i, t := range target.kids {
 			out.kids = append(out.kids, flowOf(flowAssign, line, t, value.kids[i]))
+			out.kids[i].local = local
 		}
 		return out
 	}
-	return flowOf(flowAssign, line, target, value)
+	out := flowOf(flowAssign, line, target, value)
+	out.local = local
+	return out
+}
+
+// noteRequire treats module-level const sdk = require("module") bindings like imports.
+func (l *appFlowLowerer) noteRequire(target, value *flowNode) {
+	member := ""
+	for value != nil && (value.op == flowPass || value.op == flowMember) {
+		if value.op == flowMember {
+			member = "." + value.name + member
+		}
+		value = value.kids[0]
+	}
+	if target == nil || value == nil || value.op != flowCall || value.kids[0].name != "require" || len(value.kids) < 2 {
+		return
+	}
+	module := value.kids[1].literal()
+	if module == "" || l.current.name != "" {
+		return
+	}
+	switch target.op {
+	case flowName:
+		l.importRef(target.name, module+member)
+	case flowPattern:
+		for _, k := range target.kids {
+			if k.op == flowKeyword {
+				l.importRef(k.kids[0].name, module+member+"."+k.name)
+			}
+		}
+	default:
+	}
 }
 
 func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
@@ -376,7 +449,7 @@ func (l *appFlowLowerer) decorated(n *gotreesitter.Node) *flowNode {
 		if callee.op == flowCall {
 			callee, args = callee.kids[0], callee.kids[1:]
 		}
-		if level := registrationLevel(callee, args); level > def.handler {
+		if level := l.registrationLevel(callee, args); level > def.handler {
 			def.handler = level
 			def.tool = registeredToolName(args)
 		}
@@ -457,17 +530,17 @@ func (l *appFlowLowerer) ifNode(n *gotreesitter.Node, line int) *flowNode {
 }
 
 func (l *appFlowLowerer) loop(n *gotreesitter.Node, line int) *flowNode {
-	body := flowOf(flowSeq, line)
 	iterated := l.field(n, "right")
-	if left := l.field(n, "left"); left != nil {
-		body.kids = append(body.kids, flowOf(flowAssign, line, l.node(left), l.node(iterated)))
-	} else {
+	if iterated == nil {
 		iterated = l.field(n, "condition")
 	}
-	if b := l.node(l.field(n, "body")); b != nil {
-		body.kids = append(body.kids, b)
+	loop := flowOf(flowLoop, line, l.node(iterated), l.node(l.field(n, "body")))
+	if left := l.field(n, "left"); left != nil {
+		loop.kids = append(loop.kids, l.node(left))
+		kind := l.text(l.field(n, "kind"))
+		loop.local = kind == "const" || kind == "let"
 	}
-	return flowOf(flowSeq, line, l.node(l.field(n, "initializer")), flowOf(flowLoop, line, l.node(iterated), body))
+	return scoped(flowOf(flowSeq, line, l.node(l.field(n, "initializer")), loop))
 }
 
 func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
@@ -475,8 +548,12 @@ func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
 	var after *flowNode
 	for _, c := range l.named(n) {
 		switch c.Type(l.lang) {
-		case "except_clause", "catch_clause":
+		case "except_clause":
 			out.kids = append(out.kids, l.seq(c))
+		case "catch_clause":
+			caught := flowOf(flowAssign, line, l.node(l.field(c, "parameter")), nil)
+			caught.local = true
+			out.kids = append(out.kids, scoped(flowOf(flowSeq, line, caught, l.node(l.field(c, "body")))))
 		case "finally_clause", "else_clause":
 			after = flowOf(flowSeq, line, after, l.seq(c))
 		}
@@ -518,7 +595,9 @@ func (l *appFlowLowerer) switchNode(n *gotreesitter.Node, line int) *flowNode {
 				stmts = append(stmts, k)
 			}
 		}
-		out.kids = append(out.kids, flowOf(flowCase, line, append([]*flowNode{flowOf(flowSeq, line, stmts...)}, conds...)...))
+		block := flowOf(flowSeq, line, stmts...)
+		block.scope = !l.isPython
+		out.kids = append(out.kids, flowOf(flowCase, line, append([]*flowNode{block}, conds...)...))
 	}
 	return out
 }

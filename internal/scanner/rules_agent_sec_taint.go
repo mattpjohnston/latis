@@ -3,10 +3,10 @@ package scanner
 import (
 	"bytes"
 	"fmt"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -27,18 +27,6 @@ const (
 	hazardAll  = hazardCommand | hazardURL | hazardPath
 )
 
-type flowTrait uint8
-
-const (
-	traitExact     flowTrait = 1 << iota // the source itself, so an allowlist match vouches for it
-	traitContainer                       // decoded argument map whose members are separate sources
-	traitHost                            // host component of a URL
-	traitResolved                        // lexically normalized path
-	traitRelative                        // output of filepath.Rel, path.relative, or commonpath
-	traitSeparator                       // ends in a path separator
-	traitPath                            // pathlib.Path instance
-)
-
 const (
 	maxFlowSources     = 8
 	maxFlowSourceDepth = 6
@@ -49,18 +37,6 @@ const (
 type flowFact struct {
 	src    int
 	hazard flowHazard
-}
-
-// flowVal is an immutable abstract value; nil means clean and uninteresting.
-type flowVal struct {
-	srcs   []int
-	hazard flowHazard
-	traits flowTrait
-	ref    string     // canonical import path of a module, function, or client
-	lit    string     // constant string
-	leak   string     // secret environment variable carried by the value
-	vouch  []flowFact // facts that hold once this value is true (or a nil Go error)
-	deny   bool       // vouch holds when the value is false instead, as for isPrivateIP
 }
 
 type flowSource struct {
@@ -83,11 +59,32 @@ type flowUndo struct {
 	live flowHazard
 }
 
+// flowPending is a joined path or built request whose use may lie outside the handler.
+type flowPending struct {
+	rule   model.RuleID
+	node   *flowNode
+	val    *flowVal
+	hazard flowHazard
+}
+
+type flowHit struct {
+	rule model.RuleID
+	src  int
+}
+
 type flowHandler struct {
-	name  string
-	rpc   bool
-	joins []*flowNode
-	hit   map[int]bool // sources already reported for a filesystem sink
+	name     string
+	rpc      bool
+	pending  []flowPending
+	hit      map[flowHit]bool   // sources already reported per rule
+	confined map[*flowNode]bool // path joins consumed by a rooted filesystem or a longer join
+}
+
+// flowScope records the bindings that declarations in one lexical block shadow.
+type flowScope struct {
+	outer    *flowScope
+	shadowed []flowUndo
+	names    map[string]bool
 }
 
 // flowEngine interprets each lowered node once, so cost stays linear in file size.
@@ -96,6 +93,7 @@ type flowEngine struct {
 	file      *flowFile
 	env       map[string]*flowVal
 	journal   []flowUndo
+	scope     *flowScope
 	sources   []flowSource
 	interned  map[flowSourceKey]int
 	handlers  int // handlers entered so far; keeps equal parameter names distinct
@@ -118,11 +116,15 @@ var (
 	reFlowPredicate     = regexp.MustCompile("(?i)^(?:is|has|can|within|inside|path_?(?:is|allowed|within|inside|safe))")
 	reFlowAccessor      = regexp.MustCompile("(?i)^(?:get|require|optional|param|arg|pop|value|string$|lookup)")
 	reFlowResultWrapper = regexp.MustCompile("(?i)result|content|response|message|text|errorf")
+	reFlowRequestVerb   = regexp.MustCompile("(?i)^(?:fetch|get|send|post|put|request|download|load|read)")
+	reFlowTransmit      = regexp.MustCompile("(?i)^(?:do|send|fetch|execute|roundtrip|urlopen|dispatch)$")
+	reFlowURLName       = regexp.MustCompile("(?i)(?:url|uri|href|link|endpoint|webhook)$")
+	reFlowURLType       = regexp.MustCompile(`^(?:\*?url\.URL|(?:\w+\.)*(?:URL|(?:Any|AnyHttp|Http)Url))$`)
 	reFlowLogger        = regexp.MustCompile("(?i)^_?(?:console|logging|logger|log|slog)$")
 
 	// flowTransparent lists callees whose result still carries their arguments. Any other free
 	// function is assumed to validate or fetch, which keeps findings precise at the cost of recall.
-	flowTransparent = flowSet("str string bytes bytearray buffer dict list tuple set sorted path purepath posixpath url request fspath " +
+	flowTransparent = flowSet("str string bytes bytearray buffer dict list tuple set sorted path purepath posixpath url fspath " +
 		"loads parse safeparse parseasync model_validate validate_python unmarshal decode unquote decodeuri decodeuricomponent from assign entries values " +
 		"abs abspath realpath normpath normalize expanduser expandvars clean evalsymlinks fromslash toslash resolve join joinpath " +
 		"trimspace trim trimprefix trimsuffix trimleft trimright tolower toupper replace replaceall split fields " +
@@ -133,10 +135,18 @@ var (
 	flowDecoder    = flowSet("loads parse safeparse parseasync model_validate validate_python unmarshal decode dict list assign parsestring parseargument newreader newdecoder newbuffer newbufferstring readall append")
 	flowNormalizer = flowSet("abs abspath realpath normpath normalize clean evalsymlinks resolve join")
 	flowLeakMethod = flowSet("copy items values tostring strip trim encode decode replace join format")
+	flowURLParsers = flowSet("url urlparse urlsplit parserequesturi")
 	flowPathMethod = flowSet("open read_text read_bytes write_text write_bytes unlink iterdir mkdir rmdir touch")
-	flowClients    = map[string]string{
+	// flowClients maps constructors to the canonical name whose methods act on the result.
+	flowClients = map[string]string{
+		"os.OpenRoot": "os.Root", "os.Root.OpenRoot": "os.Root", "os.Root.FS": "os.Root",
 		"httpx.AsyncClient": "httpx", "httpx.Client": "httpx", "requests.Session": "requests", "requests.session": "requests",
 		"aiohttp.ClientSession": "aiohttp", "axios.create": "axios", "net/http.Client": "net/http.DefaultClient",
+	}
+	// flowRequests maps request constructors to the position of their URL.
+	flowRequests = map[string]int{
+		"net/http.NewRequest": 1, "net/http.NewRequestWithContext": 2, "requests.Request": 1, "httpx.Request": 1,
+		"urllib.request.Request": 0, "Request": 0, "undici.Request": 0, "node-fetch.Request": 0,
 	}
 )
 
@@ -168,7 +178,7 @@ func scanAgentToolSource(relPath string, data []byte, lines []string, pol policy
 		return
 	}
 	e := &flowEngine{
-		em:       &agentSecEmitter{fp: fp, relPath: relPath, exempts: newFileExemptionCache(lines)},
+		em:       &agentSecEmitter{fp: fp, relPath: relPath, exempts: newFileExemptionCache(file.exemptions(len(lines)))},
 		file:     file,
 		env:      file.imports,
 		interned: map[flowSourceKey]int{},
@@ -183,6 +193,30 @@ func (e *flowEngine) set(name string, v *flowVal) {
 	old, had := e.env[name]
 	e.journal = append(e.journal, flowUndo{name: name, val: old, had: had, src: -1})
 	e.env[name] = v
+}
+
+// declare binds a name for the rest of the current block only.
+func (e *flowEngine) declare(name string, v *flowVal) {
+	if s := e.scope; s != nil && !s.names[name] {
+		old, had := e.env[name]
+		s.shadowed = append(s.shadowed, flowUndo{name: name, val: old, had: had})
+		if s.names == nil {
+			s.names = map[string]bool{}
+		}
+		s.names[name] = true
+	}
+	e.set(name, v)
+}
+
+// leaveScope restores the bindings the innermost block shadowed.
+func (e *flowEngine) leaveScope() {
+	for _, u := range slices.Backward(e.scope.shadowed) {
+		e.set(u.name, u.val)
+		if !u.had {
+			delete(e.env, u.name) // a global again, as before the block
+		}
+	}
+	e.scope = e.scope.outer
 }
 
 func (e *flowEngine) apply(facts []flowFact) {
@@ -200,6 +234,7 @@ func (e *flowEngine) leave(mark int, merge bool) {
 	type change struct {
 		name     string
 		val, old *flowVal
+		has, had bool
 	}
 	var changes []change
 	index := map[string]int{}
@@ -213,9 +248,10 @@ func (e *flowEngine) leave(mark int, merge bool) {
 		if !ok {
 			at = len(changes)
 			index[u.name] = at
-			changes = append(changes, change{name: u.name, val: e.env[u.name]})
+			val, has := e.env[u.name]
+			changes = append(changes, change{name: u.name, val: val, has: has})
 		}
-		changes[at].old = u.val
+		changes[at].old, changes[at].had = u.val, u.had
 		if u.had {
 			e.env[u.name] = u.val
 		} else {
@@ -225,7 +261,9 @@ func (e *flowEngine) leave(mark int, merge bool) {
 	e.journal = e.journal[:mark]
 	if merge {
 		for _, c := range changes {
-			e.set(c.name, joinFlowVals(c.old, c.val))
+			if c.has && (c.val != c.old || !c.had) {
+				e.set(c.name, mergeFlowVals(c.old, c.val))
+			}
 		}
 	}
 }
@@ -235,85 +273,6 @@ func (e *flowEngine) branch(body *flowNode, facts []flowFact) {
 	e.apply(facts)
 	e.eval(body)
 	e.leave(mark, !body.terminates())
-}
-
-func joinFlowVals(a, b *flowVal) *flowVal {
-	if a == nil || a == b {
-		return b
-	}
-	if b == nil {
-		return a
-	}
-	out := &flowVal{srcs: slices.Clone(a.srcs), hazard: a.hazard | b.hazard, ref: a.ref, leak: a.leak, vouch: a.vouch}
-	for _, s := range b.srcs {
-		if len(out.srcs) < maxFlowSources && !slices.Contains(out.srcs, s) {
-			out.srcs = append(out.srcs, s)
-		}
-	}
-	switch {
-	case len(a.srcs) == 0:
-		out.traits = b.traits
-	case len(b.srcs) == 0:
-		out.traits = a.traits
-	default:
-		out.traits = a.traits & b.traits
-	}
-	out.traits |= (a.traits | b.traits) & traitSeparator
-	if a.ref != b.ref {
-		out.ref = ""
-	}
-	if a.lit == b.lit {
-		out.lit = a.lit
-	}
-	if out.leak == "" {
-		out.leak = b.leak
-	}
-	if out.deny = a.deny; a.deny != b.deny || !slices.Equal(a.vouch, b.vouch) {
-		out.vouch = nil
-	}
-	return out
-}
-
-func (v *flowVal) with(hazard flowHazard, set, unset flowTrait) *flowVal {
-	if v == nil {
-		return nil
-	}
-	out := *v
-	out.hazard &= hazard
-	out.traits = out.traits&^unset | set
-	out.lit, out.ref = "", ""
-	return &out
-}
-
-func (v *flowVal) facts(hazard flowHazard) []flowFact {
-	if v == nil {
-		return nil
-	}
-	out := make([]flowFact, 0, len(v.srcs))
-	for _, s := range v.srcs {
-		out = append(out, flowFact{src: s, hazard: hazard})
-	}
-	return out
-}
-
-func (v *flowVal) has(t flowTrait) bool { return v != nil && v.traits&t != 0 }
-
-func (v *flowVal) refName() string {
-	if v == nil {
-		return ""
-	}
-	return v.ref
-}
-
-func (v *flowVal) leaked() string {
-	switch {
-	case v == nil:
-		return ""
-	case v.ref == "process.env" || v.ref == "os.environ":
-		return fullEnvironment
-	default:
-		return v.leak
-	}
 }
 
 func (e *flowEngine) source(parent int, name string) *flowVal {
@@ -367,7 +326,13 @@ func (e *flowEngine) eval(n *flowNode) *flowVal {
 	if n == nil {
 		return nil
 	}
+	if n.scope {
+		e.scope = &flowScope{outer: e.scope}
+	}
 	n.val = e.evalNode(n)
+	if n.scope {
+		e.leaveScope()
+	}
 	return n.val
 }
 
@@ -391,23 +356,32 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		}
 		return &flowVal{ref: n.name}
 	case flowStr:
-		v := &flowVal{lit: n.name}
-		if strings.HasSuffix(n.name, "/") || strings.HasSuffix(n.name, "\\") {
-			v.traits = traitSeparator
+		return &flowVal{lit: n.name, traits: literalTraits(n.name)}
+	case flowLiteral:
+		switch n.name {
+		case "true", "True":
+			return &flowVal{traits: traitTrue}
+		case "false", "False":
+			return &flowVal{traits: traitFalse}
 		}
-		return v
 	case flowMember, flowIndex:
 		return e.member(n)
 	case flowPass, flowAddress:
 		return e.eval(n.kids[0])
 	case flowSlice:
-		return e.eval(n.kids[0]).with(hazardAll, 0, traitExact|traitContainer|traitRelative)
-	case flowKeyword, flowSplat, flowList:
-		out := e.evalKids(n).with(hazardAll, 0, traitExact|traitContainer|traitRelative)
-		if isAuthOption(n) && out.leaked() != fullEnvironment && out != nil {
-			out.leak = "" // requestLeak inspects credentials in auth options itself
+		v := e.eval(n.kids[0])
+		if from, err := strconv.Atoi(n.name); err == nil && v != nil && v.items != nil {
+			return v.tail(from)
 		}
-		return out
+		return v.with(hazardAll, 0, traitExact|traitContainer|traitRelative|traitObject)
+	case flowKeyword, flowSplat:
+		return e.evalKids(n).with(hazardAll, 0, traitExact|traitContainer|traitRelative|traitObject)
+	case flowList:
+		v := e.evalKids(n)
+		if n.scope { // the kids of a comprehension are clauses, not elements
+			return v.with(hazardAll, 0, traitExact|traitContainer|traitRelative|traitObject)
+		}
+		return v.withItems(flowItems(n.kids))
 	case flowPathDivide:
 		left, right := e.eval(n.kids[0]), e.eval(n.kids[1])
 		return joinFlowVals(left, right).with(hazardAll, traitPath, traitExact|traitContainer|traitResolved|traitRelative)
@@ -421,7 +395,7 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		for i, k := range n.kids[1:] {
 			mark := len(e.journal)
 			e.apply(e.facts(n.kids[0], i == 0))
-			out = joinFlowVals(out, e.eval(k))
+			out = mergeFlowVals(out, e.eval(k))
 			e.leave(mark, true)
 		}
 		return out
@@ -445,6 +419,15 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 	case flowLoop:
 		iter := e.eval(n.kids[0])
 		mark := len(e.journal)
+		if element := iter; len(n.kids) > 2 {
+			if iter != nil && iter.items != nil {
+				element = iter.withItems(nil)
+			}
+			e.bind(n.kids[2], element, n.local)
+			for _, index := range n.kids[3:] {
+				e.bind(index, nil, n.local)
+			}
+		}
 		e.eval(n.kids[1])
 		var checked []flowFact
 		if iter != nil {
@@ -493,7 +476,7 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		e.apply(e.facts(n.kids[0], true))
 	case flowSeq, flowExit:
 		e.sequence(n)
-	case flowNot, flowEq, flowIn, flowOther, flowLiteral, flowPattern, flowCase:
+	case flowNot, flowEq, flowIn, flowOther, flowPattern, flowCase:
 		e.evalKids(n)
 	}
 	return nil
@@ -503,7 +486,7 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 func (e *flowEngine) sequence(n *flowNode) {
 	for _, k := range n.kids {
 		if k != nil && k.op == flowFunc && k.name != "" {
-			e.set(k.name, &flowVal{})
+			e.bind(flowNamed(flowName, k.line, k.name), &flowVal{}, n.scope)
 		}
 	}
 	for _, deferred := range []bool{false, true} {
@@ -526,7 +509,7 @@ func (e *flowEngine) shortCircuit(n *flowNode) *flowVal {
 	mark := len(e.journal)
 	var out *flowVal
 	for _, k := range slices.Backward(operands) {
-		out = joinFlowVals(out, e.eval(k))
+		out = mergeFlowVals(out, e.eval(k))
 		e.apply(e.facts(k, n.op == flowAnd))
 	}
 	e.leave(mark, true)
@@ -542,21 +525,26 @@ func (e *flowEngine) function(fn *flowNode, element *flowVal) {
 		if name == "" {
 			name = fn.name
 		}
-		e.handler = &flowHandler{name: name, rpc: fn.rpc, hit: map[int]bool{}}
+		e.handler = &flowHandler{name: name, rpc: fn.rpc, hit: map[flowHit]bool{}, confined: map[*flowNode]bool{}}
 		e.handlers++
 	}
 	for i, p := range fn.params {
 		v := &flowVal{}
-		if isHandler && !p.injected() {
-			v = e.source(-1, p.target.name)
-		} else if i == 0 && element != nil && len(element.srcs) > 0 {
+		switch {
+		case p.typ == "*os.Root":
+			v.ref = "os.Root"
+		case isHandler && !e.file.injected(p, i):
+			if v = e.source(-1, p.target.name); reFlowURLType.MatchString(p.typ) {
+				v.traits |= traitURL
+			}
+		case i == 0 && element != nil && len(element.srcs) > 0:
 			v = element
 		}
-		e.bind(p.target, v)
+		e.bind(p.target, v, false)
 	}
 	e.eval(fn.body)
 	if isHandler {
-		e.flushJoins()
+		e.flushPending()
 	}
 	e.leave(mark, false)
 	e.handler, e.returning = outer, returning
@@ -570,42 +558,75 @@ func (e *flowEngine) assign(n *flowNode) *flowVal {
 		if i > 0 && v != nil {
 			bound = &flowVal{vouch: v.vouch} // trailing Go results are errors or ok flags
 		}
-		e.bind(target, bound)
-	}
-	if value := n.kids[last]; value.op == flowList && n.kids[0].op == flowName {
-		// Track object fields apart so guarding one does not vouch for its siblings.
-		for _, field := range value.kids {
-			if field.op == flowKeyword {
-				e.set(n.kids[0].name+"."+field.name, field.kids[0].val)
-			}
-		}
+		e.bind(target, bound, n.local)
 	}
 	return v
 }
 
-func (e *flowEngine) bind(target *flowNode, v *flowVal) {
+func (e *flowEngine) bind(target *flowNode, v *flowVal, local bool) {
 	if target == nil {
 		return
 	}
 	switch target.op {
 	case flowName:
-		e.set(target.name, v)
-	case flowMember:
-		if key, ok := target.dotted(); ok {
-			e.set(key, v)
+		if local {
+			e.declare(target.name, v)
+		} else {
+			e.set(target.name, v)
 		}
-	case flowIndex:
-		if base := target.kids[0]; base.op == flowName && v != nil {
-			e.set(base.name, joinFlowVals(e.env[base.name], v.with(hazardAll, 0, traitExact|traitContainer)))
-		}
+	case flowMember, flowIndex:
+		e.bindField(target, v)
 	case flowKeyword:
-		e.bind(target.kids[0], e.access(v, target.name))
-	case flowPattern, flowPass, flowSplat, flowAddress:
+		e.bind(target.kids[0], e.access(v, target.name), local)
+	case flowPattern:
+		positional := v != nil && v.items != nil && !slices.ContainsFunc(target.kids, func(k *flowNode) bool { return k.op == flowKeyword })
+		for i, k := range target.kids {
+			part := v
+			if positional && k.op == flowSplat {
+				part = v.tail(i)
+			} else if element, ok := v.element(strconv.Itoa(i)); ok && positional {
+				part = element
+			}
+			e.bind(k, part, local)
+		}
+	case flowPass, flowSplat, flowAddress:
 		for _, k := range target.kids {
-			e.bind(k, v)
+			e.bind(k, v, local)
 		}
 	default:
 	}
+}
+
+// bindField updates one member of a named object. Fields stay apart from each other, so guarding or
+// replacing one does not vouch for its siblings.
+func (e *flowEngine) bindField(target *flowNode, v *flowVal) {
+	base := target.kids[0]
+	if base.op != flowName {
+		return
+	}
+	old, bound := e.env[base.name]
+	if !bound {
+		old = &flowVal{ref: base.name}
+	}
+	out := &flowVal{}
+	if old != nil {
+		*out = *old
+	}
+	self := base.name == "self" || base.name == "this" || e.file.isGo
+	if target.op == flowIndex && v != nil {
+		*out = *joinFlowVals(out, v.with(hazardAll, 0, traitExact|traitContainer|traitObject))
+	} else if leak := v.leaked(); leak != "" && !self {
+		out.leak = leak
+	}
+	if old != nil {
+		out.items = slices.Clone(old.items)
+	}
+	if key := target.key(); key != "" {
+		out.items = addFlowItem(out.items, key, v)
+	} else if out.items != nil {
+		out.items = replaceFlowElement(out.items, target.kids[1].name, v)
+	}
+	e.set(base.name, out)
 }
 
 func (e *flowEngine) member(n *flowNode) *flowVal {
@@ -622,38 +643,52 @@ func (e *flowEngine) member(n *flowNode) *flowVal {
 					return &flowVal{vouch: idx.membership()}
 				}
 			}
-			return base.with(hazardAll, 0, traitExact|traitContainer)
-		}
-	}
-	if dotted, ok := n.dotted(); ok {
-		if v, bound := e.env[dotted]; bound {
-			return v
+			if v, ok := base.element(n.kids[1].name); ok && n.kids[1].op == flowLiteral {
+				return v
+			}
+			return base.with(hazardAll, 0, traitExact|traitContainer|traitObject)
 		}
 	}
 	return e.access(base, key)
 }
 
 func (e *flowEngine) access(base *flowVal, key string) *flowVal {
+	if v, ok := base.field(key); ok {
+		return v
+	}
 	switch {
 	case base == nil || len(base.srcs) == 0:
 		switch {
 		case e.handler != nil && e.handler.rpc && isRPCPayloadKey(key):
 			return e.source(-1, key)
+		case e.file.rooted[key]:
+			return &flowVal{ref: "os.Root"}
 		case base.leaked() == fullEnvironment && base.leak == "":
 			return envVarValue(key)
 		case base.refName() != "" && len(base.ref) < 256:
 			return &flowVal{ref: canonicalFlowRef(base.ref + "." + key)}
 		}
 		return nil
-	case isHostComponent(key):
-		return base.with(hazardAll, traitHost, traitExact|traitContainer)
+	case isHostComponent(key) && e.isURL(base):
+		return base.with(hazardAll, traitHost, traitExact|traitContainer|traitObject)
+	case base.has(traitRequest) && strings.EqualFold(key, "url"):
+		return base.with(hazardAll, traitURL, traitRequest)
 	case base.has(traitContainer) && len(base.srcs) == 1:
 		v := e.source(base.srcs[0], key)
 		v.hazard = base.hazard
 		return v
 	default:
-		return base.with(hazardAll, 0, traitExact|traitResolved|traitRelative)
+		return base.with(hazardAll, 0, traitExact|traitResolved|traitRelative|traitObject)
 	}
+}
+
+// isURL reports whether a host member of v is a component of the URL v holds, rather than a separate
+// caller-supplied field that happens to be called host.
+func (e *flowEngine) isURL(v *flowVal) bool {
+	if v.has(traitObject) {
+		return true
+	}
+	return v.has(traitContainer) && len(v.srcs) == 1 && reFlowURLName.MatchString(e.sources[v.srcs[0]].name)
 }
 
 func isRPCPayloadKey(key string) bool {
@@ -670,9 +705,7 @@ func isHostComponent(key string) bool {
 }
 
 func envVarValue(name string) *flowVal {
-	upper := strings.ToUpper(name)
-	awsConfig := strings.HasSuffix(upper, "REGION") || strings.HasSuffix(upper, "PROFILE") || strings.HasSuffix(upper, "OUTPUT")
-	if isSecretKeyName(name) || (strings.HasPrefix(upper, "AWS_") && !awsConfig) {
+	if isSecretKeyName(name) || name == "AWS_ACCESS_KEY_ID" || name == "AWS_BEARER_TOKEN_BEDROCK" {
 		return &flowVal{leak: name}
 	}
 	return nil
@@ -711,9 +744,16 @@ func (e *flowEngine) concat(n *flowNode) *flowVal {
 		if len(prefix) > maxAppConstStrLen {
 			break
 		}
-		cleanBase = cleanBase || (i == 0 && lit == "")
+		cleanBase = cleanBase || (lit == "" && (i == 0 || strings.HasSuffix(prefix, "://")))
 	}
-	out = out.with(hazard, 0, traitExact|traitContainer|traitResolved|traitRelative|traitSeparator)
+	if slices.ContainsFunc(n.kids, func(k *flowNode) bool { return k.val != nil && k.val.items != nil && k.op != flowStr }) {
+		items := []flowItem{}
+		for _, k := range n.kids {
+			items = spreadFlowItems(items, k.val)
+		}
+		return out.withItems(items)
+	}
+	out = out.with(hazard, 0, traitExact|traitContainer|traitResolved|traitRelative|traitSeparator|traitObject)
 	if n.kids[len(n.kids)-1].endsInSeparator() {
 		out.traits |= traitSeparator
 	}
@@ -726,8 +766,8 @@ func (e *flowEngine) call(n *flowNode) *flowVal {
 	ref := ""
 	if callee.op == flowMember {
 		recv = e.eval(callee.kids[0])
-		if dotted, ok := callee.dotted(); ok && e.env[dotted] != nil {
-			ref = e.env[dotted].ref
+		if field, ok := recv.field(callee.name); ok {
+			ref = field.refName()
 		} else if base := recv.refName(); base != "" {
 			ref = canonicalFlowRef(base + "." + callee.name)
 		}
@@ -768,6 +808,15 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 	if client := flowClients[ref]; client != "" {
 		return &flowVal{ref: client}
 	}
+	if rule, _ := flowSinkFor(ref); rule == policy.RuleAgentSecToolSSRF {
+		return nil // a response, not the request
+	}
+	if at, ok := flowRequests[ref]; ok {
+		items := flowItems(args)
+		out := flowItemArg(items, at, "url").withItems(items)
+		out.traits |= traitRequest
+		return out
+	}
 
 	var in *flowVal // union of arguments
 	for _, a := range args {
@@ -775,8 +824,14 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 			in = joinFlowVals(in, a.val)
 		}
 	}
+	if items, ok := e.listResult(n, ref, recv, args); ok {
+		if items == nil {
+			return nil
+		}
+		return joinFlowVals(recv, in).withItems(items)
+	}
 	leak := ""
-	if flowTransparent[lower] || reFlowResultWrapper.MatchString(name) {
+	if flowTransparent[lower] || (reFlowResultWrapper.MatchString(name) && !reFlowRequestVerb.MatchString(name)) {
 		for _, a := range args {
 			if l := a.val.leaked(); l != "" && leak == "" {
 				leak = l
@@ -815,13 +870,16 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 		out = in.with(hazardAll&^hazardPath, 0, traitExact|traitContainer)
 	case recv != nil && len(recv.srcs) > 0:
 		out = e.methodResult(n, recv, in, args)
-	case flowTransparent[lower] || slices.ContainsFunc(args, func(a *flowNode) bool { return a.op == flowSplat }):
+	case flowTransparent[lower] || (!e.file.isGo && slices.ContainsFunc(args, func(a *flowNode) bool { return a.op == flowSplat })):
 		out = e.transparentResult(ref, lower, in, first)
+	}
+	if out != nil && isPathJoin(ref) {
+		out.join = n
 	}
 	if strings.Contains(lower, "unmarshal") || strings.Contains(lower, "decode") || strings.Contains(lower, "bind") {
 		for _, a := range args {
 			if decoded := joinFlowVals(recv, in); a.op == flowAddress && decoded != nil {
-				e.bind(a, decoded.with(hazardAll, traitContainer, traitExact))
+				e.bind(a, decoded.with(hazardAll, traitContainer, traitExact), false)
 			}
 		}
 	}
@@ -829,6 +887,55 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 		return joinFlowVals(out, &flowVal{leak: leak})
 	}
 	return out
+}
+
+// listResult models calls that build or extend a list, so an argument vector assembled in steps keeps
+// its element positions.
+func (e *flowEngine) listResult(n *flowNode, ref string, recv *flowVal, args []*flowNode) ([]flowItem, bool) {
+	callee := n.kids[0]
+	known := recv != nil && recv.items != nil && callee.op == flowMember
+	switch lower := strings.ToLower(callee.name); {
+	case ref == "append" && e.file.isGo && len(args) > 0:
+		first := args[0].val
+		if first == nil {
+			return flowItems(args[1:]), true
+		}
+		if first.items == nil {
+			return nil, false
+		}
+		items := slices.Clone(first.items)
+		for _, it := range flowItems(args[1:]) {
+			items = addFlowItem(items, "", it.val)
+		}
+		return items, true
+	case known && !e.file.isGo && (lower == "append" || lower == "push" || lower == "extend"):
+		items, list := slices.Clone(recv.items), recv
+		added := flowItems(args)
+		if lower == "extend" && len(args) == 1 {
+			added = spreadFlowItems(nil, args[0].val)
+		}
+		for _, it := range added {
+			list = joinFlowVals(list, it.val)
+			items = addFlowItem(items, it.name, it.val)
+		}
+		e.bind(callee.kids[0], list.withItems(items), false)
+		return nil, true
+	case known && lower == "concat":
+		items := slices.Clone(recv.items)
+		for _, a := range args {
+			items = spreadFlowItems(items, a.val)
+		}
+		return items, true
+	case known && (lower == "copy" || (lower == "slice" && len(args) == 0)):
+		return slices.Clone(recv.items), true
+	case known && lower == "slice" && len(args) == 1 && args[0].op == flowLiteral:
+		if from, err := strconv.Atoi(args[0].name); err == nil && from >= 0 {
+			return recv.tail(from).items, true
+		}
+	case len(args) == 1 && args[0].val != nil && args[0].val.items != nil && (ref == "list" || ref == "tuple" || ref == "dict" || ref == "slices.Clone"):
+		return slices.Clone(args[0].val.items), true
+	}
+	return nil, false
 }
 
 func (e *flowEngine) methodResult(n *flowNode, recv, in *flowVal, args []*flowNode) *flowVal {
@@ -839,12 +946,14 @@ func (e *flowEngine) methodResult(n *flowNode, recv, in *flowVal, args []*flowNo
 		return e.access(recv, args[0].literal())
 	case isHostComponent(name):
 		return e.access(recv, name)
+	case recv.has(traitRequest) && (name == "WithContext" || name == "Clone" || lower == "copy" || lower == "prepare"):
+		return recv
 	case len(args) == 0 && reFlowAccessor.MatchString(name), flowIdentity[lower]:
 		return recv.with(hazardAll, 0, 0)
 	case flowNormalizer[lower]:
 		return joinFlowVals(recv, in).with(hazardAll, traitResolved, traitExact)
 	default:
-		return joinFlowVals(recv, in).with(hazardAll, 0, traitExact|traitContainer|traitResolved|traitRelative)
+		return joinFlowVals(recv, in).with(hazardAll, 0, traitExact|traitContainer|traitResolved|traitRelative|traitRequest)
 	}
 }
 
@@ -855,15 +964,18 @@ func (e *flowEngine) transparentResult(ref, lower string, in, first *flowVal) *f
 	if lower == "promisify" {
 		return in
 	}
-	out := in.with(hazardAll, 0, traitRelative|traitSeparator)
+	out := in.with(hazardAll, 0, traitRelative|traitSeparator|traitRequest)
 	if !flowIdentity[lower] {
-		out.traits &^= traitExact
+		out.traits &^= traitExact | traitURL
 		if !flowDecoder[lower] {
 			out.traits &^= traitContainer
 		}
 	}
 	if flowNormalizer[lower] && lower != "join" {
 		out.traits |= traitResolved
+	}
+	if flowURLParsers[lower] || ref == "net/url.Parse" || ref == "url.parse" || ref == "URL.parse" {
+		out.traits |= traitURL
 	}
 	switch lower {
 	case "rel", "relative", "relpath", "commonpath":
@@ -873,7 +985,7 @@ func (e *flowEngine) transparentResult(ref, lower string, in, first *flowVal) *f
 	case "join":
 		// Go and Node joins normalize and keep an absolute argument below the base. Python's does
 		// neither, and any other join is string assembly.
-		if ref == "path.join" || ref == "path.Join" || ref == "path/filepath.Join" {
+		if ref != "os.path.join" && isPathJoin(ref) {
 			out.traits |= traitResolved
 			if e.live(first, hazardPath) < 0 {
 				out.hazard &^= hazardAbsolute
@@ -1101,35 +1213,70 @@ func (e *flowEngine) checkSinks(n *flowNode, ref string, recv *flowVal, args []*
 			}
 		}
 	}
+	if strings.HasPrefix(ref, "os.Root.") || ref == "os.OpenInRoot" || (strings.HasPrefix(ref, "io/fs.") && len(args) > 0 && args[0].val.refName() == "os.Root") {
+		e.confineJoins(args)
+		return
+	}
 	if recv.has(traitPath) && flowPathMethod[name] {
 		e.reportFlow(policy.RuleAgentSecToolPathTraversal, n, name, recv, hazardPath)
 		return
 	}
-	if script := shellScriptArg(ref, args); script != nil {
-		e.reportFlow(policy.RuleAgentSecToolCommandTaint, n, ref, script.val, hazardCommand)
+	items := flowItems(args)
+	if script := shellScriptArg(ref, items); script != nil {
+		e.reportFlow(policy.RuleAgentSecToolCommandTaint, n, ref, script, hazardCommand)
 		return
 	}
-	rule, positions := flowSinkFor(ref)
-	switch rule {
+	switch rule, positions := flowSinkFor(ref); rule {
 	case policy.RuleAgentSecToolPathTraversal:
 		if positions == nil {
-			e.handler.joins = append(e.handler.joins, n)
+			e.confineJoins(args) // this longer join answers for them
+			e.handler.pending = append(e.handler.pending, flowPending{rule: rule, node: n, hazard: hazardPath})
 			return
 		}
 		for _, i := range positions {
-			e.reportFlow(rule, n, ref, flowArg(args, i, "file", "path", "name").valOrNil(), hazardPath)
+			e.reportFlow(rule, n, ref, flowItemArg(items, i, "file", "path", "name"), hazardPath)
 		}
 	case policy.RuleAgentSecToolSSRF:
-		target := flowArg(args, positions[0], "url")
-		e.reportFlow(rule, n, ref, target.valOrNil(), hazardURL)
-		tainted := e.live(target.valOrNil(), hazardURL) >= 0
+		e.checkRequest(n, ref, flowItemArg(items, positions[0], "url"), items)
+	default:
 		for _, a := range args {
-			if leak := requestLeak(a, tainted); leak != "" {
-				e.reportLeak(n.line, "an outbound request via "+ref, leak)
-				break
+			if !a.val.has(traitRequest) || reFlowURLGuard.MatchString(name) {
+				continue
+			}
+			if reFlowTransmit.MatchString(name) {
+				e.checkRequest(n, n.kids[0].text(), a.val, []flowItem{{val: a.val}})
+			} else {
+				e.handler.pending = append(e.handler.pending, flowPending{policy.RuleAgentSecToolSSRF, n, a.val, hazardURL})
 			}
 		}
 	}
+}
+
+func (e *flowEngine) confineJoins(args []*flowNode) {
+	for _, a := range args {
+		if a.val != nil && a.val.join != nil {
+			e.handler.confined[a.val.join] = true
+		}
+	}
+}
+
+// checkRequest evaluates an outbound request where it is sent, so guards between building and sending
+// it count.
+func (e *flowEngine) checkRequest(n *flowNode, sink string, target *flowVal, items []flowItem) {
+	e.reportFlow(policy.RuleAgentSecToolSSRF, n, sink, target, hazardURL)
+	tainted := e.live(target, hazardURL) >= 0
+	verb := strings.ToLower(n.kids[0].name)
+	hasBody := verb == "post" || verb == "put" || verb == "patch"
+	for i, it := range items {
+		if leak := requestLeak(it, tainted, i != 1 || !hasBody || strings.HasPrefix(sink, "got.")); leak != "" {
+			e.reportLeak(n.line, "an outbound request via "+sink, leak)
+			return
+		}
+	}
+}
+
+func isPathJoin(ref string) bool {
+	return ref == "path.join" || ref == "path.Join" || ref == "path/filepath.Join" || ref == "os.path.join"
 }
 
 func isLogCall(callee *flowNode) bool {
@@ -1143,37 +1290,45 @@ func isLogCall(callee *flowNode) bool {
 	return reFlowLogger.MatchString(base.name)
 }
 
-func isAuthOption(n *flowNode) bool {
-	return n.op == flowKeyword && (strings.EqualFold(n.name, "headers") || strings.EqualFold(n.name, "auth"))
+// authorizes reports credentials in the auth header or auth option of a request, which is how they are
+// meant to be used.
+func (it flowItem) authorizes() bool {
+	switch strings.ToLower(it.name) {
+	case "headers", "header", "auth":
+		return it.val.leaked() != fullEnvironment
+	default:
+		return false
+	}
 }
 
-// requestLeak finds credentials in a request. A named secret in an auth header or auth option of a
-// fixed host is how credentials are meant to be used, so only other positions count.
-func requestLeak(n *flowNode, taintedHost bool) string {
-	if n == nil {
-		return ""
+// requestLeak finds a credential in one request argument. Only a request whose destination the caller
+// cannot choose may carry one, and only in an auth position of the call or of its options object.
+func requestLeak(it flowItem, taintedHost, options bool) string {
+	fields := []flowItem{it}
+	if options && it.name == "" && it.val != nil && it.val.items != nil {
+		fields = it.val.items
 	}
-	if n.op == flowList || n.op == flowKeyword {
-		for _, k := range n.kids {
-			if leak := requestLeak(k, taintedHost); leak != "" && (!isAuthOption(n) || taintedHost || leak == fullEnvironment) {
-				return leak
-			}
+	for _, f := range fields {
+		if leak := f.val.leaked(); leak != "" && (taintedHost || !f.authorizes()) {
+			return leak
 		}
-		return ""
 	}
-	return n.val.leaked()
+	return ""
 }
 
-// flushJoins reports path joins that never met a guard and never reached a reported sink, which
-// covers joined paths handed to code outside the handler.
-func (e *flowEngine) flushJoins() {
-	for _, n := range e.handler.joins {
-		if n.val == nil {
+// flushPending reports joined paths and requests that never met a guard and never reached a reported
+// sink, which covers values handed to code outside the handler.
+func (e *flowEngine) flushPending() {
+	for _, p := range e.handler.pending {
+		if p.val == nil {
+			p.val = p.node.val // a join's own value, known once the call returned
+		}
+		if p.val == nil || e.handler.confined[p.node] {
 			continue
 		}
-		for _, s := range n.val.srcs {
-			if !e.handler.hit[s] && n.val.hazard&hazardPath&^e.sources[s].cleared != 0 {
-				e.reportSource(policy.RuleAgentSecToolPathTraversal, n, n.kids[0].text(), s)
+		for _, s := range p.val.srcs {
+			if !e.handler.hit[flowHit{p.rule, s}] && p.val.hazard&p.hazard&^e.sources[s].cleared != 0 {
+				e.reportSource(p.rule, p.node, p.node.kids[0].text(), s)
 				break
 			}
 		}
@@ -1193,8 +1348,8 @@ func (e *flowEngine) reportSource(rule model.RuleID, n *flowNode, sink string, s
 		detail = "without a host allowlist or private-address guard"
 	case policy.RuleAgentSecToolPathTraversal:
 		detail = "without a root-confinement check"
-		e.handler.hit[src] = true
 	}
+	e.handler.hit[flowHit{rule, src}] = true
 	label := e.label(src)
 	e.report(rule, sink+":"+label, n.line, fmt.Sprintf("Tool handler %q passes caller-controlled %q to %s %s", e.handler.label(), label, sink, detail))
 }
@@ -1251,22 +1406,18 @@ func flowSinkFor(ref string) (model.RuleID, []int) {
 			return policy.RuleAgentSecToolPathTraversal, []int{0, 1}
 		}
 	case "path", "path/filepath", "os.path":
-		if fn == "join" || fn == "Join" {
+		if isPathJoin(ref) {
 			return policy.RuleAgentSecToolPathTraversal, nil
 		}
 	case "requests", "httpx", "aiohttp", "axios", "got", "undici", "http", "https", "urllib.request", "net/http", "net/http.DefaultClient":
 		switch strings.ToLower(fn) {
-		case "get", "post", "put", "patch", "delete", "head", "options", "postform", "urlopen", "urlretrieve", "ws_connect", "fetch":
+		case "get", "post", "put", "patch", "delete", "head", "options", "postform", "urlopen", "urlretrieve", "ws_connect", "fetch", "do", "send":
 			return policy.RuleAgentSecToolSSRF, []int{0}
 		case "request", "stream":
 			if mod == "requests" || mod == "httpx" || mod == "aiohttp" {
 				return policy.RuleAgentSecToolSSRF, []int{1}
 			}
 			return policy.RuleAgentSecToolSSRF, []int{0}
-		case "newrequest":
-			return policy.RuleAgentSecToolSSRF, []int{1}
-		case "newrequestwithcontext":
-			return policy.RuleAgentSecToolSSRF, []int{2}
 		}
 	}
 	return "", nil
@@ -1274,85 +1425,60 @@ func flowSinkFor(ref string) (model.RuleID, []int) {
 
 // shellScriptArg returns the argument a shell or evaluator will interpret as code, or nil when the
 // call passes a plain argv.
-func shellScriptArg(ref string, args []*flowNode) *flowNode {
+func shellScriptArg(ref string, items []flowItem) *flowVal {
+	argv := positionalFlowItems(items)
 	switch ref {
 	case "os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput", "asyncio.create_subprocess_shell",
 		"child_process.exec", "child_process.execSync", "eval", "exec":
-		return flowArg(args, 0, "command", "cmd")
+		return flowItemArg(items, 0, "command", "cmd")
 	case "Function":
-		if len(args) > 0 {
-			return args[len(args)-1]
+		if len(argv) > 0 {
+			return argv[len(argv)-1]
 		}
 	case "subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen":
-		command := flowArg(args, 0, "args")
-		if shell := flowKeywordArg(args, "shell"); shell != nil && shell.name == "True" {
+		command := flowItemArg(items, 0, "args")
+		if shell, _ := fieldOf(items, "shell"); shell.has(traitTrue) {
 			return command
 		}
-		if command != nil && command.op == flowList {
-			return shellDashC(command.kids)
+		if command != nil {
+			return shellDashC(positionalFlowItems(command.items))
 		}
 	case "child_process.spawn", "child_process.spawnSync", "child_process.execFile", "child_process.execFileSync":
-		argv := slices.Clone(args[:min(len(args), 1)])
-		for _, a := range args[len(argv):] {
-			if a.op != flowList {
-				continue
+		var command []*flowVal
+		shell := false
+		for i, v := range argv {
+			if option, ok := v.field("shell"); ok {
+				shell = shell || !option.has(traitFalse)
+			} else if i < 2 && (v == nil || v.items == nil) {
+				command = append(command, v)
+			} else if i < 2 {
+				command = append(command, positionalFlowItems(v.items)...)
 			}
-			if shell := flowKeywordArg(a.kids, "shell"); shell != nil && shell.name != "false" {
-				return &flowNode{val: joinFlowVals(args[0].val, args[1].val)}
-			}
-			argv = append(argv, a.kids...)
 		}
+		if !shell {
+			return shellDashC(command)
+		}
+		var script *flowVal
+		for _, v := range command {
+			script = joinFlowVals(script, v)
+		}
+		return script
+	case "os/exec.Command", "asyncio.create_subprocess_exec":
 		return shellDashC(argv)
-	case "os/exec.Command":
-		return shellDashC(args)
 	case "os/exec.CommandContext":
-		return shellDashC(args[min(len(args), 1):])
+		return shellDashC(argv[min(len(argv), 1):])
 	}
 	return nil
 }
 
-func shellDashC(argv []*flowNode) *flowNode {
-	if len(argv) < 3 || !argv[0].namesShell() {
+func shellDashC(argv []*flowVal) *flowVal {
+	if len(argv) < 3 || !argv[0].has(traitShell) {
 		return nil
 	}
 	for i, a := range argv[1 : len(argv)-1] {
-		flag := strings.ToLower(a.literal())
-		if flag == "/c" || flag == "-command" || (strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.HasSuffix(flag, "c")) {
+		if a.has(traitShellFlag) {
 			return argv[i+2]
 		}
 	}
 	return nil
-}
-
-func (n *flowNode) namesShell() bool {
-	if n.op == flowCond {
-		return n.kids[1].namesShell() || n.kids[2].namesShell()
-	}
-	base := path.Base(strings.ReplaceAll(strings.ToLower(n.literal()), "\\", "/"))
-	return slices.Contains([]string{"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"}, strings.TrimSuffix(base, ".exe"))
-}
-
-func flowKeywordArg(args []*flowNode, names ...string) *flowNode {
-	for _, a := range args {
-		if a != nil && a.op == flowKeyword && slices.Contains(names, a.name) {
-			return a.kids[0]
-		}
-	}
-	return nil
-}
-
-// flowArg resolves a positional argument, a keyword argument, or a member of a leading options object.
-func flowArg(args []*flowNode, pos int, names ...string) *flowNode {
-	if kw := flowKeywordArg(args, names...); kw != nil {
-		return kw
-	}
-	if pos >= len(args) || args[pos].op == flowKeyword {
-		return nil
-	}
-	if args[pos].op == flowList {
-		if kw := flowKeywordArg(args[pos].kids, names...); kw != nil {
-			return kw
-		}
-	}
-	return args[pos]
 }

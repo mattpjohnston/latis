@@ -17,7 +17,7 @@ const (
 	flowLiteral                  // any other constant
 	flowMember                   // kids[0].name
 	flowIndex                    // kids[0][kids[1]]
-	flowSlice                    // part of kids[0]
+	flowSlice                    // part of kids[0], starting at the constant index in name if set
 	flowCall                     // kids[0](kids[1:]...)
 	flowKeyword                  // name: kids[0]
 	flowSplat                    // ...kids[0]
@@ -35,7 +35,7 @@ const (
 	flowPattern // destructuring target
 	flowFunc    // params, body
 	flowIf      // cond, then, else
-	flowLoop    // iterated value, body
+	flowLoop    // iterated value, body, element target, index targets...
 	flowTry     // body, handlers...
 	flowSwitch  // subject, cases...
 	flowCase    // body, conditions...
@@ -56,6 +56,8 @@ const maxFlowDepth = 2000
 // lower into it, so sink, guard, and sanitizer rules have one definition.
 type flowNode struct {
 	op      flowOp
+	scope   bool // block whose declarations end with it
+	local   bool // assignment or loop that declares its targets in the enclosing block
 	decl    bool // declaration evaluated after its sibling statements
 	rpc     bool // dispatches JSON-RPC tools/call itself
 	handler uint8
@@ -77,27 +79,37 @@ type flowFile struct {
 	root        *flowNode
 	imports     map[string]*flowVal
 	isGo        bool
+	isPython    bool
 	agentImport bool
 	hasHandler  bool
 	funcs       []*flowNode
 	registered  map[string]*flowNode // handler name to the marking registration
 	dispatched  map[string]*flowNode // callee given the decoded tool arguments, to its caller
+	origins     map[string]string    // variable name to the import its value was built from
+	rooted      map[string]bool      // struct fields that hold an *os.Root
+	exempt      map[int]string       // line to the reason in its exemption comment
 	current     *flowNode            // function being lowered
 	depth       int
 }
 
 var (
 	reFlowFormatVerb  = regexp.MustCompile(`%(?:\([^)]*\))?[-+# 0-9.*]*[a-zA-Z]|\{[^{}]*\}`)
-	reFlowAgentModule = regexp.MustCompile(`^(?:mcp|fastmcp|agents|anthropic|claude_agent_sdk|langchain\w*|openai[-_.]agents)(?:[./]|$)|^@(?:modelcontextprotocol|langchain|anthropic-ai|openai/agents)(?:[/.]|$)|mark3labs/mcp-go|modelcontextprotocol/go-sdk`)
+	reFlowAgentModule = regexp.MustCompile(`^(?:mcp|fastmcp|agents|anthropic|claude_agent_sdk|langchain\w*|openai[-_.]agents|pydantic_ai)(?:[./]|$)|^@(?:modelcontextprotocol|langchain|anthropic-ai|openai/agents)(?:[/.]|$)|mark3labs/mcp-go|modelcontextprotocol/go-sdk`)
 	reFlowHandlerName = regexp.MustCompile("(?i)^(?:handle|dispatch|process|on|execute|run)_?(?:mcp_?)?tools?_?calls?$|^(?:handle_?)?call_?tool$")
-	flowInjectedNames = flowSet("self cls this ctx context extra session runtime run_manager callbacks config")
+	reFlowServerName  = regexp.MustCompile("(?i)mcp|^(?:server|srv)$")
+	reFlowInjected    = regexp.MustCompile(`^[*&]?(?:(?:Optional|Annotated)\[)?(?:\w+\.)*\w*(?:Context|ContextWrapper|Session|Writer|Runtime|RunnableConfig|CallbackManager|CallbackManagerForToolRun|Callbacks|RequestHandlerExtra)\b|\bInjected[A-Z]`)
+	reFlowStringType  = regexp.MustCompile(`(?i)str|\bany\b|interface|rawmessage|byte`)
+	reFlowExempt      = regexp.MustCompile(`(?i)(?:^|[\s#/*])latis-exempt\s*:(.*)`)
+	flowReceivers     = flowSet("self cls this")
+	flowInjectedNames = flowSet("ctx context extra session runtime run_manager callbacks config")
+	flowPythonContext = flowSet("ctx run_manager callbacks")
 	flowScalarTypes   = flowSet("int float bool number boolean int32 int64 uint uint32 uint64 float64")
 	flowExitCalls     = flowSet("panic os.Exit log.Fatal log.Fatalf sys.exit process.exit exit")
 )
 
 func newFlowFile() *flowFile {
 	module := &flowNode{op: flowFunc, line: 1, tool: "main"}
-	return &flowFile{root: module, current: module, imports: map[string]*flowVal{}, registered: map[string]*flowNode{}, dispatched: map[string]*flowNode{}, funcs: []*flowNode{module}}
+	return &flowFile{root: module, current: module, imports: map[string]*flowVal{}, registered: map[string]*flowNode{}, dispatched: map[string]*flowNode{}, origins: map[string]string{}, rooted: map[string]bool{}, exempt: map[int]string{}, funcs: []*flowNode{module}}
 }
 
 // finish resolves handlers registered by name, which may precede or follow their declaration.
@@ -196,7 +208,7 @@ func (f *flowFile) call(line int, callee *flowNode, args []*flowNode) *flowNode 
 	if callee.op == flowMember && callee.name == "format" && callee.kids[0].op == flowStr {
 		return formatFlow(line, callee.kids[0].name, args)
 	}
-	if level := registrationLevel(callee, args); level != 0 {
+	if level := f.registrationLevel(callee, args); level != 0 {
 		reg := &flowNode{handler: level, tool: registeredToolName(args)}
 		for _, a := range args {
 			f.register(a, reg, 0)
@@ -217,7 +229,64 @@ func (f *flowFile) call(line int, callee *flowNode, args []*flowNode) *flowNode 
 	return n
 }
 
-func registrationLevel(callee *flowNode, args []*flowNode) uint8 {
+// provenance returns the import a callee or value was reached through, or "" when the file does not say.
+func (f *flowFile) provenance(n *flowNode) string {
+	for depth := 0; n != nil && depth < 8; depth++ {
+		if n.op == flowName {
+			if origin, ok := f.origins[n.name]; ok {
+				return origin
+			}
+			return f.imports[n.name].refName()
+		}
+		if n.op != flowMember && n.op != flowCall && n.op != flowPass {
+			return ""
+		}
+		n = n.kids[0]
+	}
+	return ""
+}
+
+// noteOrigin remembers which import a variable was built from, as in server = FastMCP("notes").
+func (f *flowFile) noteOrigin(target, value *flowNode) {
+	if target == nil || target.op != flowName || value == nil {
+		return
+	}
+	if origin := f.provenance(value); origin != "" {
+		f.origins[target.name] = origin
+	} else {
+		delete(f.origins, target.name)
+	}
+}
+
+// registrationLevel decides whether a call registers tool handlers. The name alone is not enough when
+// the file shows that the callee belongs to some other package.
+func (f *flowFile) registrationLevel(callee *flowNode, args []*flowNode) uint8 {
+	level := namedRegistration(callee, args)
+	if level == 0 {
+		return 0
+	}
+	ref, receiver := f.provenance(callee), ""
+	if callee.op == flowMember {
+		receiver = callee.kids[0].name
+	}
+	generic := callee.name == "tool" || callee.name == "call_tool"
+	local := ref == "" || ref[0] == '.' || strings.HasPrefix(ref, "@/") || strings.HasPrefix(ref, "~/")
+	switch {
+	case reFlowAgentModule.MatchString(ref):
+		return level
+	case local || reFlowServerName.MatchString(ref):
+		if generic && !reFlowServerName.MatchString(receiver) {
+			return handlerWeak
+		}
+		return level
+	case generic || level == handlerWeak:
+		return 0
+	default:
+		return handlerWeak
+	}
+}
+
+func namedRegistration(callee *flowNode, args []*flowNode) uint8 {
 	switch callee.name {
 	case "AddTool", "AddTools", "RegisterTool", "registerTool", "add_tool", "addTool", "register_tool":
 		return handlerStrong
@@ -247,8 +316,10 @@ func registeredToolName(args []*flowNode) string {
 				return a.kids[0].literal()
 			}
 		case flowList:
-			if name := flowKeywordArg(a.kids, "name").literal(); name != "" {
-				return name
+			for _, field := range a.kids {
+				if field.op == flowKeyword && field.name == "name" && field.kids[0].op == flowStr {
+					return field.kids[0].name
+				}
 			}
 		default:
 		}
@@ -268,7 +339,7 @@ func (f *flowFile) register(n, reg *flowNode, depth int) {
 		n.tool = reg.tool
 	case flowName, flowMember:
 		f.registered[n.name] = reg
-	case flowList, flowCall, flowKeyword, flowAddress, flowPass:
+	case flowList, flowCall, flowKeyword, flowAddress, flowPass, flowSplat:
 		kids := n.kids
 		if n.op == flowCall {
 			if n.kids[0].op == flowMember && !f.isGo {
@@ -319,28 +390,12 @@ func (v *flowVal) literalText() string {
 	return v.lit
 }
 
-func (n *flowNode) valOrNil() *flowVal {
-	if n == nil {
-		return nil
-	}
-	return n.val
-}
-
 // key returns the constant member or subscript a node selects, or "".
 func (n *flowNode) key() string {
 	if n.op == flowIndex {
 		return n.kids[1].literal()
 	}
 	return n.name
-}
-
-// dotted returns the binding key of a one-level member such as self.root or opts["path"].
-func (n *flowNode) dotted() (string, bool) {
-	key := n.key()
-	if key == "" || n.kids[0].op != flowName {
-		return "", false
-	}
-	return n.kids[0].name + "." + key, true
 }
 
 // text renders a callee for messages and matching.
@@ -390,10 +445,46 @@ func (n *flowNode) terminates() bool {
 	}
 }
 
-// injected reports parameters supplied by the framework or limited to non-string scalars.
-func (p flowParam) injected() bool {
-	if p.target == nil || flowInjectedNames[strings.ToLower(strings.TrimLeft(p.target.name, "_"))] || flowScalarTypes[p.typ] {
+// injected reports parameters supplied by the framework or limited to non-string scalars. A name such
+// as config or session only counts together with a framework type or the SDK's handler signature.
+func (f *flowFile) injected(p flowParam, position int) bool {
+	name := strings.ToLower(strings.TrimLeft(p.target.name, "_"))
+	switch {
+	case flowReceivers[name] && position == 0, flowScalarTypes[p.typ], strings.HasPrefix(p.typ, "Literal["), reFlowInjected.MatchString(p.typ):
 		return true
+	case !flowInjectedNames[name]:
+		return false
+	case f.isGo:
+		return !reFlowStringType.MatchString(p.typ)
+	case f.isPython:
+		return p.typ == "" && flowPythonContext[name]
+	default:
+		return (p.typ == "" || p.typ == "any" || p.typ == "unknown") && (position > 0 || name == "extra")
 	}
-	return strings.HasPrefix(p.typ, "Literal[") || strings.Contains(p.typ, "Context") || strings.Contains(p.typ, "Session") || strings.Contains(p.typ, "Writer")
+}
+
+// noteExemption records the canonical exemption marker of one comment. Text outside comments and
+// markers without a reason do not exempt anything.
+func (f *flowFile) noteExemption(line int, comment string) {
+	for i, text := range strings.Split(comment, "\n") {
+		if m := reFlowExempt.FindStringSubmatch(text); m != nil {
+			if reason := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[1]), "*/")); reason != "" {
+				f.exempt[line+i] = reason
+			}
+		}
+	}
+}
+
+// exemptions renders the recorded comments as the source lines the shared exemption lookup reads.
+func (f *flowFile) exemptions(count int) []string {
+	if len(f.exempt) == 0 {
+		return nil
+	}
+	lines := make([]string, count)
+	for line, reason := range f.exempt {
+		if line >= 1 && line <= count {
+			lines[line-1] = "latis-exempt: " + reason
+		}
+	}
+	return lines
 }

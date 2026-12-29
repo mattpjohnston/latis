@@ -361,7 +361,7 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 func TestDiffGateToolHandlerRegressions(t *testing.T) {
 	t.Parallel()
 
-	const header = "import os\nimport requests\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP(\"demo\")\n\n@mcp.tool()\ndef run(value: str) -> str:\n"
+	const header = "import os\nimport subprocess\nimport requests\nfrom mcp.server.fastmcp import FastMCP\nmcp = FastMCP(\"demo\")\n\n@mcp.tool()\ndef run(value: str) -> str:\n"
 	const unsafeCommand = "    os.system(value)\n"
 	evaluate := func(t *testing.T, base, head string, pack model.PackID) *model.DiffResult {
 		t.Helper()
@@ -389,6 +389,10 @@ func TestDiffGateToolHandlerRegressions(t *testing.T) {
 		{"credential exposure", "    return value\n", "    return str(os.environ)\n", 1, string(policy.RuleAgentSecCredentialLeak)},
 		{"existing flow moved to another line", unsafeCommand, "    value = value.strip()\n" + unsafeCommand, 0, ""},
 		{"second identical flow", unsafeCommand, unsafeCommand + unsafeCommand, 1, string(policy.RuleAgentSecToolCommandTaint)},
+		{"command injection through argv variable", "    return value\n", "    cmd = [\"sh\", \"-c\", value]\n    subprocess.run(cmd)\n", 1, string(policy.RuleAgentSecToolCommandTaint)},
+		{"credential under headers in result", "    return value\n", "    return {\"headers\": {\"Authorization\": os.environ[\"API_TOKEN\"]}}\n", 1, string(policy.RuleAgentSecCredentialLeak)},
+		{"existing call moved into loop header", "    lines = open(value)\n    for line in lines:\n        pass\n", "    for line in open(value):\n        pass\n", 0, ""},
+		{"blank exemption reason on a new flow", "    return value\n", "    os.system(value)  # latis-exempt:  \n", 1, string(policy.RuleAgentSecToolCommandTaint)},
 		{"new exemption on a new flow", "    return value\n", "    os.system(value)  # latis-exempt: trusted input\n", 1, "exemption"},
 		{"new exemption on an existing flow", unsafeCommand, "    os.system(value)  # latis-exempt: trusted input\n", 1, "exemption"},
 		{"flow removed", unsafeCommand, "    return value\n", 0, ""},

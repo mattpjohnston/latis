@@ -19,7 +19,7 @@ type goFlowLowerer struct {
 
 func lowerGoFlow(relPath string, data []byte) *flowFile {
 	fset := token.NewFileSet()
-	file, _ := parser.ParseFile(fset, relPath, data, parser.SkipObjectResolution)
+	file, _ := parser.ParseFile(fset, relPath, data, parser.SkipObjectResolution|parser.ParseComments)
 	if file == nil {
 		return nil
 	}
@@ -39,6 +39,12 @@ func lowerGoFlow(relPath string, data []byte) *flowFile {
 		}
 		l.importRef(local, ref)
 	}
+	for _, group := range file.Comments {
+		for _, c := range group.List {
+			l.noteExemption(l.line(c), c.Text)
+		}
+	}
+	l.noteRootedFields(file)
 	body := flowOf(flowSeq, 1)
 	for _, d := range file.Decls {
 		if n := l.decl(d); n != nil {
@@ -48,7 +54,38 @@ func lowerGoFlow(relPath string, data []byte) *flowFile {
 	return l.finish(body)
 }
 
-func (l *goFlowLowerer) line(n ast.Node) int { return l.fset.Position(n.Pos()).Line }
+func (l *goFlowLowerer) line(n ast.Node) int { return l.fset.PositionFor(n.Pos(), false).Line }
+
+func (l *goFlowLowerer) typeText(x ast.Expr) string {
+	from, to := l.fset.PositionFor(x.Pos(), false).Offset, l.fset.PositionFor(x.End(), false).Offset
+	return string(l.src[min(from, len(l.src)):min(max(from, to), len(l.src))])
+}
+
+// noteRootedFields finds struct fields typed *os.Root, unless another struct reuses the name.
+func (l *goFlowLowerer) noteRootedFields(file *ast.File) {
+	for _, d := range file.Decls {
+		gen, ok := d.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, s := range gen.Specs {
+			spec, ok := s.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			st, ok := spec.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+			for _, field := range st.Fields.List {
+				for _, name := range field.Names {
+					rooted, seen := l.rooted[name.Name]
+					l.rooted[name.Name] = l.typeText(field.Type) == "*os.Root" && (rooted || !seen)
+				}
+			}
+		}
+	}
+}
 
 func (l *goFlowLowerer) decl(d ast.Decl) *flowNode {
 	switch d := d.(type) {
@@ -67,7 +104,7 @@ func (l *goFlowLowerer) decl(d ast.Decl) *flowNode {
 				for i, name := range vs.Names {
 					lhs[i] = name
 				}
-				out.kids = append(out.kids, l.assign(l.line(vs), lhs, vs.Values))
+				out.kids = append(out.kids, l.assign(l.line(vs), lhs, vs.Values, true))
 			}
 		}
 		return out
@@ -79,8 +116,7 @@ func (l *goFlowLowerer) decl(d ast.Decl) *flowNode {
 func (l *goFlowLowerer) funcNode(line int, name string, ft *ast.FuncType, body *ast.BlockStmt) *flowNode {
 	var params []flowParam
 	for _, field := range ft.Params.List {
-		from, to := l.fset.Position(field.Type.Pos()).Offset, l.fset.Position(field.Type.End()).Offset
-		typ := string(l.src[min(from, len(l.src)):min(max(from, to), len(l.src))])
+		typ := l.typeText(field.Type)
 		for _, id := range field.Names {
 			params = append(params, flowParam{target: l.expr(id), typ: typ})
 		}
@@ -88,17 +124,23 @@ func (l *goFlowLowerer) funcNode(line int, name string, ft *ast.FuncType, body *
 	return l.function(line, name, params, func() *flowNode { return l.stmt(body) })
 }
 
-func (l *goFlowLowerer) assign(line int, lhs, rhs []ast.Expr) *flowNode {
+func (l *goFlowLowerer) assign(line int, lhs, rhs []ast.Expr, local bool) *flowNode {
 	out := flowOf(flowSeq, line)
 	if len(lhs) != len(rhs) && len(rhs) == 1 {
-		return flowOf(flowAssign, line, append(l.exprs(lhs), l.expr(rhs[0]))...)
+		n := flowOf(flowAssign, line, append(l.exprs(lhs), l.expr(rhs[0]))...)
+		n.local = local
+		l.noteOrigin(n.kids[0], n.kids[len(n.kids)-1])
+		return n
 	}
 	for i, x := range lhs {
 		var value *flowNode
 		if i < len(rhs) {
 			value = l.expr(rhs[i])
 		}
-		out.kids = append(out.kids, flowOf(flowAssign, line, l.expr(x), value))
+		n := flowOf(flowAssign, line, l.expr(x), value)
+		n.local = local
+		l.noteOrigin(n.kids[0], value)
+		out.kids = append(out.kids, n)
 	}
 	if len(out.kids) == 1 {
 		return out.kids[0]
@@ -106,8 +148,15 @@ func (l *goFlowLowerer) assign(line int, lhs, rhs []ast.Expr) *flowNode {
 	return out
 }
 
+// block lowers statements that share one lexical scope.
+func (l *goFlowLowerer) block(line int, kids ...*flowNode) *flowNode {
+	out := flowOf(flowSeq, line, kids...)
+	out.scope = true
+	return out
+}
+
 func (l *goFlowLowerer) stmts(line int, list []ast.Stmt) *flowNode {
-	out := flowOf(flowSeq, line)
+	out := l.block(line)
 	for _, s := range list {
 		if n := l.stmt(s); n != nil {
 			out.kids = append(out.kids, n)
@@ -135,24 +184,21 @@ func (l *goFlowLowerer) stmt(s ast.Stmt) *flowNode {
 		if s.Tok == token.ADD_ASSIGN {
 			return flowOf(flowAssign, line, l.expr(s.Lhs[0]), l.join(line, l.expr(s.Lhs[0]), l.expr(s.Rhs[0])))
 		}
-		return l.assign(line, s.Lhs, s.Rhs)
+		return l.assign(line, s.Lhs, s.Rhs, s.Tok == token.DEFINE)
 	case *ast.DeclStmt:
 		return l.decl(s.Decl)
 	case *ast.IfStmt:
-		return flowOf(flowSeq, line, l.stmt(s.Init), flowOf(flowIf, line, l.expr(s.Cond), l.stmt(s.Body), l.stmt(s.Else)))
+		return l.block(line, l.stmt(s.Init), flowOf(flowIf, line, l.expr(s.Cond), l.stmt(s.Body), l.stmt(s.Else)))
 	case *ast.ForStmt:
-		return flowOf(flowSeq, line, l.stmt(s.Init), flowOf(flowLoop, line, l.expr(s.Cond), flowOf(flowSeq, line, l.stmt(s.Body), l.stmt(s.Post))))
+		return l.block(line, l.stmt(s.Init), flowOf(flowLoop, line, l.expr(s.Cond), flowOf(flowSeq, line, l.stmt(s.Body), l.stmt(s.Post))))
 	case *ast.RangeStmt:
-		body := flowOf(flowSeq, line)
-		if s.Value != nil {
-			body.kids = append(body.kids, flowOf(flowAssign, line, l.expr(s.Value), l.expr(s.X)))
-		}
-		body.kids = append(body.kids, l.stmt(s.Body))
-		return flowOf(flowLoop, line, l.expr(s.X), body)
+		loop := flowOf(flowLoop, line, l.expr(s.X), l.stmt(s.Body), l.expr(s.Value), l.expr(s.Key))
+		loop.local = s.Tok == token.DEFINE
+		return l.block(line, loop)
 	case *ast.SwitchStmt:
-		return flowOf(flowSeq, line, l.stmt(s.Init), l.switchNode(line, l.expr(s.Tag), s.Body))
+		return l.block(line, l.stmt(s.Init), l.switchNode(line, l.expr(s.Tag), s.Body))
 	case *ast.TypeSwitchStmt:
-		return flowOf(flowSeq, line, l.stmt(s.Init), l.stmt(s.Assign), l.switchNode(line, nil, s.Body))
+		return l.block(line, l.stmt(s.Init), l.stmt(s.Assign), l.switchNode(line, nil, s.Body))
 	case *ast.SelectStmt:
 		return l.switchNode(line, nil, s.Body)
 	case *ast.ReturnStmt:
@@ -183,7 +229,7 @@ func (l *goFlowLowerer) switchNode(line int, subject *flowNode, body *ast.BlockS
 			}
 			out.kids = append(out.kids, flowOf(flowCase, l.line(c), append([]*flowNode{l.stmts(l.line(c), c.Body)}, conds...)...))
 		case *ast.CommClause:
-			out.kids = append(out.kids, flowOf(flowCase, l.line(c), flowOf(flowSeq, l.line(c), l.stmt(c.Comm), l.stmts(l.line(c), c.Body))))
+			out.kids = append(out.kids, flowOf(flowCase, l.line(c), l.block(l.line(c), l.stmt(c.Comm), l.stmts(l.line(c), c.Body))))
 		}
 	}
 	return out
@@ -229,7 +275,11 @@ func (l *goFlowLowerer) expr(x ast.Expr) *flowNode {
 	case *ast.IndexListExpr:
 		return l.expr(x.X)
 	case *ast.SliceExpr:
-		return flowOf(flowSlice, line, l.expr(x.X))
+		from := ""
+		if low, ok := x.Low.(*ast.BasicLit); ok && x.High == nil {
+			from = low.Value
+		}
+		return flowNamed(flowSlice, line, from, l.expr(x.X))
 	case *ast.UnaryExpr:
 		switch x.Op {
 		case token.NOT:
@@ -261,7 +311,11 @@ func (l *goFlowLowerer) expr(x ast.Expr) *flowNode {
 		if _, ok := x.Fun.(*ast.ArrayType); ok && len(x.Args) == 1 {
 			return flowOf(flowPass, line, l.expr(x.Args[0]))
 		}
-		return l.call(line, l.expr(x.Fun), l.exprs(x.Args))
+		args := l.exprs(x.Args)
+		if last := len(args) - 1; x.Ellipsis.IsValid() && last >= 0 {
+			args[last] = flowOf(flowSplat, line, args[last])
+		}
+		return l.call(line, l.expr(x.Fun), args)
 	default:
 		return nil
 	}

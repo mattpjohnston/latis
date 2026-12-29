@@ -709,8 +709,8 @@ run_mutant \
 run_mutant \
   "agentsec-tool-shell-script-guard" \
   "internal/scanner/rules_agent_sec_taint.go" \
-  "if len(argv) < 3 || !argv[0].namesShell() {" \
-  "if true || len(argv) < 3 || !argv[0].namesShell() {" \
+  "if len(argv) < 3 || !argv[0].has(traitShell) {" \
+  "if true || len(argv) < 3 || !argv[0].has(traitShell) {" \
   "./internal/scanner" \
   "-run" "TestToolCommandTaint"
 
@@ -741,8 +741,8 @@ run_mutant \
 run_mutant \
   "agentsec-tool-credential-name-guard" \
   "internal/scanner/rules_agent_sec_taint.go" \
-  "if isSecretKeyName(name) || (strings.HasPrefix(upper, \"AWS_\") && !awsConfig) {" \
-  "if awsConfig && isSecretKeyName(name) {" \
+  "if isSecretKeyName(name) || name == \"AWS_ACCESS_KEY_ID\" || name == \"AWS_BEARER_TOKEN_BEDROCK\" {" \
+  "if name == \"AWS_ACCESS_KEY_ID\" || name == \"AWS_BEARER_TOKEN_BEDROCK\" {" \
   "./internal/scanner" \
   "-run" "TestToolCredentialExposure"
 
