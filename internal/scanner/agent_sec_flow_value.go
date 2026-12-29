@@ -23,6 +23,7 @@ const (
 	traitShellFlag                       // may be the shell flag that introduces a script
 	traitTrue
 	traitFalse
+	traitUserinfo // netloc, whose text before a colon may be a user name instead of the host
 
 	traitLiteral = traitShell | traitShellFlag | traitTrue | traitFalse
 	traitObject  = traitURL | traitRequest
@@ -213,7 +214,7 @@ func joinFlowVals(a, b *flowVal) *flowVal {
 	default:
 		out.traits = a.traits & b.traits
 	}
-	out.traits |= (a.traits | b.traits) & (traitSeparator | traitShell | traitShellFlag)
+	out.traits |= (a.traits | b.traits) & (traitSeparator | traitShell | traitShellFlag | traitUserinfo)
 	if a.ref != b.ref {
 		out.ref = ""
 	}

@@ -123,6 +123,16 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 		{"py host suffix after constant prefix", "tool.py", pyTool("tenant: str", "return requests.get(\"https://api.\" + tenant).text"), rule},
 		{"py constant base", "tool.py", pyTool("item: str", "return requests.get(f\"https://api.example.com/items/{quote(item)}\").text"), ""},
 		{"py host allowlist", "tool.py", pyTool("url: str", "if urlparse(url).hostname not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc allowlist", "tool.py", pyTool("url: str", "if urlparse(url).netloc not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc before port", "tool.py", pyTool("url: str", "if urlparse(url).netloc.split(\":\")[0] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py lowered netloc before last port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = parsed.netloc.lower().rsplit(\":\", 1)[0]\nif host != \"api.example.com\":\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc partitioned at port", "tool.py", pyTool("url: str", "host, _, port = urlparse(url).netloc.partition(\":\")\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before port given to private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).netloc.split(\":\")[0]))\nif ip.is_private:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before port or hostname", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = (parsed.netloc if parsed.port else parsed.hostname).split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py url rebuilt from checked netloc before port", "tool.py", pyTool("url: str", "host = urlparse(url).netloc.split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(f\"https://{host}/status\").text"), ""},
+		{"py netloc without userinfo before port", "tool.py", pyTool("url: str", "if urlparse(url).netloc.split(\"@\")[-1].split(\":\")[0] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py hostname without www", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = parsed.hostname.removeprefix(\"www.\")\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py hostname with www replaced", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nif parsed.hostname.lower().replace(\"www.\", \"\") not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py scheme allowlist only", "tool.py", pyTool("url: str", "if urlparse(url).scheme not in (\"http\", \"https\"):\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).hostname))\nif ip.is_private or ip.is_loopback:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py inverted private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).hostname))\nif not ip.is_private:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
@@ -361,6 +371,63 @@ func TestToolHandlerRecognition(t *testing.T) {
 	})
 }
 
+// A branch that may not run leaves the variable holding the SDK server it held before.
+func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
+	t.Parallel()
+	const rule = policy.RuleAgentSecToolPathTraversal
+	const jsRead = "notes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n"
+	var cases []toolSourceCase
+	for _, tc := range []struct {
+		name, body string
+		want       model.RuleID
+	}{
+		{"if", "if (bench) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"if without braces", "if (bench) notes = new Workshop();\n" + jsRead, rule},
+		{"else", "if (bench) { bench.start(); } else { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if", "if (bench) { bench.start(); } else if (saw) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"nested if", "if (bench) { if (saw) { notes = new Workshop(); } }\n" + jsRead, rule},
+		{"handler in sibling branch", "if (bench) { notes = new Workshop(); } else { " + jsRead + "}\n", rule},
+		{"switch case", "switch (bench) { case 1: notes = new Workshop(); break; }\n" + jsRead, rule},
+		{"handler in sibling case", "switch (bench) { case 1: notes = new Workshop(); break; default: " + jsRead + "}\n", rule},
+		{"try", "try { notes = new Workshop(); } catch (err) { console.error(err); }\n" + jsRead, rule},
+		{"catch", "try { bench.start(); } catch (err) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"inside function", "function register() {\n  if (bench) { notes = new Workshop(); }\n  " + jsRead + "}\n", rule},
+		{"after block in branch", "if (bench) { { let notes = new Workshop(); notes.saw(); } notes = new Workshop(); }\n" + jsRead, rule},
+		{"handler in reassigning branch", "if (bench) { notes = new Workshop(); " + jsRead + "}\n", ""},
+		{"unconditional", "notes = new Workshop();\n" + jsRead, ""},
+		{"unconditional after if", "if (bench) { notes = new Workshop(); }\nnotes = new Workshop();\n" + jsRead, ""},
+		{"finally", "try { bench.start(); } finally { notes = new Workshop(); }\n" + jsRead, ""},
+		{"shadowed in branch", "if (bench) { const notes = new Workshop(); " + jsRead + "}\n", ""},
+		{"shadowed across cases", "switch (bench) { case 1: let notes = new Workshop(); case 2: " + jsRead + "}\n", ""},
+		{"shadowed around branch", "{ const notes = new Workshop(); if (bench) { notes.saw(); } " + jsRead + "}\n", ""},
+	} {
+		for _, ext := range []string{"js", "ts"} {
+			cases = append(cases, toolSourceCase{ext + " " + tc.name, "tool." + ext, "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nlet notes = new McpServer({ name: \"notes\" });\n" + tc.body, tc.want})
+		}
+	}
+	const pyRead = "\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n"
+	for _, tc := range []struct {
+		name, body string
+		want       model.RuleID
+	}{
+		{"if", "if bench:\n    notes = Workshop()\n" + pyRead, rule},
+		{"elif", "if bench:\n    pass\nelif saw:\n    notes = Workshop()\n" + pyRead, rule},
+		{"else", "if bench:\n    pass\nelse:\n    notes = Workshop()\n" + pyRead, rule},
+		{"match", "match bench:\n    case 1:\n        notes = Workshop()\n" + pyRead, rule},
+		{"try", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\n" + pyRead, rule},
+		{"except", "try:\n    bench()\nexcept OSError:\n    notes = Workshop()\n" + pyRead, rule},
+		{"try else", "try:\n    bench()\nexcept OSError:\n    pass\nelse:\n    notes = Workshop()\n" + pyRead, rule},
+		{"import fallback", "try:\n    import agents as notes\nexcept ImportError:\n    import workshop as notes\n" + pyRead, rule},
+		{"unconditional", "notes = Workshop()\n" + pyRead, ""},
+		{"unconditional after if", "if bench:\n    notes = Workshop()\nnotes = Workshop()\n" + pyRead, ""},
+		{"finally", "try:\n    bench()\nfinally:\n    notes = Workshop()\n" + pyRead, ""},
+		{"shadowed by parameter", "def register(notes):\n    if bench:\n        notes = Workshop()\n    notes = Workshop()\n" + strings.ReplaceAll(pyRead, "\n", "\n    ") + "\n", ""},
+	} {
+		cases = append(cases, toolSourceCase{"py " + tc.name, "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n" + tc.body, tc.want})
+	}
+	checkToolSourceCases(t, cases)
+}
+
 func TestToolSourceExemptionsAndIsolation(t *testing.T) {
 	t.Parallel()
 
@@ -488,32 +555,44 @@ func TestToolRepeatedFlowsHaveDistinctFingerprints(t *testing.T) {
 
 func TestToolSourceScanScalesLinearly(t *testing.T) {
 	t.Parallel()
-	shapes := map[string]func(n int) string{
-		"statements":    func(n int) string { return tsTool("{ a }", strings.Repeat("let x = a + \"b\"; if (x) { x = a; }", n)) },
-		"concatenation": func(n int) string { return tsTool("{ a }", "return a"+strings.Repeat(" + a", n)+";") },
-		"boolean chain": func(n int) string {
-			return tsTool("{ a }", "if (a"+strings.Repeat(" || a.startsWith(\"/\")", n)+") { return 1; }")
-		},
-		"nested objects": func(n int) string {
-			return tsTool("{ a }", "return "+strings.Repeat("{ k: ", min(n, 1500))+"a"+strings.Repeat(" }", min(n, 1500))+";")
-		},
+	nested := func(open, inner, end string) func(n int) string {
+		return func(n int) string { return tsTool("{ a }", strings.Repeat(open, n)+inner+strings.Repeat(end, n)) }
 	}
-	for name, build := range shapes {
-		elapsed := func(n int) time.Duration {
-			src := build(n)
-			file := lowerAppFlow(".ts", []byte(src))
+	for _, shape := range []struct {
+		name  string
+		size  int // the 8x input must nest less than maxFlowDepth, beyond which lowering stops
+		build func(n int) string
+	}{
+		{"statements", 250, nested("let x = a + \"b\"; if (x) { x = a; }", "", "")},
+		{"concatenation", 200, nested("", "return a", " + a")},
+		{"boolean chain", 200, func(n int) string {
+			return tsTool("{ a }", "if (a"+strings.Repeat(" || a.startsWith(\"/\")", n)+") { return 1; }")
+		}},
+		{"nested objects", 50, nested("({ k: ", "a", " })")},
+		{"else-if chain", 100, nested("if (a) { a = a.b; } else ", "{ a = 1; }", "")},
+		{"reassigned servers", 250, nested("if (a) { server = new Workshop(); } else { server = a; }", "", "")},
+	} {
+		scan := func(n int) (steps int, elapsed time.Duration) {
+			src := []byte(shape.build(n))
+			start := time.Now()
+			file := lowerAppFlow(".ts", src)
 			if file == nil {
-				t.Fatalf("%s: lowering failed", name)
+				t.Fatalf("%s: lowering failed", shape.name)
 			}
 			e := &flowEngine{em: &agentSecEmitter{fp: &model.FilePosture{}, relPath: "x.ts"}, file: file, env: file.imports, interned: map[flowSourceKey]int{}, seen: map[string]int{}}
-			start := time.Now()
 			e.eval(file.root)
-			return time.Since(start)
+			return file.steps, time.Since(start)
 		}
-		small, large := elapsed(1000), elapsed(8000)
-		// 8x input: linear work stays far below the 64x that quadratic work would cost.
-		if large > 30*small+50*time.Millisecond {
-			t.Errorf("%s: evaluation grew from %v to %v for 8x input", name, small, large)
+		small, smallTime := scan(shape.size)
+		double, _ := scan(2 * shape.size)
+		large, largeTime := scan(8 * shape.size)
+		// Linear work costs the same number of steps for every added unit, whatever the size.
+		if perUnit := (double - small) / shape.size; perUnit < 1 || double != small+perUnit*shape.size || large != small+7*perUnit*shape.size {
+			t.Errorf("%s: steps grew from %d to %d to %d for 2x and 8x input", shape.name, small, double, large)
+		}
+		// Steps do not see work inside the parser or a single step, which quadratic cost would grow 64x.
+		if largeTime > 30*smallTime+50*time.Millisecond {
+			t.Errorf("%s: scan grew from %v to %v for 8x input", shape.name, smallTime, largeTime)
 		}
 	}
 }

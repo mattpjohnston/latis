@@ -238,6 +238,7 @@ func (e *flowEngine) leave(mark int, merge bool) {
 	}
 	var changes []change
 	index := map[string]int{}
+	e.file.steps += len(e.journal) - mark
 	for i := len(e.journal) - 1; i >= mark; i-- {
 		u := e.journal[i]
 		if u.src >= 0 {
@@ -326,6 +327,7 @@ func (e *flowEngine) eval(n *flowNode) *flowVal {
 	if n == nil {
 		return nil
 	}
+	e.file.steps++
 	if n.scope {
 		e.scope = &flowScope{outer: e.scope}
 	}
@@ -670,7 +672,11 @@ func (e *flowEngine) access(base *flowVal, key string) *flowVal {
 		}
 		return nil
 	case isHostComponent(key) && e.isURL(base):
-		return base.with(hazardAll, traitHost, traitExact|traitContainer|traitObject)
+		traits := traitHost
+		if key == "netloc" {
+			traits |= traitUserinfo
+		}
+		return base.with(hazardAll, traits, traitExact|traitContainer|traitObject)
 	case base.has(traitRequest):
 		out := base.with(hazardAll, 0, traitRequest)
 		if out.leak = ""; strings.EqualFold(key, "url") {
@@ -979,6 +985,17 @@ func (e *flowEngine) methodResult(n *flowNode, recv, in *flowVal, args []*flowNo
 		return e.access(recv, name)
 	case len(args) == 0 && reFlowAccessor.MatchString(name), flowIdentity[lower]:
 		return recv.with(hazardAll, 0, 0)
+	case recv.has(traitUserinfo) && (strings.HasSuffix(lower, "split") || strings.HasSuffix(lower, "partition")):
+		if len(args) == 0 || args[0].literal() != ":" {
+			return recv.with(hazardAll, 0, traitUserinfo)
+		}
+		// In http://api.example.com:x@evil.com/ the text before the colon is a user name, so checking
+		// it vouches for that text and not for the URL.
+		var out *flowVal
+		for _, s := range recv.srcs {
+			out = joinFlowVals(out, e.source(s, "netloc"))
+		}
+		return out.with(recv.hazard, traitHost, traitExact|traitContainer)
 	case flowNormalizer[lower]:
 		return joinFlowVals(recv, in).with(hazardAll, traitResolved, traitExact)
 	default:

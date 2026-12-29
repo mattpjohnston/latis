@@ -100,6 +100,7 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 		return nil
 	}
 	l.depth++
+	l.steps++
 	defer func() { l.depth-- }()
 	line, kind := mappedLine(n, nil), n.Type(l.lang)
 	switch kind {
@@ -612,14 +613,18 @@ func (l *appFlowLowerer) param(p *gotreesitter.Node, first bool) (flowParam, boo
 	return flowParam{target: node, typ: typ, receiver: receiver}, true
 }
 
+func (l *appFlowLowerer) maybeNode(n *gotreesitter.Node) *flowNode {
+	return l.maybe(func() *flowNode { return l.node(n) })
+}
+
 func (l *appFlowLowerer) ifNode(n *gotreesitter.Node, line int) *flowNode {
-	out := flowOf(flowIf, line, l.node(l.field(n, "condition")), l.node(l.field(n, "consequence")), nil)
+	out := flowOf(flowIf, line, l.node(l.field(n, "condition")), l.maybeNode(l.field(n, "consequence")), nil)
 	at := out
 	for i := 0; i < n.ChildCount(); i++ {
 		if n.FieldNameForChild(i, l.lang) != "alternative" {
 			continue
 		}
-		next := l.node(n.Child(i))
+		next := l.maybeNode(n.Child(i))
 		if next == nil {
 			continue
 		}
@@ -649,20 +654,22 @@ func (l *appFlowLowerer) loop(n *gotreesitter.Node, line int) *flowNode {
 }
 
 func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
-	out := flowOf(flowTry, line, l.node(l.field(n, "body")))
+	out := flowOf(flowTry, line, l.maybeNode(l.field(n, "body")))
 	var after *flowNode
 	for _, c := range l.named(n) {
 		switch c.Type(l.lang) {
 		case "except_clause":
-			out.kids = append(out.kids, l.seq(c))
+			out.kids = append(out.kids, l.maybe(func() *flowNode { return l.seq(c) }))
 		case "catch_clause":
 			out.kids = append(out.kids, l.block(func() *flowNode {
 				caught := flowOf(flowAssign, line, l.node(l.field(c, "parameter")), nil)
 				caught.local = true
 				l.noteOrigin(caught.kids[0], "", true)
-				return scoped(flowOf(flowSeq, line, caught, l.node(l.field(c, "body"))))
+				return scoped(flowOf(flowSeq, line, caught, l.maybeNode(l.field(c, "body"))))
 			}))
-		case "finally_clause", "else_clause":
+		case "else_clause":
+			after = flowOf(flowSeq, line, after, l.maybe(func() *flowNode { return l.seq(c) }))
+		case "finally_clause":
 			after = flowOf(flowSeq, line, after, l.seq(c))
 		}
 	}
@@ -683,31 +690,35 @@ func (l *appFlowLowerer) switchNode(n *gotreesitter.Node, line int) *flowNode {
 		return out
 	}
 	for _, c := range l.named(body) {
-		var stmts, conds []*flowNode
-		for i := 0; i < c.ChildCount(); i++ {
-			child := c.Child(i)
-			if !child.IsNamed() {
-				continue
-			}
-			k := l.node(child)
-			if k == nil {
-				continue
-			}
-			if c.FieldNameForChild(i, l.lang) == "value" || child.Type(l.lang) == "case_pattern" {
-				if child.Type(l.lang) == "case_pattern" && len(k.kids) == 1 {
-					k = k.kids[0]
-				}
-				l.noteMethod(k)
-				conds = append(conds, k)
-			} else {
-				stmts = append(stmts, k)
-			}
-		}
-		block := flowOf(flowSeq, line, stmts...)
-		block.scope = !l.isPython
-		out.kids = append(out.kids, flowOf(flowCase, line, append([]*flowNode{block}, conds...)...))
+		out.kids = append(out.kids, l.maybe(func() *flowNode { return l.caseNode(c, line) }))
 	}
 	return out
+}
+
+func (l *appFlowLowerer) caseNode(c *gotreesitter.Node, line int) *flowNode {
+	var stmts, conds []*flowNode
+	for i := 0; i < c.ChildCount(); i++ {
+		child := c.Child(i)
+		if !child.IsNamed() {
+			continue
+		}
+		k := l.node(child)
+		if k == nil {
+			continue
+		}
+		if c.FieldNameForChild(i, l.lang) == "value" || child.Type(l.lang) == "case_pattern" {
+			if child.Type(l.lang) == "case_pattern" && len(k.kids) == 1 {
+				k = k.kids[0]
+			}
+			l.noteMethod(k)
+			conds = append(conds, k)
+		} else {
+			stmts = append(stmts, k)
+		}
+	}
+	block := flowOf(flowSeq, line, stmts...)
+	block.scope = !l.isPython
+	return flowOf(flowCase, line, append([]*flowNode{block}, conds...)...)
 }
 
 func (l *appFlowLowerer) importStatement(n *gotreesitter.Node) {

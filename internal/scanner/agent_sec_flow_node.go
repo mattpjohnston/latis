@@ -79,6 +79,7 @@ type flowParam struct {
 type originUndo struct {
 	name, origin string
 	had          bool
+	branch       int // conditional branches lowered before a declaration, see maybe
 }
 
 type flowFile struct {
@@ -92,7 +93,8 @@ type flowFile struct {
 	registered   map[string]*flowNode  // handler name to the marking registration
 	dispatched   map[string]*flowNode  // callee given the decoded tool arguments, to its caller
 	origins      map[string]string     // visible variable to the import its value was built from, "" when unknown
-	originLog    []originUndo          // writes to origins since the outermost function or class began
+	originLog    []originUndo          // writes to origins that an enclosing function, class, or branch may revisit
+	branches     int                   // conditional branches entered so far
 	declared     map[string]originUndo // origins the current JS/TS block shadows
 	nested       int                   // functions and classes around the node being lowered
 	inClass      bool                  // lowering a Python class body, whose functions take a receiver
@@ -101,6 +103,7 @@ type flowFile struct {
 	exempt       map[int]string        // line to the reason in its exemption comment
 	current      *flowNode             // function being lowered
 	depth        int
+	steps        int // nodes lowered and evaluated plus undo records replayed, the unit scan cost is linear in
 }
 
 var (
@@ -150,17 +153,44 @@ func (f *flowFile) importRef(local, ref string) {
 		n.local = true
 		f.localImports = append(f.localImports, n)
 	default:
-		delete(f.origins, local)
+		f.setOrigin(local, canonicalFlowRef(ref))
 		f.imports[local] = &flowVal{ref: canonicalFlowRef(ref)}
 	}
 }
 
 func (f *flowFile) setOrigin(name, origin string) {
-	if f.nested > 0 {
-		old, had := f.origins[name]
-		f.originLog = append(f.originLog, originUndo{name, old, had})
-	}
+	old, had := f.origins[name]
+	f.originLog = append(f.originLog, originUndo{name: name, origin: old, had: had})
 	f.origins[name] = origin
+}
+
+// maybe lowers a branch that may not run. A variable that held an agent SDK object before the branch
+// may still hold it afterwards, so its provenance outlives a reassignment inside.
+func (f *flowFile) maybe(lower func() *flowNode) *flowNode {
+	mark := len(f.originLog)
+	f.branches++
+	branch := f.branches
+	out := lower()
+	log := f.originLog[mark:]
+	f.originLog = f.originLog[:mark]
+	f.steps += len(log)
+	seen := map[string]bool{}
+	for _, u := range log {
+		if seen[u.name] {
+			continue
+		}
+		seen[u.name] = true
+		f.originLog = append(f.originLog, u) // only the oldest write matters to whoever undoes this
+		shadowed := f.declared[u.name].branch >= branch
+		if !shadowed && isAgentOrigin(u.origin) && !isAgentOrigin(f.origins[u.name]) {
+			f.origins[u.name] = u.origin
+		}
+	}
+	return out
+}
+
+func isAgentOrigin(ref string) bool {
+	return reFlowAgentModule.MatchString(ref) || reFlowServerName.MatchString(ref)
 }
 
 // enclose lowers a function or class body, whose bindings are not visible after it.
@@ -295,10 +325,7 @@ func (f *flowFile) call(line int, callee *flowNode, args []*flowNode) *flowNode 
 func (f *flowFile) provenance(n *flowNode) string {
 	for depth := 0; n != nil && depth < 8; depth++ {
 		if n.op == flowName {
-			if origin, ok := f.origins[n.name]; ok {
-				return origin
-			}
-			return f.imports[n.name].refName()
+			return f.origins[n.name]
 		}
 		if n.op != flowMember && n.op != flowCall && n.op != flowPass {
 			return ""
@@ -318,7 +345,7 @@ func (f *flowFile) noteOrigin(target *flowNode, origin string, local bool) {
 	case flowName:
 		if _, seen := f.declared[target.name]; local && f.declared != nil && !seen {
 			old, had := f.origins[target.name]
-			f.declared[target.name] = originUndo{target.name, old, had}
+			f.declared[target.name] = originUndo{target.name, old, had, f.branches}
 		}
 		f.setOrigin(target.name, origin)
 	case flowPattern, flowKeyword, flowSplat, flowPass:
