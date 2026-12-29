@@ -233,3 +233,139 @@ func TestSanitizedOriginURLAndGHHelpers(t *testing.T) {
 		t.Fatalf("ShowFileBounded missing = (got=%v, err=%v), want (nil, non-nil err)", got, err)
 	}
 }
+
+func TestVerifyRepoRootAndSSHTreeRejectSubdirectories(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := gitutil.Command(t.Context(), dir, args...)
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v: %v\n%s", dir, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(repo, "init", "-b", "main")
+	runGit(repo, "config", "user.name", "Test")
+	runGit(repo, "config", "user.email", "test@latis.invalid")
+	runGit(repo, "config", "commit.gpgsign", "false")
+
+	rootPolicy := "package root\n"
+	subPolicy := "package sub\n"
+	if err := os.MkdirAll(filepath.Join(repo, "policies"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "services", "a", "policies"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "policies", "x.rego"), []byte(rootPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "services", "a", "policies", "x.rego"), []byte(subPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-qm", "init")
+
+	linkedWT := filepath.Join(tmp, "linked-wt")
+	runGit(repo, "worktree", "add", "-q", "-b", "wt", linkedWT)
+	bareRepo := filepath.Join(tmp, "bare.git")
+	runGit(tmp, "clone", "--bare", "-q", repo, bareRepo)
+	bareEmpty := filepath.Join(tmp, "bare-empty.git")
+	runGit(tmp, "init", "--bare", "-q", bareEmpty)
+	nonRepo := filepath.Join(tmp, "non-repo")
+	if err := os.MkdirAll(nonRepo, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify a legitimate checkout directory with trailing whitespace is validated verbatim.
+	spaceRepo := filepath.Join(tmp, "repo ")
+	if err := os.MkdirAll(filepath.Join(spaceRepo, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runGit(spaceRepo, "init", "-b", "main")
+	runGit(spaceRepo, "config", "user.name", "Test")
+	runGit(spaceRepo, "config", "user.email", "test@latis.invalid")
+	runGit(spaceRepo, "config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(spaceRepo, "a.txt"), []byte("space-ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(spaceRepo, "add", ".")
+	runGit(spaceRepo, "commit", "-qm", "init space repo")
+	if err := gitutil.VerifyRepoRoot(t.Context(), spaceRepo); err != nil {
+		t.Fatalf("VerifyRepoRoot(%q) unexpected error: %v", spaceRepo, err)
+	}
+	spaceBytes, isLink, _, err := gitutil.NewSSHTree(t.Context(), spaceRepo, "HEAD").ReadEntry("a.txt")
+	if err != nil || isLink || string(spaceBytes) != "space-ok\n" {
+		t.Fatalf("SSHTree(%q).ReadEntry(a.txt) = (%q, %v, %v), want (\"space-ok\\n\", false, nil)", spaceRepo, string(spaceBytes), isLink, err)
+	}
+	if err := gitutil.VerifyRepoRoot(t.Context(), filepath.Join(spaceRepo, "sub")); err == nil {
+		t.Fatalf("VerifyRepoRoot(%q) expected error for subdirectory, got nil", filepath.Join(spaceRepo, "sub"))
+	}
+
+	t.Run("accepts_symlink_to_worktree_root", func(t *testing.T) {
+		repoLink := filepath.Join(tmp, "repo-link")
+		if err := os.Symlink(repo, repoLink); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := gitutil.VerifyRepoRoot(t.Context(), repoLink); err != nil {
+			t.Fatalf("VerifyRepoRoot(%q) unexpected error: %v", repoLink, err)
+		}
+	})
+
+	for _, okDir := range []string{repo, linkedWT, bareRepo, bareEmpty} {
+		if err := gitutil.VerifyRepoRoot(t.Context(), okDir); err != nil {
+			t.Fatalf("VerifyRepoRoot(%q) unexpected error: %v", okDir, err)
+		}
+	}
+	for _, badDir := range []string{
+		"",
+		filepath.Join(repo, "services", "a"),
+		filepath.Join(repo, ".git"),
+		filepath.Join(repo, ".git", "objects"),
+		filepath.Join(bareRepo, "objects"),
+		nonRepo,
+	} {
+		if err := gitutil.VerifyRepoRoot(t.Context(), badDir); err == nil {
+			t.Fatalf("VerifyRepoRoot(%q) expected error, got nil", badDir)
+		}
+	}
+
+	subDir := filepath.Join(repo, "services", "a")
+	subTree := gitutil.NewSSHTree(t.Context(), subDir, "HEAD")
+	if _, err := subTree.ListPaths(); !errors.Is(err, gitutil.ErrTreeIO) {
+		t.Fatalf("SSHTree(subdir).ListPaths error = %v, want ErrTreeIO", err)
+	}
+	if _, _, _, err := subTree.ReadEntry("policies/x.rego"); !errors.Is(err, gitutil.ErrTreeIO) {
+		t.Fatalf("SSHTree(subdir).ReadEntry error = %v, want ErrTreeIO", err)
+	}
+	if _, _, _, err := subTree.ReadEntryBounded("policies/x.rego", 1024); !errors.Is(err, gitutil.ErrTreeIO) {
+		t.Fatalf("SSHTree(subdir).ReadEntryBounded error = %v, want ErrTreeIO", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{name: "worktree_root", dir: repo},
+		{name: "bare_clone", dir: bareRepo},
+	} {
+		tree := gitutil.NewSSHTree(t.Context(), tc.dir, "HEAD")
+		gotRoot, isLink, _, err := tree.ReadEntry("policies/x.rego")
+		if err != nil || isLink || string(gotRoot) != rootPolicy {
+			t.Fatalf("%s ReadEntry(policies/x.rego) = (%q, %v, %v), want (%q, false, nil)", tc.name, string(gotRoot), isLink, err, rootPolicy)
+		}
+		gotSub, isLink, _, err := tree.ReadEntryBounded("services/a/policies/x.rego", 1024)
+		if err != nil || isLink || string(gotSub) != subPolicy {
+			t.Fatalf("%s ReadEntryBounded(services/a/policies/x.rego) = (%q, %v, %v), want (%q, false, nil)", tc.name, string(gotSub), isLink, err, subPolicy)
+		}
+	}
+}

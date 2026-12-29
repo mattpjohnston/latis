@@ -553,7 +553,7 @@ func gitDiffNameStatus(ctx context.Context, repoRoot, baseRef, headRef string) (
 }
 
 func gitTreeEntryMode(ctx context.Context, repoRoot, ref, relPath string) (string, bool) {
-	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", filepath.ToSlash(relPath))
+	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "--full-tree", "-z", ref, "--", filepath.ToSlash(relPath))
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		return "", false

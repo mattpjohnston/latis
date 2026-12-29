@@ -2390,8 +2390,11 @@ func readGitRegularBlob(ctx context.Context, repoRoot, ref, relPath string) ([]b
 }
 
 func readGitBoundedRegularBlob(ctx context.Context, repoRoot, ref, relPath string, maxBytes int64) ([]byte, bool, error) {
+	if err := gitutil.VerifyRepoRoot(ctx, repoRoot); err != nil {
+		return nil, false, err
+	}
 	norm := filepath.ToSlash(relPath)
-	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "-z", ref, "--", norm)
+	cmd := gitutil.Command(ctx, repoRoot, "ls-tree", "--full-tree", "-z", ref, "--", norm)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
