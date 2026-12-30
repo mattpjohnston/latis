@@ -8,8 +8,11 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/agentpolicy"
@@ -20,6 +23,19 @@ import (
 
 // MaxFileBytes is the maximum regular file size read by static repository and diff scans.
 const MaxFileBytes = 2 * 1024 * 1024
+
+const maxScanWorkers = 8
+
+func defaultScanWorkers() int {
+	return clampScanWorkers(runtime.GOMAXPROCS(0))
+}
+
+func clampScanWorkers(procs int) int {
+	if procs < 1 {
+		return 1
+	}
+	return min(procs, maxScanWorkers)
+}
 
 var (
 	skipDirs = map[string]bool{
@@ -81,6 +97,16 @@ func ScanRepo(ctx context.Context, repoRoot string, pol policy.Policy) (*model.S
 // ScanRepoWithOptions reads a repository through a symlink-confined os.Root and evaluates PQC posture,
 // optionally reusing and/or updating the .latis/audit-state.json coverage ledger.
 func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions) (*model.ScanResult, error) {
+	return scanRepoWithOptionsWorkers(ctx, repoRoot, pol, opts, defaultScanWorkers())
+}
+
+func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy.Policy, opts ScanOptions, workers int) (*model.ScanResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if pol.Pack != "" && !pol.Pack.IsValid() {
 		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll)
 	}
@@ -112,6 +138,9 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	walkErr := filepath.WalkDir(absRoot, func(walkPath string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if d.IsDir() {
 			if walkPath != absRoot && skipDirs[d.Name()] {
@@ -173,7 +202,10 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 	}
 
 	now := time.Now().UTC()
-	res, fileRecords := evaluateFilesWithAuditState(absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot))
+	res, fileRecords, evalErr := evaluateFilesWithAuditState(ctx, absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot), workers)
+	if evalErr != nil {
+		return nil, evalErr
+	}
 	res.SizeSkipped, res.SizeSkippedFiles = model.CapDisclosedPaths(sizeSkippedPaths)
 	res.NonRegularSkipped = nonRegularSkipped
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
@@ -273,7 +305,7 @@ func ScanRepoWithOptions(ctx context.Context, repoRoot string, pol policy.Policy
 
 // EvaluateFiles is the pure core engine over an in-memory file map with no filesystem or git I/O.
 func EvaluateFiles(repoLabel string, files map[string][]byte, pol policy.Policy, ledger *policy.FeedbackLedger, now time.Time) *model.ScanResult {
-	res, _ := evaluateFilesWithAuditState(repoLabel, files, pol, ledger, nil, ScanOptions{}, now, NewMapSSHTree(files))
+	res, _, _ := evaluateFilesWithAuditState(context.Background(), repoLabel, files, pol, ledger, nil, ScanOptions{}, now, NewMapSSHTree(files), defaultScanWorkers())
 	return res
 }
 
@@ -286,7 +318,87 @@ type scannedFileMeta struct {
 	hasParseError       bool
 }
 
+type fileScanJob struct {
+	rel               string
+	data              []byte
+	sha256            string
+	sshPath           bool
+	hasHardeningCross bool
+}
+
+type fileScanOutput struct {
+	posture        model.FilePosture
+	certsInspected int
+	assets         []model.Asset
+}
+
+func runFileScanJobs(
+	ctx context.Context,
+	jobs []fileScanJob,
+	pol policy.Policy,
+	sshTree SSHFileTree,
+	wafIdx *hardeningWAFIndex,
+	workers int,
+) ([]fileScanOutput, error) {
+	if len(jobs) == 0 {
+		return nil, ctx.Err()
+	}
+	outputs := make([]fileScanOutput, len(jobs))
+	if workers <= 1 || len(jobs) == 1 {
+		for i, job := range jobs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var fileAssets []model.Asset
+			fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx)
+			outputs[i] = fileScanOutput{
+				posture:        fp,
+				certsInspected: cCount,
+				assets:         fileAssets,
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return outputs, nil
+	}
+
+	poolSize := min(workers, len(jobs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(poolSize)
+	for range poolSize {
+		go func() {
+			defer wg.Done()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				raw := next.Add(1) - 1
+				if raw >= int64(len(jobs)) {
+					return
+				}
+				idx := int(raw)
+				job := jobs[idx]
+				var fileAssets []model.Asset
+				fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx)
+				outputs[idx] = fileScanOutput{
+					posture:        fp,
+					certsInspected: cCount,
+					assets:         fileAssets,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return outputs, nil
+}
+
 func evaluateFilesWithAuditState(
+	ctx context.Context,
 	repoLabel string,
 	files map[string][]byte,
 	pol policy.Policy,
@@ -295,25 +407,24 @@ func evaluateFilesWithAuditState(
 	opts ScanOptions,
 	now time.Time,
 	sshTree SSHFileTree,
-) (*model.ScanResult, []policy.AuditedFileRecord) {
+	workers int,
+) (*model.ScanResult, []policy.AuditedFileRecord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if workers <= 0 {
+		workers = defaultScanWorkers()
+	}
+
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 
-	var (
-		certsInspected  int
-		auditSkipped    int
-		postures        = make([]model.FilePosture, 0, len(paths))
-		assets          = []model.Asset{}
-		allFindings     = []model.Finding{}
-		parseErrorPaths []string
-		scannedMeta     []scannedFileMeta
-	)
-	if opts.SaveAuditState {
-		scannedMeta = make([]scannedFileMeta, 0, len(paths))
-	}
 	policyName := string(pol.Profile)
 	auditScope := pol.AuditScopeKey()
 	pack := pol.EffectivePack()
@@ -326,7 +437,14 @@ func evaluateFilesWithAuditState(
 		wafIdx = collectRepoWAFAssociations(files)
 	}
 
+	// Stage 1: evaluate audit-state skip eligibility serially before spawning workers
+	// so ledger reads stay serialized and job order matches sorted paths.
+	jobs := make([]fileScanJob, 0, len(paths))
+	auditSkipped := 0
 	for _, rel := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		data := files[rel]
 		var sha string
 		if opts.UseAuditState || opts.SaveAuditState {
@@ -338,13 +456,40 @@ func evaluateFilesWithAuditState(
 			auditSkipped++
 			continue
 		}
+		jobs = append(jobs, fileScanJob{
+			rel:               rel,
+			data:              data,
+			sha256:            sha,
+			sshPath:           sshPath,
+			hasHardeningCross: hasHardeningCross,
+		})
+	}
 
-		var fileAssets []model.Asset
-		fp, cCount := scanFileBytesWithContext(rel, data, pol, &fileAssets, sshTree, wafIdx)
-		certsInspected += cCount
-		postures = append(postures, fp)
-		relIsTest := isTestPath(rel)
-		for _, a := range fileAssets {
+	// Stage 2: scan each file into a pre-sized slice indexed by sorted path order.
+	outputs, runErr := runFileScanJobs(ctx, jobs, pol, sshTree, wafIdx, workers)
+	if runErr != nil {
+		return nil, nil, runErr
+	}
+
+	// Stage 3: aggregate per-file outputs in sorted path order so all downstream
+	// findings, assets, cross-file checks, and audit records match sequential execution.
+	var (
+		certsInspected  int
+		postures        = make([]model.FilePosture, 0, len(jobs))
+		assets          = []model.Asset{}
+		allFindings     = []model.Finding{}
+		parseErrorPaths []string
+		scannedMeta     []scannedFileMeta
+	)
+	if opts.SaveAuditState {
+		scannedMeta = make([]scannedFileMeta, 0, len(jobs))
+	}
+	for i, job := range jobs {
+		out := outputs[i]
+		certsInspected += out.certsInspected
+		postures = append(postures, out.posture)
+		relIsTest := isTestPath(job.rel)
+		for _, a := range out.assets {
 			if relIsTest || isTestPath(a.File) {
 				if !pol.FlagTestFiles {
 					continue
@@ -353,19 +498,19 @@ func evaluateFilesWithAuditState(
 			}
 			assets = append(assets, a)
 		}
-		allFindings = append(allFindings, fp.Findings...)
-		if fp.HasParseError && (!isTestPath(rel) || pol.FlagTestFiles) {
-			parseErrorPaths = append(parseErrorPaths, rel)
+		allFindings = append(allFindings, out.posture.Findings...)
+		if out.posture.HasParseError && (!relIsTest || pol.FlagTestFiles) {
+			parseErrorPaths = append(parseErrorPaths, job.rel)
 		}
 
 		if opts.SaveAuditState {
 			scannedMeta = append(scannedMeta, scannedFileMeta{
-				rel:                 rel,
-				sha256:              sha,
-				rawFindingCount:     len(fp.Findings),
-				assetCount:          len(fileAssets),
-				hasCrossFileSignals: fp.Needs != 0 || fp.Pins != 0 || fp.SSH.HasInclude || sshPath || hasHardeningCross,
-				hasParseError:       fp.HasParseError,
+				rel:                 job.rel,
+				sha256:              job.sha256,
+				rawFindingCount:     len(out.posture.Findings),
+				assetCount:          len(out.assets),
+				hasCrossFileSignals: out.posture.Needs != 0 || out.posture.Pins != 0 || out.posture.SSH.HasInclude || job.sshPath || job.hasHardeningCross,
+				hasParseError:       out.posture.HasParseError,
 			})
 		}
 	}
@@ -506,7 +651,7 @@ func evaluateFilesWithAuditState(
 		ParseErrorFiles:   parseErrorFiles,
 		Assets:            assets,
 		HardeningControls: hardeningControls,
-	}, fileRecords
+	}, fileRecords, nil
 }
 
 func packRuleIDSet(pack model.PackID) map[model.RuleID]bool {
