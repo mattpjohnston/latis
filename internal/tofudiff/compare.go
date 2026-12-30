@@ -2,6 +2,7 @@ package tofudiff
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ func ComparePlanFile(planPath string, opts Options) Result {
 // CompareTwoPlanBytes evaluates semantic non-regression (H ⊆ B) comparing two rendered
 // `tofu show -json` plans or state snapshots.
 func CompareTwoPlanBytes(baseBytes, headBytes []byte, opts Options) Result {
+	opts.verify = model.ProofCommand{Name: "tofu-diff", NoExec: opts.NoExec, ObligationID: opts.ObligationID}.Rerun("--base-plan", "base.json", "--head-plan", "head.json")
 	return compareTwoPlanSources("", "", baseBytes, headBytes, opts)
 }
 
@@ -83,6 +85,8 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 		LookPath:     opts.LookPath,
 		ExecCmd:      opts.ExecCmd,
 	}
+	cmd := model.ProofCommand{Name: "tofu-diff", Repo: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA, NoExec: opts.NoExec, ObligationID: opts.ObligationID}
+	cmpOpts.verify = cmd.Rerun("--plan", opts.RelPath)
 	res := Result{
 		Schema:  SchemaVersion,
 		Repo:    strings.TrimSpace(opts.RepoRoot),
@@ -428,6 +432,30 @@ func finalizeResult(
 	res.Error = errMsg
 	res.Unsupported = unsupported
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	if !outcome.IsSatisfied() {
+		res.Verify = opts.verify
+		if res.Verify == "" {
+			cmd := model.ProofCommand{Name: "tofu-diff", NoExec: opts.NoExec, ObligationID: opts.ObligationID}
+			if res.BaseFile != "" {
+				res.Verify = cmd.Rerun("--base-plan", res.BaseFile, "--head-plan", res.File)
+			} else {
+				res.Verify = cmd.Rerun("--plan", cmp.Or(res.File, "plan.json"))
+			}
+		}
+		res.Triage = model.TriageSolverUnknown
+		switch {
+		case outcome == model.OutcomeDisproven:
+			res.Triage = model.TriageReachableViolation
+			res.Fix = "Restore the resource's base access and protection settings in source, then regenerate the plan."
+			res.Breaks = "New connections may fail or a resource may need replacement."
+		case reason == model.ReasonCheckerUnavailable || reason == model.ReasonExecDisabled:
+			res.Fix = "Render the binary plan with tofu show -json in a trusted environment and supply the JSON."
+			res.Breaks = "Rendered plans can expose sensitive values."
+		default:
+			res.Fix = "Regenerate a complete JSON plan with the reported resource values resolved."
+			res.Breaks = "Resolving unknown values may require provider access."
+		}
+	}
 	res.Obligation = buildObligation(opts, res.baseDigest, res.headDigest, outcome, reason, complete, unsupported, res.Counterexample, res.UsedExec)
 	return res
 }

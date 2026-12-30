@@ -451,10 +451,26 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		sizeSkippedPaths = append(sizeSkippedPaths, tfSkipped...)
 	}
 
+	cmd := policy.DiffCommand(absRoot, string(pol.Profile), pack, gitRange)
+	if opts.FailOnCompat {
+		cmd += " --fail-on-compat"
+	}
 	var agentPolicyDiff *model.AgentPolicyDiffSummary
 	if runAgentSec {
 		var policyRegs []model.Finding
 		agentPolicyDiff, policyRegs = evaluateAgentPolicyDiff(baseTree, headTree)
+		for i := range policyRegs {
+			if agentPolicyDiff.Triage == "" {
+				agentPolicyDiff.Triage = model.TriageSolverUnknown
+				if agentPolicyDiff.ReasonCode == model.ReasonSpecWeakened {
+					agentPolicyDiff.Triage = model.TriageSpecWeakened
+				}
+				agentPolicyDiff.Fix = policyRegs[i].Remediation
+				agentPolicyDiff.Breaks = "Agents may lose access to tools or files."
+			}
+			agentPolicyDiff.Verify = cmd
+			policyRegs[i].DriftDetails = &model.DriftDetails{RepairHints: agentPolicyDiff.RepairHints}
+		}
 		regressions = append(regressions, policyRegs...)
 	}
 	var manifestDiff *model.MCPManifestDiff
@@ -504,7 +520,34 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		ChangedFiles:     resultChanged,
 	}
 	res.ComputeDecision(opts.FailOnCompat)
+	addRepairHints(regressions, cmd)
+	addRepairHints(compatIssues, cmd)
 	return res, nil
+}
+
+func addRepairHints(findings []model.Finding, cmd string) {
+	for i := range findings {
+		f := &findings[i]
+		if f.DriftDetails != nil {
+			continue // Policy and manifest comparisons supply their own diagnostics.
+		}
+		h := model.RepairHints{
+			Fix:    cmp.Or(f.Remediation, "Restore the base configuration for this finding."),
+			Verify: cmd, Triage: model.TriageReachableViolation,
+			Breaks: "Older clients may need an upgrade.",
+		}
+		switch f.RuleID {
+		case policy.RuleCompatMismatch:
+			h.Breaks = "Upgrading the runtime may require rebuilding deployment images."
+		case policy.RuleGateHardeningRegression:
+			h.Breaks = "Restored controls may reject previously accepted requests."
+		case policy.RuleGateSupplyChainRegression:
+			h.Breaks = "CI jobs may need new pins or narrower permissions."
+		case policy.RuleGateAgentSecRegression:
+			h.Breaks = "Agents may lose access to tools or files."
+		}
+		f.DriftDetails = &model.DriftDetails{RepairHints: h}
+	}
 }
 
 // EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
@@ -982,14 +1025,7 @@ func evaluateAgentPolicyDiff(baseTree, headTree *gitutil.SSHTree) (*model.AgentP
 	}
 
 	diffRes := agentpolicy.ComparePolicies(basePol, headPol)
-	summary := &model.AgentPolicyDiffSummary{
-		Outcome:        diffRes.Outcome,
-		ReasonCode:     diffRes.ReasonCode,
-		Summary:        diffRes.Summary,
-		BaseDigest:     diffRes.BaseDigest,
-		HeadDigest:     diffRes.HeadDigest,
-		Counterexample: diffRes.Counterexample,
-	}
+	summary := &diffRes
 	switch diffRes.Outcome {
 	case model.OutcomeProven:
 		return summary, nil
@@ -1001,13 +1037,13 @@ func evaluateAgentPolicyDiff(baseTree, headTree *gitutil.SSHTree) (*model.AgentP
 		return summary, []model.Finding{newAgentPolicyRegression(
 			"agent-policy-expanded",
 			fmt.Sprintf("Agent execution policy %s expanded permitted actions: %s", rel, detail),
-			"Revert the policy expansion so every action allowed by head .latis/agent-policy.json is already allowed by base (H ⊆ B).",
+			diffRes.Fix,
 		)}
 	default:
 		return summary, []model.Finding{newAgentPolicyRegression(
 			"agent-policy-unknown",
 			fmt.Sprintf("Agent execution policy %s non-expansion verification returned %s (%s): %s", rel, diffRes.Outcome, diffRes.ReasonCode, diffRes.Summary),
-			"Simplify write_globs or policy rules so semantic non-expansion (H ⊆ B) can be proven deterministically.",
+			diffRes.Fix,
 		)}
 	}
 }

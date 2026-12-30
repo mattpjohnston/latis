@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/rustproof"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func writeRustFile(t *testing.T, root, rel, content string) string {
@@ -324,6 +325,7 @@ fn check_val(x: u8) -> u8 {
 			if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonSpecWeakened {
 				t.Fatalf("expected disproven/spec_weakened, got %+v", res)
 			}
+			testutil.CheckRepair(t, res, "spec_weakened", "proof "+string(tc.mode), tc.relDir, baseSHA, headSHA, "--no-exec")
 			if res.Counterexample == nil || res.Counterexample.ObligationID != rustproof.AntiDriftObligationID {
 				t.Fatalf("expected counterexample %s, got %+v", rustproof.AntiDriftObligationID, res.Counterexample)
 			}
@@ -405,6 +407,7 @@ func TestVerifyProjectTrustHolesAndVacuity(t *testing.T) {
 			if res.Obligation.Method != model.MethodDeterministicGitTree {
 				t.Fatalf("expected deterministic_git_tree, got %q", res.Obligation.Method)
 			}
+			testutil.CheckRepair(t, res, "reachable_violation", "--no-exec")
 			if len(res.TrustHoles) == 0 || res.TrustHoles[0].Kind != tc.wantKind {
 				t.Fatalf("expected trust hole %q, got %+v", tc.wantKind, res.TrustHoles)
 			}
@@ -415,7 +418,7 @@ func TestVerifyProjectTrustHolesAndVacuity(t *testing.T) {
 func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 	t.Parallel()
 
-	verusDir := t.TempDir()
+	verusDir := filepath.Join(t.TempDir(), "crate $(id)")
 	writeRustFile(t, verusDir, "src/lib.rs", "verus! { pub proof fn ok(x: int) requires x >= 0 ensures x >= 0 {} }\n")
 
 	kaniDir := t.TempDir()
@@ -429,6 +432,7 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 			ProjectDir: verusDir,
 			NoExec:     true,
 		})
+		testutil.CheckRepair(t, res, "solver_unknown", "--no-exec", "proof verus '"+verusDir+"'")
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonExecDisabled ||
 			res.Obligation.Evidence.Kind != model.EvidenceReplayableObligation {
 			t.Fatalf("unexpected no-exec result: %+v", res)
@@ -442,6 +446,7 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 			ProjectDir: verusDir,
 			LookPath:   func(string) (string, error) { return "", exec.ErrNotFound },
 		})
+		testutil.CheckRepair(t, res, "solver_unknown", "proof verus")
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonCheckerUnavailable {
 			t.Fatalf("unexpected missing verus result: %+v", res)
 		}
@@ -494,6 +499,9 @@ func TestVerifyProjectMissingCheckerAndExec(t *testing.T) {
 						return tc.out, tc.runErr
 					},
 				})
+				if tc.wantOutcome == model.OutcomeProven {
+					testutil.CheckRepair(t, res, "")
+				}
 				if !slices.Equal(gotArgs, []string{"--no-cheating", "--crate-type=lib", "src/lib.rs"}) {
 					t.Fatalf("verus case %s: got args %v, want [--no-cheating --crate-type=lib src/lib.rs]", tc.name, gotArgs)
 				}

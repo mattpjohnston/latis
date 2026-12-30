@@ -15,6 +15,9 @@ Latis serves humans reading CLI/PR/Markdown reports and software agents consumin
 
 ## CLI and MCP ergonomics
 
+- `latis skill` lists embedded skills. Use `--json` for names and descriptions or `latis skill <name>` for the exact `SKILL.md` contents. Neither operation needs a checkout.
+- Report `fix`, `verify`, `breaks` and `triage` on diff findings and unsuccessful SSH, Tofu, policy, SMT certificate and Rust proof results. Keep advice outside receipt-bound counterexamples. Preserve `--no-exec` in reruns and never infer an induction gap from an inconclusive or unrun check.
+
 - Use explicit, deterministic exit codes in `latis verify-step`, `latis proof` (`lrat|lean|sshd-diff|tofu-diff|smt-cert|quint|verus|kani|policy-diff`), and `latis receipt verify`: `0` passed, `proven`, or verified/accepted, `1` failed verification, `disproven`, `unknown`, review required, or `--require-verified` not satisfied, `2` invalid flags, plans, receipts, or IO/git errors. (`latis scan` exits `0` with error-severity findings unless `--fail-on-error` is set; `latis diff` exits `1` on evaluated gate failures and `2` on invalid flags, missing paths, or nonexistent refs; `latis fleet claim|renew|release` exit `0` on success, `1` on lease conflicts, stale fencing tokens, budget exhaustion, or checkpoint errors, and `2` on invalid flags.)
 - Keep `latis mcp` passive by default (`--allow-exec=false`) and expose a minimal 7-tool surface (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) with no ambient file-write tools (`latis_receipt_verify` is strictly passive even when `--allow-exec=true`).
 - Report agent-policy enforcement strength explicitly across four levels (`declared`, `evaluated`, `actively_enforced`, `externally_verified`) so passive evaluation and external CLI runs are never conflated with active BYOK tool mediation.
@@ -28,8 +31,6 @@ The contracts below describe planned design direction and are not yet shipped in
 
 - Separate model edits from requirement weakening with a two-level `model_changes` contract. Keep `disproven / spec_weakened` strictly for weakened requirements such as invariants, temporal properties, assumptions, or theorem signatures. In standalone `latis proof`, disclose `model_changes` prominently in text and JSON and record `model_changed_since_base` in obligation assumptions. In automated acceptance (`latis verify-step` and `latis receipt verify`), fail closed as `unknown` (`complete_for_scope: false`) when `model_changes` is non-empty until owner-approved.
 - Emit concise delta-only counterexample traces instead of raw checker logs, for example by parsing Quint `--out-itf` JSON so state 0 prints the initial state and each following step prints changed fields only.
-- Standardize additive `{fix, verify, breaks, triage}` diagnostic fields on proof and diff counterexample reports to supply a concrete repair hint, minimal rerun command, tradeoff note, and failure class. Use `triage` to distinguish reachable violations from inductive-strengthening gaps, `spec_weakened`, `model_changed`, and `solver_unknown`.
-- Add single-command skill onboarding via `latis skill` to print embedded `skills/*.md` guidance directly from the static binary while keeping `latis mcp` passive by default, with no ambient file-write tools.
 
 ## Unacceptable friction
 

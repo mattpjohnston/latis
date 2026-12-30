@@ -17,26 +17,6 @@ type commandHelp struct {
 	about string
 }
 
-var topLevelCommands = []commandHelp{
-	{"latis scan [path] [flags]", "Scan a repo into findings, CycloneDX CBOM, and SARIF"},
-	{"latis diff [path] [flags]", "Gate a PR range (base..head) for downgrades"},
-	{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
-	{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
-	{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
-	{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, export, map)"},
-	{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
-	{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
-	{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
-	{"latis fleet <subcommand>", "Scan, migrate, verify rollouts, and lease tasks across repos"},
-	{"latis rollup [files...] [flags]", "Aggregate CBOMs into estate reports and SQL"},
-	{"latis init [path] [flags]", "Generate CI and coding-agent adapters"},
-	{"latis mcp [flags]", "Serve passive tools over MCP stdio"},
-	{"latis feedback set [flags]", "Record triage or a dated waiver"},
-	{"latis audit <status|set> [flags]", "Inspect or update the coverage ledger"},
-	{"latis version", "Print version"},
-	{"latis help [command]", "Show help for a command"},
-}
-
 var (
 	fleetCommands = []commandHelp{
 		{"latis fleet run [flags]", "Scan, probe, roll up, and optionally migrate repos"},
@@ -68,7 +48,26 @@ func printTopLevelUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, output.WrapText("latis: deterministic post-quantum cryptography, security hardening, agent-sec, and supply-chain scanner with a PR downgrade gate, planner, migration runner, live verifier, proofs, and receipts",
 		output.TextWidth, "", "  "))
 	_, _ = fmt.Fprintln(w)
-	printCommands(w, topLevelCommands)
+	printCommands(w, []commandHelp{
+		{"latis scan [path] [flags]", "Scan a repo into findings, CycloneDX CBOM, and SARIF"},
+		{"latis diff [path] [flags]", "Gate a PR range (base..head) for downgrades"},
+		{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
+		{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
+		{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
+		{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, export, map)"},
+		{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
+		{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
+		{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
+		{"latis fleet <subcommand>", "Scan, migrate, verify rollouts, and lease tasks across repos"},
+		{"latis rollup [files...] [flags]", "Aggregate CBOMs into estate reports and SQL"},
+		{"latis init [path] [flags]", "Generate CI and coding-agent adapters"},
+		{"latis skill [list|<name>]", "List embedded skills or print a SKILL.md file"},
+		{"latis mcp [flags]", "Serve passive tools over MCP stdio"},
+		{"latis feedback set [flags]", "Record triage or a dated waiver"},
+		{"latis audit <status|set> [flags]", "Inspect or update the coverage ledger"},
+		{"latis version", "Print version"},
+		{"latis help [command]", "Show help for a command"},
+	})
 	_, _ = fmt.Fprintln(w, "\nRun 'latis help <command>' for flags.")
 }
 
@@ -99,6 +98,7 @@ var (
 		"probe":       true,
 		"rollup":      true,
 		"init":        true,
+		"skill":       true,
 		"mcp":         true,
 	}
 	twoLevelHelpCommands = map[string]map[string]bool{

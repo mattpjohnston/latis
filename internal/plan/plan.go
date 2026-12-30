@@ -562,14 +562,14 @@ func allLiveProbeURIs(files []string) bool {
 func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, pol string, pack model.PackID, isFinalRepoStep bool) []string {
 	policyFlag := ""
 	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
-		policyFlag = " --policy " + shellQuoteIfNeeded(pol)
+		policyFlag = " --policy " + model.ShellArg(pol)
 	}
 	if scope == ScopeLiveInfra {
 		if id == "w3-live-exposure-drift" {
 			if allLiveProbeURIs(files) {
 				quoted := make([]string, 0, len(files))
 				for _, f := range files {
-					quoted = append(quoted, shellQuoteIfNeeded(f))
+					quoted = append(quoted, model.ShellArg(f))
 				}
 				return []string{fmt.Sprintf("latis probe %s%s --pack hardening --fail-on-error", strings.Join(quoted, " "), policyFlag)}
 			}
@@ -577,13 +577,13 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		}
 		quoted := make([]string, 0, len(files))
 		for _, f := range files {
-			quoted = append(quoted, shellQuoteIfNeeded(f))
+			quoted = append(quoted, model.ShellArg(f))
 		}
 		return []string{fmt.Sprintf("latis probe %s%s --fail-on-error", strings.Join(quoted, " "), policyFlag)}
 	}
-	rangeArg := shellQuoteIfNeeded(baseBranch + "..HEAD")
-	stepArg := shellQuoteIfNeeded(id)
-	baseArg := shellQuoteIfNeeded(baseBranch)
+	rangeArg := model.ShellArg(baseBranch + "..HEAD")
+	stepArg := model.ShellArg(id)
+	baseArg := model.ShellArg(baseBranch)
 	stepPostCmd := func(packFlag string) string {
 		if isFinalRepoStep {
 			return fmt.Sprintf("latis scan .%s%s --fail-on-error", policyFlag, packFlag)
@@ -633,7 +633,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 				if dir == "." {
 					cmds = append(cmds, "go build ./...")
 				} else {
-					cmds = append(cmds, fmt.Sprintf("cd %s && go build ./...", shellQuoteIfNeeded(filepath.ToSlash(dir))))
+					cmds = append(cmds, fmt.Sprintf("cd %s && go build ./...", model.ShellArg(filepath.ToSlash(dir))))
 				}
 				break
 			}
@@ -642,7 +642,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 	case "w2-tls-go":
 		cmds := []string{}
 		if dir := commonGoDir(files); dir != "" && dir != "." {
-			cmds = append(cmds, fmt.Sprintf("cd %s && go build ./... && go test ./...", shellQuoteIfNeeded(dir)))
+			cmds = append(cmds, fmt.Sprintf("cd %s && go build ./... && go test ./...", model.ShellArg(dir)))
 		} else {
 			cmds = append(cmds, "go build ./... && go test ./...")
 		}
@@ -652,7 +652,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		cmds := []string{}
 		for _, f := range files {
 			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
-				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", model.ShellArg(f)))
 			}
 		}
 		cmds = append(cmds, diffCmd)
@@ -661,7 +661,7 @@ func buildVerifyCmds(id string, scope Scope, baseBranch string, files []string, 
 		cmds := []string{}
 		for _, f := range files {
 			if strings.Contains(strings.ToLower(filepath.Base(f)), "sshd_config") {
-				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", shellQuoteIfNeeded(f)))
+				cmds = append(cmds, fmt.Sprintf("latis verify --sshd-config %s", model.ShellArg(f)))
 			}
 		}
 		cmds = append(cmds, diffCmd, postCmd)
@@ -716,21 +716,4 @@ func formatCodeList(items []string) []string {
 		out[i] = mdCodeSpan(s)
 	}
 	return out
-}
-
-func shellQuoteIfNeeded(s string) string {
-	safe := s != ""
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' {
-			continue
-		}
-		safe = false
-		break
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

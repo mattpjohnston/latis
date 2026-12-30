@@ -89,6 +89,49 @@ func (c loadedCrate) hasCargoTOML() bool {
 	return false
 }
 
+func (opts *Options) repairHints(outcome model.CheckOutcome, reason model.ReasonCode, hasHoles bool) model.RepairHints {
+	if outcome.IsSatisfied() {
+		return model.RepairHints{}
+	}
+	cmd := model.ProofCommand{
+		Name: string(opts.Mode), Path: opts.ProjectDir, Repo: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA,
+		NoExec: opts.NoExec, ObligationID: opts.ObligationID,
+	}
+	// A relative crate path could resolve under the caller's subdirectory.
+	if opts.RepoRoot != "" && opts.RelDir != "" && opts.RelDir != "." {
+		cmd.Path = filepath.Join(opts.RepoRoot, filepath.FromSlash(opts.RelDir))
+	}
+	var args []string
+	if len(opts.Entries) > 0 {
+		args = append(args, "--entries", strings.Join(opts.Entries, ","))
+	}
+	if len(opts.Harnesses) > 0 {
+		args = append(args, "--harnesses", strings.Join(opts.Harnesses, ","))
+	}
+	h := model.RepairHints{Verify: cmd.Rerun(args...), Triage: model.TriageSolverUnknown}
+	switch {
+	case reason == model.ReasonSpecWeakened:
+		h.Triage = model.TriageSpecWeakened
+		h.Fix = "Restore the tracked base contracts, assertions and harnesses."
+		h.Breaks = "The implementation may need changes to meet the original contract."
+	case hasHoles:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Replace the reported bypass or vacuous check with a checked proof."
+		h.Breaks = "Previously assumed claims may fail verification."
+	case reason == model.ReasonCounterexampleFound:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Correct the failing behavior and replay the Kani harness at the same bound."
+		h.Breaks = "Callers relying on the old behavior may need changes."
+	case reason == model.ReasonExecDisabled || reason == model.ReasonCheckerUnavailable:
+		h.Fix = "Run the " + string(opts.Mode) + " checker in a trusted environment with execution enabled."
+		h.Breaks = "The Rust toolchain may execute project build scripts."
+	default:
+		h.Fix = "Check the selected proof targets and resolve the verifier diagnostics."
+		h.Breaks = "Rechecking all targets may increase build time."
+	}
+	return h
+}
+
 // VerifyProject runs base-ref anti-drift (when RepoRoot, BaseSHA, and HeadSHA are set),
 // static trust-hole and vacuity checks, optional execution control (--no-exec), and
 // external `verus` or `cargo-kani`/`kani` verification inside an isolated snapshot.
@@ -203,6 +246,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		}
 		return Result{
 			Schema:          SchemaVersion,
+			RepairHints:     opts.repairHints(outcome, reason, len(holes) > 0),
 			Mode:            mode,
 			BaseSHA:         resBaseSHA,
 			HeadSHA:         resHeadSHA,

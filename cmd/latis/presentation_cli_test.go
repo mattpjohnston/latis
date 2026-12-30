@@ -121,6 +121,11 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read compat PR comment: %v", err)
 		}
+		for _, label := range []string{"Triage:", "reachable_violation", "Fix:", "Breaks:", "Verify:", "--fail-on-compat"} {
+			if !strings.Contains(textRes.stdout, label) || !strings.Contains(string(mdBytes), label) {
+				t.Errorf("missing %q in terminal or PR diagnostic", label)
+			}
+		}
 		if !strings.Contains(string(mdBytes), "### Latis PQC gate: FAIL (0 regressions, 1 compatibility warning)") {
 			t.Fatalf("expected PR comment FAIL heading matching exit code 1 under --fail-on-compat, got:\n%s", string(mdBytes))
 		}

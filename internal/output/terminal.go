@@ -276,11 +276,11 @@ func RenderDiffText(res *model.DiffResult) string {
 			writeWrappedText(&b, "\nNext: ", "head .latis/agent-policy.json is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy; perform human review of .latis/agent-policy.json and use manual merge approval once verified.")
 		} else {
 			writeWrappedText(&b, "\nNext: ", "semantic non-expansion (H ⊆ B) returned unknown and fails closed; perform human review and manual merge, or simplify .latis/agent-policy.json globs or rules and re-run:")
-			writeTextCommand(&b, diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range))
+			writeTextCommand(&b, policy.DiffCommand(res.Repo, res.Policy, res.Pack, res.Range))
 		}
 	case isPureAgentPolicyExpansionDiff(res):
 		writeWrappedText(&b, "\nNext: ", "narrow write_globs, allowed_tools, or resource caps, or restore/extend require_approval_for in .latis/agent-policy.json so every head action is permitted by base (H ⊆ B), then re-run:")
-		writeTextCommand(&b, diffCommandForContext(res.Repo, res.Policy, res.Pack, res.Range))
+		writeTextCommand(&b, policy.DiffCommand(res.Repo, res.Policy, res.Pack, res.Range))
 	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
 		b.WriteString("\nNext (run from a checkout of the compared head revision):\n")
 		writeTextCommand(&b, planCommandForContext(res.Repo, res.Policy, res.Pack, res.Range, false))
@@ -334,10 +334,10 @@ func waivableFingerprint(res *model.DiffResult) model.Fingerprint {
 func waiverCommand(repo string, fp model.Fingerprint) string {
 	target := "."
 	if strings.TrimSpace(repo) != "" {
-		target = shellQuoteIfNeeded(repo)
+		target = model.ShellArg(repo)
 	}
 	return fmt.Sprintf("latis feedback set --repo %s --fingerprint %s --status false_positive --reason \"...\"",
-		target, shellQuoteIfNeeded(string(fp)))
+		target, model.ShellArg(string(fp)))
 }
 
 func writeTextAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDiffSummary) {
@@ -413,7 +413,9 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 		}
 	}
 	fmt.Fprintf(b, "  Finding: %s\n", model.SanitizeDisplayText(f.Message))
-	if f.Remediation != "" {
+	if f.DriftDetails != nil {
+		f.WriteRepairText(b)
+	} else if f.Remediation != "" {
 		b.WriteString(WrapText(model.SanitizeDisplayText(f.Remediation), TextWidth, "  Next: ", "    ") + "\n")
 	}
 }
@@ -505,24 +507,6 @@ func counterexampleFieldString(in map[string]any, key string) (string, bool) {
 	return fmt.Sprintf("%v", raw), true
 }
 
-func diffCommandForContext(repo, pol string, pack model.PackID, gitRange string) string {
-	target := "."
-	if strings.TrimSpace(repo) != "" {
-		target = shellQuoteIfNeeded(repo)
-	}
-	parts := []string{"latis", "diff", target}
-	if trimmedRange := strings.TrimSpace(gitRange); trimmedRange != "" && trimmedRange != "main..HEAD" {
-		parts = append(parts, "--range", shellQuoteIfNeeded(trimmedRange))
-	}
-	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
-		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
-	}
-	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackSupplyChain || pack == model.PackAll {
-		parts = append(parts, "--pack", string(pack))
-	}
-	return strings.Join(parts, " ")
-}
-
 func formatFindingEvidence(f model.Finding) string {
 	ev := formatEvidence(f.AuditStatus, f.EvidenceSource)
 	if f.ManualAssertion || strings.EqualFold(strings.TrimSpace(f.Origin), "manual") {
@@ -541,14 +525,14 @@ func formatFindingEvidence(f model.Finding) string {
 func planCommandForContext(repo, pol string, pack model.PackID, gitRange string, includeTests bool) string {
 	target := "."
 	if strings.TrimSpace(repo) != "" {
-		target = shellQuoteIfNeeded(repo)
+		target = model.ShellArg(repo)
 	}
 	parts := []string{"latis", "plan", target}
 	if base := baseRefFromRange(gitRange); base != "" && base != "main" {
-		parts = append(parts, "--base", shellQuoteIfNeeded(base))
+		parts = append(parts, "--base", model.ShellArg(base))
 	}
 	if pol != "" && pol != string(policy.ProfileNSAHybrid2026) {
-		parts = append(parts, "--policy", shellQuoteIfNeeded(pol))
+		parts = append(parts, "--policy", model.ShellArg(pol))
 	}
 	if pack == model.PackHardening || pack == model.PackAgentSec || pack == model.PackSupplyChain || pack == model.PackAll {
 		parts = append(parts, "--pack", string(pack))
@@ -569,23 +553,6 @@ func baseRefFromRange(gitRange string) string {
 		base, _, _ = strings.Cut(gitRange, "..")
 	}
 	return strings.TrimSpace(base)
-}
-
-func shellQuoteIfNeeded(s string) string {
-	safe := s != ""
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' {
-			continue
-		}
-		safe = false
-		break
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func formatLocation(file string, line int) string {

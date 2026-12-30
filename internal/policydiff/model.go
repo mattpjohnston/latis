@@ -86,6 +86,7 @@ func formatForPath(p string) (Format, bool) {
 
 // Options configures policy containment evaluation.
 type Options struct {
+	verify       string
 	Format       Format
 	ObligationID string
 	LatisVersion string
@@ -104,6 +105,7 @@ type RangeOptions struct {
 
 // Result is the complete `latis-policy-diff/v1` evaluation report and receipt obligation.
 type Result struct {
+	model.RepairHints
 	Schema         string                  `json:"schema"`
 	Repo           string                  `json:"repo,omitempty"`
 	Path           string                  `json:"path,omitempty"`
@@ -615,5 +617,6 @@ func RenderText(res Result) string {
 		}
 		fmt.Fprintf(&b, "  Reproducible: %t\n", res.Counterexample.ReproducibleInEvaluator)
 	}
+	res.WriteRepairText(&b)
 	return b.String()
 }

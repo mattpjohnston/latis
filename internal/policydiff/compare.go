@@ -36,6 +36,10 @@ var (
 
 // CompareBytes evaluates semantic containment (H ⊆ B) for single base and head policy contents.
 func CompareBytes(format Format, baseName string, baseBytes []byte, headName string, headBytes []byte, opts Options) Result {
+	opts.Format = format
+	if opts.verify == "" {
+		opts.verify = opts.fileCommand(baseName, headName)
+	}
 	start := time.Now()
 	fmtSel, err := resolveFormat(format, baseName, headName)
 	if err != nil {
@@ -65,9 +69,15 @@ func CompareBytes(format Format, baseName string, baseBytes []byte, headName str
 	return res
 }
 
+func (o *Options) fileCommand(base, head string) string {
+	cmd := model.ProofCommand{Name: "policy-diff", ObligationID: o.ObligationID}
+	return cmd.Rerun("--base-file", base, "--head-file", head)
+}
+
 // CompareFiles reads basePath and headPath with symlink rejection and bounded regular-file
 // checks via os.OpenRoot, then evaluates semantic containment (H ⊆ B).
 func CompareFiles(basePath, headPath string, opts Options) Result {
+	opts.verify = opts.fileCommand(basePath, headPath)
 	start := time.Now()
 	baseBytes, err := readSingleLocalFile(basePath, MaxPolicyBytes)
 	if err != nil {
@@ -109,6 +119,8 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	if cmpOpts.Format == "" {
 		cmpOpts.Format = FormatAuto
 	}
+	cmd := model.ProofCommand{Name: "policy-diff", Path: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA, ObligationID: opts.ObligationID}
+	cmpOpts.verify = cmd.Rerun("--path", opts.RelPath)
 	cleanRel, relErr := validateRepoRelTarget(opts.RelPath)
 	res := Result{
 		Schema:  SchemaVersion,
@@ -1058,6 +1070,21 @@ func finalizeResult(
 	res.Error = errMsg
 	res.Unsupported = unsupported
 	res.ElapsedMS = float64(time.Since(start).Microseconds()) / 1000.0
+	if !outcome.IsSatisfied() {
+		res.Verify = opts.verify
+		if opts.Format != "" && opts.Format != FormatAuto {
+			res.Verify += " --format " + model.ShellArg(string(opts.Format))
+		}
+		if outcome == model.OutcomeDisproven {
+			res.Triage = model.TriageReachableViolation
+			res.Fix = "Narrow the matching grant or restore the base denial for this request."
+			res.Breaks = "Callers relying on the new access may be denied."
+		} else {
+			res.Triage = model.TriageSolverUnknown
+			res.Fix = "Check the complete policy set and rewrite unsupported rules without changing their meaning."
+			res.Breaks = "A wider policy scope may require reviewing additional grants."
+		}
+	}
 	res.Obligation = buildObligation(opts, res.baseDigest, res.headDigest, outcome, reason, complete, unsupported, assumptionsForResult(res), res.Counterexample)
 	return res
 }

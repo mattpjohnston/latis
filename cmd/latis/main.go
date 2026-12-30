@@ -85,6 +85,8 @@ func run(args []string) int {
 		exitCode, err = runFleet(fleetCtx, args[1:])
 	case "init":
 		exitCode, err = runInit(args[1:])
+	case "skill":
+		exitCode, err = runSkill(args[1:])
 	case "feedback":
 		exitCode, err = runFeedback(args[1:])
 	case "audit":

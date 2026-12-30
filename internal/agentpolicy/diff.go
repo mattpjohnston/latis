@@ -10,18 +10,34 @@ import (
 const nonExpansionObligationID = "agent.policy.non_expansion"
 
 // DiffResult records the semantic non-expansion verdict comparing head against base (H ⊆ B).
-type DiffResult struct {
-	Outcome        model.CheckOutcome    `json:"outcome"`
-	ReasonCode     model.ReasonCode      `json:"reason_code,omitempty"`
-	Summary        string                `json:"summary"`
-	Counterexample *model.Counterexample `json:"counterexample,omitempty"`
-	BaseDigest     string                `json:"base_digest,omitempty"`
-	HeadDigest     string                `json:"head_digest,omitempty"`
-}
+type DiffResult = model.AgentPolicyDiffSummary
+
+const verifyPolicy = "latis diff . --pack agent-sec"
 
 // ComparePolicies verifies semantic non-expansion (head ⊆ base) over all known tools,
 // write_globs regular-language containment, approval requirements, and numeric caps.
 func ComparePolicies(base, head Policy) DiffResult {
+	res := comparePolicies(base, head)
+	if res.Outcome.IsSatisfied() {
+		return res
+	}
+	if res.Outcome == model.OutcomeDisproven {
+		res.RepairHints = model.RepairHints{
+			Triage: model.TriageReachableViolation, Verify: verifyPolicy,
+			Fix:    "Restore the base permissions, approval gates and limits for the reported action.",
+			Breaks: "Agents using the new permission may need approval or stop.",
+		}
+	} else {
+		res.RepairHints = model.RepairHints{
+			Triage: model.TriageSolverUnknown, Verify: verifyPolicy,
+			Fix:    "Validate both policies and simplify write_globs to supported patterns.",
+			Breaks: "Narrower patterns may exclude intended edits.",
+		}
+	}
+	return res
+}
+
+func comparePolicies(base, head Policy) DiffResult {
 	baseDigest := base.CanonicalDigest()
 	headDigest := head.CanonicalDigest()
 

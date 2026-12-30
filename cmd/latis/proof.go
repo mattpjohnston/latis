@@ -165,6 +165,16 @@ func writeJSONFileAtomic(destPath string, v any) error {
 	return nil
 }
 
+func validateOptionalProofFlags(fs *flag.FlagSet, names ...string) error {
+	for _, name := range names {
+		value := fs.Lookup(name).Value.String()
+		if value != "" && strings.TrimSpace(value) == "" {
+			return fmt.Errorf("invalid --%s: must not be whitespace-only", name)
+		}
+	}
+	return nil
+}
+
 func validateProofGitRef(flagName, raw string) (string, error) {
 	ref := strings.TrimSpace(raw)
 	if ref == "" {
@@ -372,6 +382,7 @@ func smtBudgetExceededResult(opts smtcert.VerifyOptions, problemDigest, summary,
 	}
 	return smtcert.Result{
 		Schema:        smtcert.SchemaVersion,
+		RepairHints:   opts.RepairHints(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, opts.Format),
 		Outcome:       model.OutcomeUnknown,
 		ReasonCode:    model.ReasonSolverBudgetExhausted,
 		Summary:       summary,
@@ -456,14 +467,8 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 	if fmtErr != nil {
 		return 2, fmtErr
 	}
-	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
-		return 2, errors.New("invalid --base: must not be whitespace-only")
-	}
-	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
-		return 2, errors.New("invalid --head: must not be whitespace-only")
-	}
-	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
-		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	if err := validateOptionalProofFlags(fs, "base", "head", "repo"); err != nil {
+		return 2, err
 	}
 	if *obligationID != "" && (strings.TrimSpace(*obligationID) == "" || !receipt.IsValidSMTCertObligationID(*obligationID)) {
 		return 2, fmt.Errorf("invalid --obligation-id %q: must be \"smt.cert.unsat\" or use prefix \"smt.cert.\" with a non-empty suffix", *obligationID)
@@ -477,6 +482,7 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 		Format:       format,
 		ObligationID: strings.TrimSpace(*obligationID),
 		ProblemPath:  *problemPath,
+		ProofPath:    *proofPath,
 		NoExec:       *noExec,
 		LatisVersion: version,
 	}
@@ -493,14 +499,10 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 		var absRepo string
 		resolveRelFromCWD := false
 		if *repoDir != "" {
-			var absErr error
-			absRepo, absErr = filepath.Abs(*repoDir)
-			if absErr != nil {
-				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
-			}
-			info, statErr := os.Stat(absRepo)
-			if statErr != nil || !info.IsDir() {
-				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			var dirErr error
+			absRepo, dirErr = proofDirectory("--repo", *repoDir)
+			if dirErr != nil {
+				return 2, dirErr
 			}
 		} else {
 			searchDir := "."
@@ -525,6 +527,10 @@ func runProofSMTCert(ctx context.Context, args []string) (int, error) {
 			return 2, proofRelErr
 		}
 		opts.ProblemPath = probRel
+		opts.ProofPath = proofRel
+		opts.RepoRoot = absRepo
+		opts.BaseRef = *baseRef
+		opts.HeadRef = *headRef
 
 		base := strings.TrimSpace(*baseRef)
 		if base == "" {
@@ -1041,14 +1047,8 @@ func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int,
 	if err != nil {
 		return 2, err
 	}
-	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
-		return 2, errors.New("invalid --base: must not be whitespace-only")
-	}
-	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
-		return 2, errors.New("invalid --head: must not be whitespace-only")
-	}
-	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
-		return 2, errors.New("invalid --repo: must not be whitespace-only")
+	if err = validateOptionalProofFlags(fs, "base", "head", "repo"); err != nil {
+		return 2, err
 	}
 	if *obligationID != "" {
 		trimmed := strings.TrimSpace(*obligationID)
@@ -1101,31 +1101,22 @@ func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int,
 	}
 
 	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
-	if !gitMode {
+	if *repoDir == "" {
 		target := "."
 		if posExplicit {
 			target = pos
 		}
-		absTarget, absErr := filepath.Abs(target)
-		if absErr != nil {
-			return 2, fmt.Errorf("resolve %s path %q: %w", subcmd, target, absErr)
+		opts.ProjectDir, err = proofDirectory(subcmd, target)
+		if err != nil {
+			return 2, err
 		}
-		info, statErr := os.Stat(absTarget)
-		if statErr != nil || !info.IsDir() {
-			return 2, fmt.Errorf("%s path %q must be an existing directory", subcmd, target)
-		}
-		opts.ProjectDir = absTarget
-	} else {
+	}
+	if gitMode {
 		var absRepo, relDir string
 		if *repoDir != "" {
-			var absErr error
-			absRepo, absErr = filepath.Abs(*repoDir)
-			if absErr != nil {
-				return 2, fmt.Errorf("resolve --repo %q: %w", *repoDir, absErr)
-			}
-			info, statErr := os.Stat(absRepo)
-			if statErr != nil || !info.IsDir() {
-				return 2, fmt.Errorf("--repo path %q must be an existing directory", *repoDir)
+			absRepo, err = proofDirectory("--repo", *repoDir)
+			if err != nil {
+				return 2, err
 			}
 			if posExplicit && strings.TrimSpace(pos) != "." {
 				absPos, posAbsErr := filepath.Abs(pos)
@@ -1146,50 +1137,24 @@ func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int,
 				}
 			}
 		} else {
-			target := "."
-			if posExplicit {
-				target = pos
+			absRepo, err = gitTopLevelDir(ctx, opts.ProjectDir)
+			if err != nil {
+				return 2, err
 			}
-			absTarget, absErr := filepath.Abs(target)
-			if absErr != nil {
-				return 2, fmt.Errorf("resolve %s path %q: %w", subcmd, target, absErr)
-			}
-			info, statErr := os.Stat(absTarget)
-			if statErr != nil || !info.IsDir() {
-				return 2, fmt.Errorf("%s path %q must be an existing directory", subcmd, target)
-			}
-			var topErr error
-			absRepo, topErr = gitTopLevelDir(ctx, absTarget)
-			if topErr != nil {
-				return 2, topErr
-			}
-			rel, ok := resolveRelInsideRepo(absRepo, absTarget)
+			rel, ok := resolveRelInsideRepo(absRepo, opts.ProjectDir)
 			if !ok {
-				return 2, fmt.Errorf("%s path %q is outside git repository %q", subcmd, target, absRepo)
+				return 2, fmt.Errorf("%s path %q is outside git repository %q", subcmd, opts.ProjectDir, absRepo)
 			}
 			relDir = rel
 		}
 
-		base := strings.TrimSpace(*baseRef)
-		if base == "" {
-			base = "main"
-		}
-		head := strings.TrimSpace(*headRef)
-		if head == "" {
-			head = "HEAD"
-		}
-		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
-		if baseErr != nil {
-			return 2, baseErr
-		}
-		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
-		if headErr != nil {
-			return 2, headErr
-		}
 		opts.RepoRoot = absRepo
 		opts.RelDir = relDir
-		opts.BaseSHA = baseSHA
-		opts.HeadSHA = headSHA
+		opts.ProjectDir = ""
+		opts.BaseSHA, opts.HeadSHA, err = proofCommits(ctx, absRepo, *baseRef, *headRef)
+		if err != nil {
+			return 2, err
+		}
 	}
 
 	res := rustproof.VerifyProject(ctx, opts)
@@ -1202,6 +1167,42 @@ func runProofRust(ctx context.Context, mode rustproof.Mode, args []string) (int,
 		return 2, nil
 	}
 	return proofExitCode(res.Outcome), nil
+}
+
+func proofDirectory(label, dir string) (string, error) {
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s %q: %w", label, dir, err)
+	}
+	if info, statErr := os.Stat(root); statErr != nil || !info.IsDir() {
+		return "", fmt.Errorf("%s path %q must be an existing directory", label, dir)
+	}
+	return root, nil
+}
+
+// Pin both inputs so the verdict and rerun refer to the same snapshots.
+func resolveProofRange(ctx context.Context, repo, base, head string) (root, baseSHA, headSHA string, err error) {
+	root, err = proofDirectory("repository", repo)
+	if err != nil {
+		return "", "", "", err
+	}
+	baseSHA, headSHA, err = proofCommits(ctx, root, base, head)
+	return root, baseSHA, headSHA, err
+}
+
+func proofCommits(ctx context.Context, root, base, head string) (string, string, error) {
+	if base == "" {
+		base = "main"
+	}
+	if head == "" {
+		head = "HEAD"
+	}
+	baseSHA, err := resolveProofGitCommit(ctx, root, "--base", base)
+	if err != nil {
+		return "", "", err
+	}
+	headSHA, err := resolveProofGitCommit(ctx, root, "--head", head)
+	return baseSHA, headSHA, err
 }
 
 func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
@@ -1235,36 +1236,18 @@ func runProofSSHDDiff(ctx context.Context, args []string) (int, error) {
 	if strings.TrimSpace(*headRef) == "" {
 		return 2, errors.New("invalid --head: must not be empty")
 	}
-	if *matchCtx != "" && strings.TrimSpace(*matchCtx) == "" {
-		return 2, errors.New("invalid --match-context: must not be whitespace-only")
+	if err := validateOptionalProofFlags(fs, "match-context", "obligation-id"); err != nil {
+		return 2, err
 	}
-	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
-		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
-	}
-
 	pol, polErr := policy.Default(*polName)
 	if polErr != nil {
 		return 2, polErr
 	}
 
-	absRepo, absErr := filepath.Abs(repo)
-	if absErr != nil {
-		return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
+	absRepo, baseSHA, headSHA, rangeErr := resolveProofRange(ctx, repo, *baseRef, *headRef)
+	if rangeErr != nil {
+		return 2, rangeErr
 	}
-	info, statErr := os.Stat(absRepo)
-	if statErr != nil || !info.IsDir() {
-		return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
-	}
-
-	baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", *baseRef)
-	if baseErr != nil {
-		return 2, baseErr
-	}
-	headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", *headRef)
-	if headErr != nil {
-		return 2, headErr
-	}
-
 	res := sshdiff.EvaluateGitRange(ctx, sshdiff.RangeOptions{
 		RepoRoot:              absRepo,
 		RelPath:               *configRel,
@@ -1308,28 +1291,9 @@ func runProofTofuDiff(ctx context.Context, args []string) (int, error) {
 	if len(posArgs) > 0 {
 		return 2, fmt.Errorf("unexpected positional arguments to proof tofu-diff: %v", posArgs)
 	}
-	if *planPath != "" && strings.TrimSpace(*planPath) == "" {
-		return 2, errors.New("invalid --plan: must not be whitespace-only")
+	if err := validateOptionalProofFlags(fs, "plan", "base-plan", "head-plan", "repo", "base", "head", "obligation-id"); err != nil {
+		return 2, err
 	}
-	if *basePlan != "" && strings.TrimSpace(*basePlan) == "" {
-		return 2, errors.New("invalid --base-plan: must not be whitespace-only")
-	}
-	if *headPlan != "" && strings.TrimSpace(*headPlan) == "" {
-		return 2, errors.New("invalid --head-plan: must not be whitespace-only")
-	}
-	if *repoDir != "" && strings.TrimSpace(*repoDir) == "" {
-		return 2, errors.New("invalid --repo: must not be whitespace-only")
-	}
-	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
-		return 2, errors.New("invalid --base: must not be whitespace-only")
-	}
-	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
-		return 2, errors.New("invalid --head: must not be whitespace-only")
-	}
-	if *obligationID != "" && strings.TrimSpace(*obligationID) == "" {
-		return 2, errors.New("invalid --obligation-id: must not be whitespace-only")
-	}
-
 	twoPlanMode := *basePlan != "" || *headPlan != ""
 	gitMode := *repoDir != "" || *baseRef != "" || *headRef != ""
 
@@ -1362,29 +1326,9 @@ func runProofTofuDiff(ctx context.Context, args []string) (int, error) {
 		if repo == "" {
 			repo = "."
 		}
-		absRepo, absErr := filepath.Abs(repo)
-		if absErr != nil {
-			return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
-		}
-		info, statErr := os.Stat(absRepo)
-		if statErr != nil || !info.IsDir() {
-			return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
-		}
-		base := strings.TrimSpace(*baseRef)
-		if base == "" {
-			base = "main"
-		}
-		head := strings.TrimSpace(*headRef)
-		if head == "" {
-			head = "HEAD"
-		}
-		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
-		if baseErr != nil {
-			return 2, baseErr
-		}
-		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
-		if headErr != nil {
-			return 2, headErr
+		absRepo, baseSHA, headSHA, rangeErr := resolveProofRange(ctx, repo, *baseRef, *headRef)
+		if rangeErr != nil {
+			return 2, rangeErr
 		}
 		res = tofudiff.EvaluateGitRange(ctx, tofudiff.RangeOptions{
 			RepoRoot:     absRepo,
@@ -1431,20 +1375,8 @@ func runProofPolicyDiff(ctx context.Context, args []string) (int, error) {
 	if fmtErr != nil {
 		return 2, fmtErr
 	}
-	if *relPath != "" && strings.TrimSpace(*relPath) == "" {
-		return 2, errors.New("invalid --path: must not be whitespace-only")
-	}
-	if *baseRef != "" && strings.TrimSpace(*baseRef) == "" {
-		return 2, errors.New("invalid --base: must not be whitespace-only")
-	}
-	if *headRef != "" && strings.TrimSpace(*headRef) == "" {
-		return 2, errors.New("invalid --head: must not be whitespace-only")
-	}
-	if *baseFile != "" && strings.TrimSpace(*baseFile) == "" {
-		return 2, errors.New("invalid --base-file: must not be whitespace-only")
-	}
-	if *headFile != "" && strings.TrimSpace(*headFile) == "" {
-		return 2, errors.New("invalid --head-file: must not be whitespace-only")
+	if err := validateOptionalProofFlags(fs, "path", "base", "head", "base-file", "head-file"); err != nil {
+		return 2, err
 	}
 	if *obligationID != "" && !receipt.IsValidPolicyDiffObligationID(strings.TrimSpace(*obligationID)) {
 		return 2, fmt.Errorf("invalid --obligation-id %q: must be \"policydiff.containment\" or use prefix \"policydiff.\" or \"policy-diff:\" with a non-empty suffix", *obligationID)
@@ -1478,29 +1410,9 @@ func runProofPolicyDiff(ctx context.Context, args []string) (int, error) {
 		if posExplicit {
 			repo = pos
 		}
-		absRepo, absErr := filepath.Abs(repo)
-		if absErr != nil {
-			return 2, fmt.Errorf("resolve repository %q: %w", repo, absErr)
-		}
-		info, statErr := os.Stat(absRepo)
-		if statErr != nil || !info.IsDir() {
-			return 2, fmt.Errorf("repository path %q must be an existing directory", repo)
-		}
-		base := strings.TrimSpace(*baseRef)
-		if base == "" {
-			base = "main"
-		}
-		head := strings.TrimSpace(*headRef)
-		if head == "" {
-			head = "HEAD"
-		}
-		baseSHA, baseErr := resolveProofGitCommit(ctx, absRepo, "--base", base)
-		if baseErr != nil {
-			return 2, baseErr
-		}
-		headSHA, headErr := resolveProofGitCommit(ctx, absRepo, "--head", head)
-		if headErr != nil {
-			return 2, headErr
+		absRepo, baseSHA, headSHA, rangeErr := resolveProofRange(ctx, repo, *baseRef, *headRef)
+		if rangeErr != nil {
+			return 2, rangeErr
 		}
 		res = policydiff.EvaluateGitRange(ctx, policydiff.RangeOptions{
 			RepoRoot:     absRepo,

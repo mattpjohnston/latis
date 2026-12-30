@@ -10,6 +10,17 @@ import (
 func TestEnumIsValid(t *testing.T) {
 	t.Parallel()
 
+	t.Run("TriageKind", func(t *testing.T) {
+		for _, kind := range []model.TriageKind{"reachable_violation", "inductive_strengthening_needed", "spec_weakened", "model_changed", "solver_unknown"} {
+			if !kind.IsValid() {
+				t.Errorf("invalid triage %q", kind)
+			}
+		}
+		if model.TriageKind("").IsValid() || model.TriageKind("unknown").IsValid() {
+			t.Error("unexpected triage accepted")
+		}
+	})
+
 	t.Run("GateStatus", func(t *testing.T) {
 		t.Parallel()
 		for _, v := range []model.GateStatus{model.GatePass, model.GateFail} {

@@ -59,6 +59,7 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 
 	finalize := func(outcome model.CheckOutcome, reason model.ReasonCode, summary, errMsg string, complete bool, unsupported []string) Result {
 		res.Outcome = outcome
+		res.RepairHints = repairHints(outcome, reason, &opts)
 		res.ReasonCode = reason
 		res.Summary = summary
 		res.Error = errMsg
@@ -239,7 +240,7 @@ func EvaluateGitRange(ctx context.Context, opts RangeOptions) Result {
 	res.BaseModel = &baseModel
 
 	cmpStart := time.Now()
-	cmp := CompareEffectiveModels(baseModel, headModel, pol, CompareOptions{
+	cmp := compareEffectiveModels(baseModel, headModel, pol, CompareOptions{
 		StrictAlgorithmSubset: opts.StrictAlgorithmSubset,
 		ObligationID:          obligationID,
 	})

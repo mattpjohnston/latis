@@ -217,6 +217,7 @@ type Options struct {
 
 // Result captures the full Verus or Kani proof-gate evaluation and receipt-ready obligation entry.
 type Result struct {
+	model.RepairHints
 	Schema          string                  `json:"schema"`
 	Mode            Mode                    `json:"mode"`
 	BaseSHA         string                  `json:"base_sha,omitempty"`
@@ -355,5 +356,6 @@ func RenderText(res Result) string {
 		}
 	}
 
+	res.WriteRepairText(&b)
 	return b.String()
 }

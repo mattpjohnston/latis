@@ -114,9 +114,8 @@ const (
 
 // DriftDetails describe the comparison and how to correct and recheck it.
 type DriftDetails struct {
-	Relation string `json:"relation"`
-	Fix      string `json:"fix"`
-	Verify   string `json:"verify"`
+	Relation string `json:"relation,omitempty"`
+	RepairHints
 }
 
 // Finding represents a single deterministic PQC issue or PR regression.
@@ -352,6 +351,7 @@ type MCPManifestDiff struct {
 
 // AgentPolicyDiffSummary records semantic non-expansion verification results for .latis/agent-policy.json.
 type AgentPolicyDiffSummary struct {
+	RepairHints
 	Outcome        CheckOutcome    `json:"outcome"`
 	ReasonCode     ReasonCode      `json:"reason_code,omitempty"`
 	Summary        string          `json:"summary,omitempty"`
