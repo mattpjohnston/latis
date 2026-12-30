@@ -21,12 +21,11 @@ const (
 	DefaultReleaseRepo = "mattpjohnston/latis"
 	// DefaultReleaseVersion pins generated CI workflows and setup steps to the latest
 	// published GitHub release so default `latis init` never fails on an unpublished tag.
-	DefaultReleaseVersion = "0.4.0-rc.2"
+	DefaultReleaseVersion = "0.4.0-rc.3"
 	// MinAgentSecReleaseVersion is the minimum Latis release version required for
 	// --pack agent-sec and --pack all CI gate workflows.
 	MinAgentSecReleaseVersion = "0.3.0-rc.3"
-	// MinSupplyChainReleaseVersion is the first release reserved for supply-chain CI gates.
-	// The default installer stays on the published release for existing pack selections.
+	// MinSupplyChainReleaseVersion is the first release that supports supply-chain CI gates.
 	MinSupplyChainReleaseVersion = "0.4.0-rc.3"
 
 	minSHA256SumsReleaseVersion = "0.3.0-rc.2"
@@ -145,8 +144,7 @@ func InitWithOptions(repoRoot string, target string, opts InitOptions) ([]string
 
 // InitWithResult generates thin, zero-duplication adapter files for target inside the existing directory repoRoot.
 // Workflows pin DefaultReleaseVersion unless ReleaseVersion is set. Supply-chain
-// CI gates require MinSupplyChainReleaseVersion. Existing all-pack installers
-// retain their published default and need MinSupplyChainReleaseVersion to run the new checks.
+// CI gates require MinSupplyChainReleaseVersion. Older releases omit supply-chain checks from --pack all.
 // Existing files that differ are skipped unless Force is set.
 func InitWithResult(repoRoot string, target string, opts InitOptions) (InitResult, error) {
 	res := InitResult{WrittenFiles: []string{}}

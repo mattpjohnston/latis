@@ -80,13 +80,13 @@ func TestSupplyChainCLIPinningAndPackIsolation(t *testing.T) {
 func TestSupplyChainCLIGeneratedGitHubGatePassesScan(t *testing.T) {
 	t.Parallel()
 	repo := t.TempDir()
-	res := runLatis(t, repo, "init", "--target", "github-actions", "--pack", "supply-chain")
+	res := runLatis(t, repo, "init", "--target", "github-actions", "--pack", "supply-chain",
+		"--release-version", "0.4.0-rc.2")
 	assertExitCode(t, res, 1)
 	if !strings.Contains(res.stderr, adapters.MinSupplyChainReleaseVersion) {
 		t.Fatalf("expected minimum installer version in error, got %q", res.stderr)
 	}
-	res = runLatis(t, repo, "init", "--target", "github-actions", "--pack", "supply-chain",
-		"--release-version", adapters.MinSupplyChainReleaseVersion)
+	res = runLatis(t, repo, "init", "--target", "github-actions", "--pack", "supply-chain")
 	assertExitCode(t, res, 0)
 	path := filepath.Join(repo, ".github", "workflows", "latis-supply-chain-gate.yml")
 	raw, err := os.ReadFile(path)
@@ -95,6 +95,9 @@ func TestSupplyChainCLIGeneratedGitHubGatePassesScan(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "--pack supply-chain") {
 		t.Fatal("generated workflow does not invoke the supply-chain gate")
+	}
+	if !strings.Contains(string(raw), `LATIS_VERSION: "`+adapters.DefaultReleaseVersion+`"`) {
+		t.Fatalf("generated workflow does not pin %s", adapters.DefaultReleaseVersion)
 	}
 	res = runLatis(t, repo, "scan", ".", "--pack", "supply-chain", "--fail-on-error")
 	assertExitCode(t, res, 0)

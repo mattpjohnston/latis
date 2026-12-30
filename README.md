@@ -206,7 +206,7 @@ Rule packs control which checks run.
 - `supply-chain`. Checks GitHub Actions and GitLab CI references for full commit SHAs, container images for SHA-256 digests, workflow token permissions, direct execution of downloads, embedded publish credentials and disabled registry verification. The diff gate (`LATIS-GATE-006`) flags new violations, lost pins, wider permissions and unapproved inline exemptions.
 - `all`. Runs all four packs. The new audit scope invalidates older clean records on the first rescan.
 
-Generated CI gates use the Latis version they install. The default `0.4.0-rc.2` still runs the older `all` checks. For supply-chain coverage with `latis init`, select a release containing the pack with `--release-version`. The minimum reserved version is `0.4.0-rc.3`.
+By default, `latis init` pins generated CI gates to `0.4.0-rc.3`, which includes supply-chain checks with `--pack supply-chain` or `--pack all`. Older releases omit supply-chain checks from `--pack all`.
 
 Policy profiles control cryptographic strictness thresholds.
 
