@@ -511,6 +511,8 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 		policy.RuleSupplyChainExcessiveTokenScope,
 		policy.RuleSupplyChainUnsafeRemoteExec,
 		policy.RuleSupplyChainTokenExposure,
+		policy.RuleSupplyChainTemplateInjection,
+		policy.RuleSupplyChainPersistedCredentials,
 		policy.RuleGateSupplyChainRegression:
 		return "w1-supply-chain"
 	default:

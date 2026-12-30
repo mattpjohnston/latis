@@ -328,11 +328,12 @@ type scannedFileMeta struct {
 }
 
 type fileScanJob struct {
-	rel               string
-	data              []byte
-	sha256            string
-	sshPath           bool
-	hasHardeningCross bool
+	rel                 string
+	data                []byte
+	sha256              string
+	sshPath             bool
+	hasHardeningCross   bool
+	hasSupplyChainCross bool
 }
 
 type fileScanOutput struct {
@@ -347,6 +348,7 @@ func runFileScanJobs(
 	pol policy.Policy,
 	sshTree SSHFileTree,
 	wafIdx *hardeningWAFIndex,
+	actionsLock *actionsLockIndex,
 	workers int,
 ) ([]fileScanOutput, error) {
 	if len(jobs) == 0 {
@@ -359,7 +361,7 @@ func runFileScanJobs(
 				return nil, err
 			}
 			var fileAssets []model.Asset
-			fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx)
+			fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx, actionsLock)
 			outputs[i] = fileScanOutput{
 				posture:        fp,
 				certsInspected: cCount,
@@ -390,7 +392,7 @@ func runFileScanJobs(
 				idx := int(raw)
 				job := jobs[idx]
 				var fileAssets []model.Asset
-				fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx)
+				fp, cCount := scanFileBytesWithContext(job.rel, job.data, pol, &fileAssets, sshTree, wafIdx, actionsLock)
 				outputs[idx] = fileScanOutput{
 					posture:        fp,
 					certsInspected: cCount,
@@ -440,6 +442,7 @@ func evaluateFilesWithAuditState(
 	runPQC := pol.IncludesPack(model.PackPQC)
 	runHardening := pol.IncludesPack(model.PackHardening)
 	runAgentSec := pol.IncludesPack(model.PackAgentSec)
+	runSupplyChain := pol.IncludesPack(model.PackSupplyChain)
 
 	var wafIdx *hardeningWAFIndex
 	if runHardening {
@@ -448,6 +451,10 @@ func evaluateFilesWithAuditState(
 		if wafErr != nil {
 			return nil, nil, wafErr
 		}
+	}
+	var actionsLock *actionsLockIndex
+	if runSupplyChain {
+		actionsLock = loadActionsLockFromFiles(files)
 	}
 
 	// Stage 1: evaluate audit-state skip eligibility serially before spawning workers
@@ -465,21 +472,23 @@ func evaluateFilesWithAuditState(
 		}
 		sshPath := isSSHConfigPath(rel)
 		hasHardeningCross := runHardening && wafIdx.fileHasCrossSignal(rel)
-		if opts.UseAuditState && !sshPath && !hasHardeningCross && auditLedger.CanSkipCleanFile(rel, sha, auditScope) {
+		hasSupplyChainCross := runSupplyChain && (isCIWorkflowPath(rel) || IsActionsLockPath(rel))
+		if opts.UseAuditState && !sshPath && !hasHardeningCross && !hasSupplyChainCross && auditLedger.CanSkipCleanFile(rel, sha, auditScope) {
 			auditSkipped++
 			continue
 		}
 		jobs = append(jobs, fileScanJob{
-			rel:               rel,
-			data:              data,
-			sha256:            sha,
-			sshPath:           sshPath,
-			hasHardeningCross: hasHardeningCross,
+			rel:                 rel,
+			data:                data,
+			sha256:              sha,
+			sshPath:             sshPath,
+			hasHardeningCross:   hasHardeningCross,
+			hasSupplyChainCross: hasSupplyChainCross,
 		})
 	}
 
 	// Stage 2: scan each file into a pre-sized slice indexed by sorted path order.
-	outputs, runErr := runFileScanJobs(ctx, jobs, pol, sshTree, wafIdx, workers)
+	outputs, runErr := runFileScanJobs(ctx, jobs, pol, sshTree, wafIdx, actionsLock, workers)
 	if runErr != nil {
 		return nil, nil, runErr
 	}
@@ -525,7 +534,7 @@ func evaluateFilesWithAuditState(
 				sha256:              job.sha256,
 				rawFindingCount:     len(out.posture.Findings),
 				assetCount:          len(out.assets),
-				hasCrossFileSignals: out.posture.Needs != 0 || out.posture.Pins != 0 || out.posture.SSH.HasInclude || job.sshPath || job.hasHardeningCross,
+				hasCrossFileSignals: out.posture.Needs != 0 || out.posture.Pins != 0 || out.posture.SSH.HasInclude || job.sshPath || job.hasHardeningCross || job.hasSupplyChainCross,
 				hasParseError:       out.posture.HasParseError,
 			})
 		}
@@ -734,7 +743,7 @@ func ScanFileBytes(relPath string, data []byte, pol policy.Policy, assets *[]mod
 // ScanFileBytesWithTree evaluates a file's contents in memory and, when sshTree is non-nil,
 // resolves OpenSSH Include directives strictly within that verified tree.
 func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree) (model.FilePosture, int) {
-	return scanFileBytesWithContext(relPath, data, pol, assets, sshTree, nil)
+	return scanFileBytesWithContext(relPath, data, pol, assets, sshTree, nil, nil)
 }
 
 // ScanFileBytesInModule evaluates relPath using moduleFiles to build the module-scoped
@@ -744,8 +753,12 @@ func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol po
 	if pol.IncludesPack(model.PackHardening) && len(moduleFiles) > 0 {
 		wafIdx, _ = collectRepoWAFAssociations(context.Background(), moduleFiles)
 	}
+	var actionsLock *actionsLockIndex
+	if pol.IncludesPack(model.PackSupplyChain) && len(moduleFiles) > 0 {
+		actionsLock = loadActionsLockFromFiles(moduleFiles)
+	}
 	data := moduleFiles[filepath.ToSlash(relPath)]
-	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx)
+	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx, actionsLock)
 }
 
 // ScanModuleFiles evaluates every file in moduleFiles while building the module-scoped
@@ -759,6 +772,10 @@ func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[strin
 	if pol.IncludesPack(model.PackHardening) {
 		wafIdx, _ = collectRepoWAFAssociations(context.Background(), moduleFiles)
 	}
+	var actionsLock *actionsLockIndex
+	if pol.IncludesPack(model.PackSupplyChain) {
+		actionsLock = loadActionsLockFromFiles(moduleFiles)
+	}
 	paths := make([]string, 0, len(moduleFiles))
 	for p := range moduleFiles {
 		paths = append(paths, p)
@@ -766,13 +783,13 @@ func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[strin
 	sort.Strings(paths)
 	for _, p := range paths {
 		var assets []model.Asset
-		fp, _ := scanFileBytesWithContext(p, moduleFiles[p], pol, &assets, nil, wafIdx)
+		fp, _ := scanFileBytesWithContext(p, moduleFiles[p], pol, &assets, nil, wafIdx, actionsLock)
 		out[p] = fp
 	}
 	return out
 }
 
-func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree, wafIdx *hardeningWAFIndex) (model.FilePosture, int) {
+func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, assets *[]model.Asset, sshTree SSHFileTree, wafIdx *hardeningWAFIndex, actionsLock *actionsLockIndex) (model.FilePosture, int) {
 	relPath = filepath.ToSlash(relPath)
 	fp := model.FilePosture{File: relPath}
 	ext := strings.ToLower(filepath.Ext(relPath))
@@ -836,7 +853,11 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 		scanAgentToolSource(relPath, data, lines, pol, &fp)
 	}
 	if runSupplyChain {
-		scanSupplyChain(data, lines, &fp)
+		lock := actionsLock
+		if lock == nil && sshTree != nil && ((isCIWorkflowPath(relPath) && strings.HasPrefix(strings.ToLower(path.Clean(relPath)), ".github/")) || IsActionsLockPath(relPath)) {
+			lock = loadActionsLockFromTree(sshTree)
+		}
+		scanSupplyChain(data, lines, &fp, lock)
 	}
 
 	return fp, 0
@@ -849,7 +870,7 @@ func ShouldScanPathForPolicy(rel string, pol policy.Policy) bool {
 
 func supplyChainOnlyPath(rel string) bool {
 	base := strings.ToLower(filepath.Base(rel))
-	return isRegistryConfig(base) || strings.HasSuffix(base, ".dockerfile")
+	return isRegistryConfig(base) || strings.HasSuffix(base, ".dockerfile") || IsActionsLockPath(rel)
 }
 
 // ShouldScanPath reports whether relPath is in scope for PQC static analysis.

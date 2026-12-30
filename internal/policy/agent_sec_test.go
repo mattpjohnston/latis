@@ -77,20 +77,20 @@ func TestAgentSecAuditScopeKeyAndDiffSummaryOmitEmpty(t *testing.T) {
 	if got := pol.EffectivePack(); got != model.PackAgentSec {
 		t.Fatalf("EffectivePack() = %q, want %q", got, model.PackAgentSec)
 	}
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec" {
-		t.Fatalf("PackAgentSec AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+agent-sec")
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec-v2" {
+		t.Fatalf("PackAgentSec AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+agent-sec-v2")
 	}
 
 	pol.Profile = policy.ProfileCNSA20
-	if got := pol.AuditScopeKey(); got != "cnsa-2.0+agent-sec" {
-		t.Fatalf("cnsa-2.0 PackAgentSec AuditScopeKey() = %q, want %q", got, "cnsa-2.0+agent-sec")
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+agent-sec-v2" {
+		t.Fatalf("cnsa-2.0 PackAgentSec AuditScopeKey() = %q, want %q", got, "cnsa-2.0+agent-sec-v2")
 	}
 
 	allPol := pol
 	allPol.Pack = model.PackAll
 	allPol.HardeningSensitivePaths = nil
-	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v3" {
-		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v3")
+	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v4" {
+		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v4")
 	}
 
 	// IncludesPack and ExtraPacks normalize deterministically without changing nil-ExtraPacks digest.

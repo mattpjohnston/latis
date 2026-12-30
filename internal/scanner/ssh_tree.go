@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"sync"
 )
+
+var errTreeEntryTooLarge = errors.New("file exceeds max size")
 
 // SSHFileTree provides read-only, tree-confined file and symlink access for resolving
 // OpenSSH Include directives strictly inside a verified repository tree.
@@ -81,6 +85,15 @@ func (m *MapSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	return nil, false, "", fmt.Errorf("file %s does not exist in verified tree", rel)
 }
 
+// ReadEntryBounded inspects rel in m while refusing regular entries larger than maxBytes.
+func (m *MapSSHTree) ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error) {
+	data, isSymlink, target, err := m.ReadEntry(rel)
+	if err == nil && !isSymlink && maxBytes >= 0 && int64(len(data)) > maxBytes {
+		return nil, false, "", errTreeEntryTooLarge
+	}
+	return data, isSymlink, target, err
+}
+
 // RootSSHTree implements SSHFileTree over a directory on disk confined by os.OpenRoot.
 type RootSSHTree struct {
 	rootDir string
@@ -137,6 +150,11 @@ func (r *RootSSHTree) ListPaths() ([]string, error) {
 // for regular file reads so symlinks and non-regular files (such as FIFOs) can never escape
 // or hang verification.
 func (r *RootSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
+	return r.ReadEntryBounded(rel, -1)
+}
+
+// ReadEntryBounded reads rel from r while enforcing maxBytes before reading full file contents.
+func (r *RootSSHTree) ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error) {
 	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 		return nil, false, "", fmt.Errorf("path %q escapes verified tree", rel)
@@ -149,22 +167,63 @@ func (r *RootSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, linkErr := os.Readlink(fullPath)
-		if linkErr != nil {
-			return nil, false, "", linkErr
-		}
-		return nil, true, target, nil
+		return nil, true, target, linkErr
 	}
 	if !info.Mode().IsRegular() {
 		return nil, false, "", fmt.Errorf("path %s is not a regular file", clean)
+	}
+	if maxBytes >= 0 && info.Size() > maxBytes {
+		return nil, false, "", errTreeEntryTooLarge
 	}
 	root, openErr := os.OpenRoot(r.rootDir)
 	if openErr != nil {
 		return nil, false, "", openErr
 	}
-	defer func() { _ = root.Close() }()
-	data, readErr := root.ReadFile(filepath.FromSlash(clean))
+	f, openFileErr := root.Open(filepath.FromSlash(clean))
+	if openFileErr != nil {
+		_ = root.Close()
+		return nil, false, "", openFileErr
+	}
+	var reader io.Reader = f
+	if maxBytes >= 0 {
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	data, readErr := io.ReadAll(reader)
+	_ = f.Close()
+	_ = root.Close()
 	if readErr != nil {
 		return nil, false, "", readErr
 	}
+	if maxBytes >= 0 && int64(len(data)) > maxBytes {
+		return nil, false, "", errTreeEntryTooLarge
+	}
 	return data, false, "", nil
+}
+
+type boundedSSHFileTree interface {
+	ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error)
+}
+
+type cachedActionsLockTree struct {
+	SSHFileTree
+	once sync.Once
+	lock *actionsLockIndex
+}
+
+// WrapTreeWithActionsLockCache caches the parsed workflow lockfile state once per tree.
+func WrapTreeWithActionsLockCache(tree SSHFileTree) SSHFileTree {
+	if tree == nil {
+		return nil
+	}
+	if _, already := tree.(*cachedActionsLockTree); already {
+		return tree
+	}
+	return &cachedActionsLockTree{SSHFileTree: tree}
+}
+
+func (c *cachedActionsLockTree) cachedActionsLock() *actionsLockIndex {
+	c.once.Do(func() {
+		c.lock = loadActionsLockFromTree(c.SSHFileTree)
+	})
+	return c.lock
 }

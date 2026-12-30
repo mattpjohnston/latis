@@ -24,12 +24,13 @@ func TestSupplyChainInputs(t *testing.T) {
 		scope  = policy.RuleSupplyChainExcessiveTokenScope
 		exec   = policy.RuleSupplyChainUnsafeRemoteExec
 		token  = policy.RuleSupplyChainTokenExposure
+		creds  = policy.RuleSupplyChainPersistedCredentials
 	)
 	for _, tc := range []struct {
 		name, path, body string
 		want             []model.RuleID
 	}{
-		{"external refs", scWorkflow, "permissions: read-all\njobs:\n  test:\n    steps:\n    - uses: ./local\n    - uses: actions/checkout@v4\n    - uses: docker://alpine\n  reuse:\n    uses: org/repo/.github/workflows/build.yml@main", []model.RuleID{action, image, action}},
+		{"external refs", scWorkflow, "permissions: read-all\njobs:\n  test:\n    steps:\n    - uses: ./local\n    - uses: actions/checkout@v4\n    - uses: docker://alpine\n  reuse:\n    uses: org/repo/.github/workflows/build.yml@main", []model.RuleID{action, creds, image, action}},
 		{"same repository", scWorkflow, "jobs:\n  reuse:\n    uses: $/.github/workflows/ci.yml\n  build:\n    steps:\n    - uses: $/.github/actions/setup", nil},
 		{"external after local", scWorkflow, "jobs: {ci: {steps: [{uses: $/setup}, {uses: owner/repo@v1}]}}", []model.RuleID{action, scope}},
 		{"invalid local paths", scWorkflow, "permissions: {}\njobs:\n  ci:\n    steps:\n    - uses: $/\n    - uses: $/../evil\n    - uses: $/a/../b\n    - uses: $//a\n    - uses: $/a@main", []model.RuleID{action, action, action, action, action}},
@@ -37,7 +38,7 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"nested prompts", ".github/workflows/scripts/spam-detection/eval-prompts.yml", "permissions: write-all\njobs: {ci: {steps: [{uses: owner/repo@v1}, {run: 'GH_TOKEN=literal-value'}]}}", nil},
 		{"github yaml", ".github/workflows/ci.yaml", "permissions: read-all\njobs: {ci: {uses: owner/repo/.github/workflows/ci.yml@main}}", []model.RuleID{action}},
 		{"gitlab yaml", ".gitlab-ci.yaml", "include: {project: tools/jobs, ref: main}", []model.RuleID{action}},
-		{"exact pins", scWorkflow, "permissions: {contents: read}\njobs: {check: {permissions: {packages: write}, steps: [{uses: actions/checkout@" + sha + "}, {uses: docker://busybox" + digest + "}]}}", nil},
+		{"exact pins", scWorkflow, "permissions: {contents: read}\njobs: {check: {permissions: {packages: write}, steps: [{uses: actions/checkout@" + sha + ", with: {persist-credentials: false}}, {uses: docker://busybox" + digest + "}]}}", nil},
 		{"uppercase sha", scWorkflow, "permissions: {}\njobs: {ci: {steps: [{uses: org/action@" + strings.ToUpper(sha) + "}]}}", []model.RuleID{action}},
 		{"implicit token", scWorkflow, "jobs: {test: {steps: [{uses: actions/checkout@" + sha + "}]}}", []model.RuleID{scope}},
 		{"separate implicit jobs", scWorkflow, "jobs: {one: {uses: org/repo/job@" + sha + "}, two: {uses: org/repo/job@" + sha + "}}", []model.RuleID{scope, scope}},

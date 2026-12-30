@@ -476,8 +476,8 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 
 	pol.Profile = policy.ProfileCNSA20
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v3" {
-		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v3")
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v4" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v4")
 	}
 }
 

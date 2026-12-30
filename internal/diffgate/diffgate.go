@@ -81,12 +81,14 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	if _, listErr := headTree.ListPaths(); listErr != nil {
 		return nil, fmt.Errorf("list head git tree %s: %w", headRef, listErr)
 	}
-	var baseTreeForRenamedFPs scanner.SSHFileTree = baseTree
+	baseTreeForScan := scanner.WrapTreeWithActionsLockCache(baseTree)
+	headTreeForScan := scanner.WrapTreeWithActionsLockCache(headTree)
+	baseTreeForRenamedFPs := baseTreeForScan
 	if len(renamedTo) > 0 {
-		baseTreeForRenamedFPs = &renamedBaseSSHTree{
+		baseTreeForRenamedFPs = scanner.WrapTreeWithActionsLockCache(&renamedBaseSSHTree{
 			base:      baseTree,
 			renamedTo: renamedTo,
-		}
+		})
 	}
 
 	resultChanged := changed
@@ -94,7 +96,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		resultChanged = make([]string, 0, len(changed))
 		for _, p := range changed {
 			if renamedTo[p] != "" {
-				if _, existsInHead, isLink := readTreeFileOrSymlink(headTree, p); !existsInHead && !isLink {
+				if _, existsInHead, isLink, _ := readTreeFileBounded(headTree, p); !existsInHead && !isLink {
 					continue
 				}
 			}
@@ -115,6 +117,9 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	if runPQC {
 		evalTargets = append(evalTargets, discoverAffectedSSHParents(changed, baseTree, headTree)...)
 	}
+	if runSupplyChain {
+		evalTargets = append(evalTargets, discoverAffectedWorkflowsForActionsLock(changed, baseTree, headTree)...)
+	}
 
 	removedPillars := map[string]hardeningRemovedPillars{}
 	var sizeSkippedPaths []string
@@ -125,14 +130,15 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		if rel == agentpolicy.MCPManifestPath {
 			continue // The bounded comparison below also covers unchanged manifests.
 		}
-		baseBytes, baseExists := readRegularTreeFile(baseTree, rel)
-		headBytes, headExists, headIsSymlink := readTreeFileOrSymlink(headTree, rel)
+		baseBytes, baseExists, _, baseTooLarge := readTreeFileBounded(baseTree, rel)
+		headBytes, headExists, headIsSymlink, headTooLarge := readTreeFileBounded(headTree, rel)
 
 		// If rel was renamed away and no longer exists in head, evaluate the rename
 		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting —
-		// unless newPath already existed in base or is handled separately as a manifest.
+		// unless newPath already existed in base (e.g. `git mv -f` overwrite) or is
+		// handled separately as a manifest, in which case rel must be evaluated as deleted.
 		if !headExists && !headIsSymlink && renamedTo[rel] != "" && renamedTo[rel] != agentpolicy.MCPManifestPath {
-			if _, destExistedInBase := readRegularTreeFile(baseTree, renamedTo[rel]); !destExistedInBase {
+			if _, destExistedInBase, _, _ := readTreeFileBounded(baseTree, renamedTo[rel]); !destExistedInBase {
 				continue
 			}
 		}
@@ -143,7 +149,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 			if srcPath, isRenamed := renamedFrom[rel]; isRenamed {
 				oldPath = srcPath
 				isRenamedDest = true
-				baseBytes, baseExists = readRegularTreeFile(baseTree, oldPath)
+				baseBytes, baseExists, _, baseTooLarge = readTreeFileBounded(baseTree, oldPath)
 			}
 		}
 
@@ -167,9 +173,9 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
 		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
-		headOversized := headExists && !headIgnored && !headTestSuppressed && len(headBytes) > scanner.MaxFileBytes &&
+		headOversized := headExists && !headIgnored && !headTestSuppressed && (headTooLarge || len(headBytes) > scanner.MaxFileBytes) &&
 			isScannableDiffPath(rel, pol)
-		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed && len(baseBytes) > scanner.MaxFileBytes &&
+		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed && (baseTooLarge || len(baseBytes) > scanner.MaxFileBytes) &&
 			isScannableDiffPath(basePath, pol)
 		if headOversized || baseOversized {
 			sizeSkippedPaths = append(sizeSkippedPaths, rel)
@@ -178,29 +184,29 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 
 		var baseAssets, headAssets []model.Asset
 		var baseP, basePForFPs, headP model.FilePosture
-		if baseExists && !baseIgnored && len(baseBytes) <= scanner.MaxFileBytes {
+		if baseExists && !baseIgnored && !baseTooLarge && len(baseBytes) <= scanner.MaxFileBytes {
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
-				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
+				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTreeForScan)
 				if headExists && !headIgnored {
 					var mappedAssets []model.Asset
 					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTreeForRenamedFPs)
 				}
 			} else {
-				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
+				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTreeForScan)
 				basePForFPs = baseP
 			}
 			if baseTestSuppressed {
 				baseP.Hardening = model.HardeningState{}
 			}
 		}
-		if headExists && !headIgnored {
+		if headExists && !headIgnored && !headTooLarge {
 			if headTestSuppressed && !baseTestSuppressed {
 				// Moving a non-test file into a suppressed test path removes it from active
 				// production coverage under !pol.FlagTestFiles; treat head posture as empty.
 				headP = model.FilePosture{}
 			} else {
-				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
+				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTreeForScan)
 				if headTestSuppressed {
 					headP.Hardening = model.HardeningState{}
 				} else if headP.HasParseError {
@@ -520,6 +526,23 @@ func mergeRemovedPillars(a, b hardeningRemovedPillars) hardeningRemovedPillars {
 	}
 }
 
+func readTreeFileBounded(tree *gitutil.SSHTree, rel string) (data []byte, exists, isSymlink, tooLarge bool) {
+	if tree == nil {
+		return nil, false, false, false
+	}
+	data, isSymlink, _, err := tree.ReadEntryBounded(rel, scanner.MaxFileBytes)
+	if errors.Is(err, gitutil.ErrTooLarge) {
+		return nil, true, false, true
+	}
+	if err != nil {
+		return nil, false, false, false
+	}
+	if isSymlink {
+		return nil, false, true, false
+	}
+	return data, true, false, false
+}
+
 func readTreeFileOrSymlink(tree *gitutil.SSHTree, rel string) ([]byte, bool, bool) {
 	if tree == nil {
 		return nil, false, false
@@ -543,7 +566,7 @@ func readRegularTreeFile(tree *gitutil.SSHTree, rel string) ([]byte, bool) {
 // head locations while preserving base contents, so ScanFileBytesWithTree produces
 // 1:1 head-path fingerprints for pre-existing findings in co-renamed SSH drop-ins.
 type renamedBaseSSHTree struct {
-	base      scanner.SSHFileTree
+	base      *gitutil.SSHTree
 	renamedTo map[string]string
 	loaded    bool
 	paths     []string
@@ -597,6 +620,18 @@ func (r *renamedBaseSSHTree) ReadEntry(rel string) ([]byte, bool, string, error)
 		return nil, false, "", fmt.Errorf("file %s does not exist in remapped base tree", norm)
 	}
 	return r.base.ReadEntry(src)
+}
+
+func (r *renamedBaseSSHTree) ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error) {
+	if err := r.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	src, ok := r.destToSrc[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("file %s does not exist in remapped base tree", norm)
+	}
+	return r.base.ReadEntryBounded(src, maxBytes)
 }
 
 func loadBaseRefFeedbackLedger(baseTree *gitutil.SSHTree, baseRef string) (*policy.FeedbackLedger, error) {
@@ -1545,6 +1580,40 @@ func isSSHDropInCandidate(rel string) bool {
 // whose directory encloses any modified, added, or deleted SSH drop-in file in changed, so
 // drop-in regressions (including deletions or newly added higher-precedence drop-ins) cannot
 // bypass diffgate when the parent config itself was not edited.
+func discoverAffectedWorkflowsForActionsLock(changed []string, baseTree, headTree *gitutil.SSHTree) []string {
+	lockChanged := false
+	seen := make(map[string]bool, len(changed))
+	for _, c := range changed {
+		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
+		seen[norm] = true
+		if scanner.IsActionsLockPath(norm) {
+			lockChanged = true
+		}
+	}
+	if !lockChanged {
+		return nil
+	}
+	var out []string
+	for _, tree := range []*gitutil.SSHTree{baseTree, headTree} {
+		if tree == nil {
+			continue
+		}
+		paths, err := tree.ListPaths()
+		if err != nil {
+			continue
+		}
+		for _, p := range paths {
+			lower := strings.ToLower(p)
+			if !seen[p] && path.Dir(lower) == ".github/workflows" && (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")) {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func discoverAffectedSSHParents(changed []string, baseTree, headTree *gitutil.SSHTree) []string {
 	changedSet := make(map[string]bool, len(changed))
 	var sshChanges []string

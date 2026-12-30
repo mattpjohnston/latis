@@ -49,17 +49,17 @@ func TestSupplyChainPolicyScope(t *testing.T) {
 		if !pol.IncludesPack(pack) || pol.IncludesPack(model.PackPQC) {
 			t.Fatalf("policy selected incorrect packs for %q", raw)
 		}
-		if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+supply-chain-v1" {
+		if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+supply-chain-v2" {
 			t.Errorf("supply-chain scope = %q", got)
 		}
 	}
 	pol.Pack = model.PackAgentSec
 	pol.ExtraPacks = []model.PackID{"supply-chain"}
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec+supply-chain-v1" {
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec-v2+supply-chain-v2" {
 		t.Errorf("combined scope = %q", got)
 	}
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v3" {
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v4" {
 		t.Errorf("all scope = %q", got)
 	}
 }
@@ -67,24 +67,29 @@ func TestSupplyChainPolicyScope(t *testing.T) {
 func TestSupplyChainRuleCatalog(t *testing.T) {
 	t.Parallel()
 
-	want := map[model.RuleID]model.RuleID{
-		"LATIS-SC-001":   policy.RuleSupplyChainUnpinnedAction,
-		"LATIS-SC-002":   policy.RuleSupplyChainUnpinnedImage,
-		"LATIS-SC-003":   policy.RuleSupplyChainExcessiveTokenScope,
-		"LATIS-SC-004":   policy.RuleSupplyChainUnsafeRemoteExec,
-		"LATIS-SC-005":   policy.RuleSupplyChainTokenExposure,
-		"LATIS-GATE-006": policy.RuleGateSupplyChainRegression,
+	want := map[model.RuleID]struct {
+		id  model.RuleID
+		sev model.Severity
+	}{
+		"LATIS-SC-001":   {policy.RuleSupplyChainUnpinnedAction, model.SeverityError},
+		"LATIS-SC-002":   {policy.RuleSupplyChainUnpinnedImage, model.SeverityError},
+		"LATIS-SC-003":   {policy.RuleSupplyChainExcessiveTokenScope, model.SeverityError},
+		"LATIS-SC-004":   {policy.RuleSupplyChainUnsafeRemoteExec, model.SeverityError},
+		"LATIS-SC-005":   {policy.RuleSupplyChainTokenExposure, model.SeverityError},
+		"LATIS-SC-006":   {policy.RuleSupplyChainTemplateInjection, model.SeverityError},
+		"LATIS-SC-007":   {policy.RuleSupplyChainPersistedCredentials, model.SeverityWarning},
+		"LATIS-GATE-006": {policy.RuleGateSupplyChainRegression, model.SeverityError},
 	}
 	for _, rule := range policy.Rules() {
-		id, isSupplyChain := want[rule.ID]
+		spec, isSupplyChain := want[rule.ID]
 		if policy.IsSupplyChainRule(rule.ID) != isSupplyChain || (rule.Pack == model.PackSupplyChain) != isSupplyChain {
 			t.Errorf("incorrect supply-chain membership for %s (pack %q)", rule.ID, rule.Pack)
 		}
 		if isSupplyChain {
-			if rule.ID != id || rule.DefaultSeverity != model.SeverityError {
-				t.Errorf("incorrect metadata for %s: %+v", id, rule)
+			if rule.ID != spec.id || rule.DefaultSeverity != spec.sev {
+				t.Errorf("incorrect metadata for %s: %+v", spec.id, rule)
 			}
-			delete(want, id)
+			delete(want, spec.id)
 		}
 	}
 	if len(want) > 0 {

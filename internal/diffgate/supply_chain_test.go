@@ -2,6 +2,7 @@ package diffgate_test
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestDiffGateSupplyChainUnpinnedDependencies(t *testing.T) {
@@ -301,4 +303,130 @@ func TestDiffGateSupplyChainExemptionApproval(t *testing.T) {
 	if baseApproved.GateStatus != model.GatePass {
 		t.Fatalf("base approval failed: %+v", baseApproved)
 	}
+}
+
+func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
+	t.Parallel()
+	const (
+		sha1 = "0123456789abcdef0123456789abcdef01234567"
+		sha2 = "fedcba9876543210fedcba9876543210fedcba98"
+	)
+
+	t.Run("template_injection_introduced_and_moved_to_env", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/pr.yml"
+		safe := "on: pull_request\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: printf '%s\\n' \"$TITLE\"\n"
+		unsafe := "on: pull_request\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: printf '%s\\n' \"${{ github.event.pull_request.title }}\"\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, safe)
+		r.commitAll("safe base")
+		r.write(wf, unsafe)
+		r.commitAll("introduce template injection")
+		failRes := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if failRes.GateStatus != model.GateFail || len(failRes.Regressions) != 1 || failRes.Regressions[0].RuleID != policy.RuleGateSupplyChainRegression {
+			t.Fatalf("expected 1 LATIS-GATE-006 regression, got %s: %+v", failRes.GateStatus, failRes.Regressions)
+		}
+		if !strings.Contains(failRes.Regressions[0].Message, string(policy.RuleSupplyChainTemplateInjection)) {
+			t.Fatalf("expected LATIS-SC-006 in message, got %q", failRes.Regressions[0].Message)
+		}
+
+		r.write(wf, safe)
+		r.commitAll("bind via env")
+		passRes := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if passRes.GateStatus != model.GatePass || len(passRes.Regressions) != 0 {
+			t.Fatalf("expected GatePass after moving to env, got %s: %+v", passRes.GateStatus, passRes.Regressions)
+		}
+	})
+
+	t.Run("persisted_credentials_newly_introduced_blocks_under_gate_006", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/release.yml"
+		safe := "on: push\npermissions: {contents: read}\njobs:\n  pub:\n    permissions: {contents: write}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@" + sha1 + "\n        with:\n          persist-credentials: false\n      - run: echo publish\n"
+		unsafe := "on: push\npermissions: {contents: read}\njobs:\n  pub:\n    permissions: {contents: write}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@" + sha1 + "\n      - run: echo publish\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, safe)
+		r.commitAll("base with persist-credentials false")
+		r.write(wf, unsafe)
+		r.commitAll("drop persist-credentials false")
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainPersistedCredentials)) {
+			t.Fatalf("expected 1 LATIS-SC-007 regression, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+	})
+
+	t.Run("actions_lock_tampering_blocks_unchanged_workflow", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/ci.yml"
+		const lock = ".github/workflows/actions.lock"
+		workflow := "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+		goodLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"
+		badLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n    owner_id: 5430940\n    repo_id: 75286797\n"
+		missingOwnerIDLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n    repo_id: 75286797\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, workflow)
+		r.write(lock, goodLock)
+		r.commitAll("base locked workflow")
+		r.write(lock, badLock)
+		r.commitAll("corrupt actions.lock entry")
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
+			t.Fatalf("expected 1 LATIS-SC-001 regression on tampered actions.lock, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+
+		// Lock-only PR removing owner_id violates v0.0.3 schema and must fail closed.
+		rID := newGitTestRepo(t)
+		rID.write(wf, workflow)
+		rID.write(lock, goodLock)
+		rID.commitAll("base locked workflow")
+		rID.write(lock, missingOwnerIDLock)
+		rID.commitAll("remove owner_id from actions.lock")
+		resID := evalAndValidate(t, rID.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if resID.GateStatus != model.GateFail || len(resID.Regressions) != 1 || !strings.Contains(resID.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) || resID.ParseErrors != 1 {
+			t.Fatalf("expected GateFail + parse error when owner_id removed, got status=%s parseErrors=%d regs=%+v", resID.GateStatus, resID.ParseErrors, resID.Regressions)
+		}
+
+		// Lock-only PR introducing an oversized actions.lock must preserve SizeSkipped reporting and fail closed.
+		rBig := newGitTestRepo(t)
+		rBig.write(wf, workflow)
+		rBig.write(lock, goodLock)
+		rBig.commitAll("base locked workflow")
+		rBig.write(lock, goodLock+"# "+strings.Repeat("x", scanner.MaxFileBytes)+"\n")
+		rBig.commitAll("oversize actions.lock")
+		resBig := evalAndValidate(t, rBig.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if resBig.GateStatus != model.GateFail || len(resBig.Regressions) != 1 || resBig.SizeSkipped != 1 || !slices.Contains(resBig.SizeSkippedFiles, lock) {
+			t.Fatalf("expected GateFail + SizeSkipped for oversized actions.lock, got status=%s sizeSkipped=%d files=%v regs=%+v", resBig.GateStatus, resBig.SizeSkipped, resBig.SizeSkippedFiles, resBig.Regressions)
+		}
+
+		// Non-enforced .github/actions.lock must never suppress a newly introduced unpinned action.
+		r2 := newGitTestRepo(t)
+		r2.write(".github/actions.lock", goodLock)
+		r2.write("README.md", "# demo\n")
+		r2.commitAll("base with non-enforced lockfile")
+		r2.write(wf, workflow)
+		r2.commitAll("add unpinned workflow")
+		res2 := evalAndValidate(t, r2.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res2.GateStatus != model.GateFail || len(res2.Regressions) != 1 || !strings.Contains(res2.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
+			t.Fatalf("expected .github/actions.lock not to silence LATIS-SC-001, got %s: %+v", res2.GateStatus, res2.Regressions)
+		}
+	})
+
+	t.Run("pre_commit_and_npx_github_regressions_gated", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write(".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/org/hooks\n    rev: "+sha1+"\n")
+		r.write(".github/workflows/ci.yml", "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx -y github:org/tool#"+sha2+"\n")
+		r.commitAll("pinned base")
+
+		r.write(".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/org/hooks\n    rev: v2.0.0\n")
+		r.write(".github/workflows/ci.yml", "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx -y github:org/tool\n")
+		r.commitAll("unpin pre-commit and npx")
+
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 2 {
+			t.Fatalf("expected 2 regressions, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+	})
 }
