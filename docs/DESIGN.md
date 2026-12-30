@@ -22,6 +22,15 @@ Latis serves humans reading CLI/PR/Markdown reports and software agents consumin
 - Print actionable diagnostics to stderr and clean parseable payloads to stdout when machine output is enabled.
 - Stop retries on repeated failure fingerprints or retry-budget exhaustion instead of looping silently.
 
+## Planned proof integrity and ergonomics
+
+The contracts below describe planned design direction and are not yet shipped in the `latis` binary.
+
+- Separate model edits from requirement weakening with a two-level `model_changes` contract. Keep `disproven / spec_weakened` strictly for weakened requirements such as invariants, temporal properties, assumptions, or theorem signatures. In standalone `latis proof`, disclose `model_changes` prominently in text and JSON and record `model_changed_since_base` in obligation assumptions. In automated acceptance (`latis verify-step` and `latis receipt verify`), fail closed as `unknown` (`complete_for_scope: false`) when `model_changes` is non-empty until owner-approved.
+- Emit concise delta-only counterexample traces instead of raw checker logs, for example by parsing Quint `--out-itf` JSON so state 0 prints the initial state and each following step prints changed fields only.
+- Standardize additive `{fix, verify, breaks, triage}` diagnostic fields on proof and diff counterexample reports to supply a concrete repair hint, minimal rerun command, tradeoff note, and failure class. Use `triage` to distinguish reachable violations from inductive-strengthening gaps, `spec_weakened`, `model_changed`, and `solver_unknown`.
+- Add single-command skill onboarding via `latis skill` to print embedded `skills/*.md` guidance directly from the static binary while keeping `latis mcp` passive and write-free.
+
 ## Unacceptable friction
 
 - Dropping revision SHAs, rule IDs, receipt digests, or finding provenance between plan, diff, PR comment, receipt, and audit ledger.
