@@ -241,12 +241,14 @@ func parseActionsLock(data []byte) (*actionsLockIndex, bool) {
 		if !hasRef || !hasCommit || !ownerOK || !repoOK {
 			return nil, false
 		}
+		resolved, hasAlgo := strings.CutPrefix(commitVal, "sha1-")
+		if !hasAlgo || !scCommit.MatchString(resolved) {
+			return nil, false
+		}
 		if refVal != ver {
 			continue
 		}
-		if resolved, hasAlgo := strings.CutPrefix(commitVal, "sha1-"); hasAlgo && scCommit.MatchString(resolved) {
-			idx.pins[key] = resolved
-		}
+		idx.pins[key] = resolved
 	}
 	return idx, true
 }
@@ -631,6 +633,7 @@ const (
 	ghaTokNum
 	ghaTokOp
 	ghaTokPunct
+	ghaTokOther
 )
 
 type ghaExprTok struct {
@@ -776,6 +779,7 @@ func findUntrustedGHARunExprs(step *yaml.Node, srcLines []string) []untrustedGHA
 
 func tokenizeGHAExpr(expr string) ([]ghaExprTok, bool) {
 	var toks []ghaExprTok
+	allValid := true
 	for i := 0; i < len(expr); {
 		ch := expr[i]
 		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
@@ -826,10 +830,38 @@ func tokenizeGHAExpr(expr string) ([]ghaExprTok, bool) {
 			i++
 			continue
 		}
-		if ch >= '0' && ch <= '9' {
+		if (ch >= '0' && ch <= '9') || (ch == '-' && i+1 < len(expr) && expr[i+1] >= '0' && expr[i+1] <= '9') {
 			start := i
-			for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+			if ch == '-' {
 				i++
+			}
+			if expr[i] == '0' && i+2 < len(expr) && (expr[i+1] == 'x' || expr[i+1] == 'X') && isASCIIHexDigit(expr[i+2]) {
+				i += 2
+				for i < len(expr) && isASCIIHexDigit(expr[i]) {
+					i++
+				}
+			} else {
+				for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+					i++
+				}
+				if i+1 < len(expr) && expr[i] == '.' && expr[i+1] >= '0' && expr[i+1] <= '9' {
+					i++
+					for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+						i++
+					}
+				}
+				if i < len(expr) && (expr[i] == 'e' || expr[i] == 'E') {
+					exp := i + 1
+					if exp < len(expr) && (expr[exp] == '+' || expr[exp] == '-') {
+						exp++
+					}
+					if exp < len(expr) && expr[exp] >= '0' && expr[exp] <= '9' {
+						i = exp
+						for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+							i++
+						}
+					}
+				}
 			}
 			toks = append(toks, ghaExprTok{kind: ghaTokNum, val: expr[start:i]})
 			continue
@@ -843,9 +875,11 @@ func tokenizeGHAExpr(expr string) ([]ghaExprTok, bool) {
 			toks = append(toks, ghaExprTok{kind: ghaTokIdent, val: expr[start:i]})
 			continue
 		}
-		return toks, false
+		allValid = false
+		toks = append(toks, ghaExprTok{kind: ghaTokOther, val: expr[i : i+1]})
+		i++
 	}
-	return toks, true
+	return toks, allValid
 }
 
 func readGHAContextPath(toks []ghaExprTok, start int) (string, int) {

@@ -183,6 +183,43 @@ func TestActionsLockVerification(t *testing.T) {
 				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "sha1-"+scTestSHA1, scTestSHA1, 1)),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "mixed_valid_and_malformed_commit_rejects_entire_lockfile",
+			files: map[string][]byte{
+				wfPath: []byte("on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - uses: actions/setup-go@v5\n"),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\n    - 'actions/setup-go@v5'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: '" + scTestSHA2 + "'\n    owner_id: 5430940\n    repo_id: 75286798\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction, policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "mixed_valid_and_abbreviated_commit_rejects_entire_lockfile",
+			files: map[string][]byte{
+				wfPath: []byte(wfBody),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: 'sha1-0123456'\n    owner_id: 5430940\n    repo_id: 75286798\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "mixed_valid_and_uppercase_commit_rejects_entire_lockfile",
+			files: map[string][]byte{
+				wfPath: []byte(wfBody),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: 'sha1-" + strings.ToUpper(scTestSHA2) + "'\n    owner_id: 5430940\n    repo_id: 75286798\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
 		},
 		{
 			name: "conflicting_case_variant_dependency_entries_rejected",
@@ -230,6 +267,7 @@ func TestActionsLockVerification(t *testing.T) {
 						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: 'sha1-0123456'\n    owner_id: 5430940\n    repo_id: 75286798\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction, policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
 		},
 		{
 			name: "workflow_not_listed_in_workflows_map_not_silenced",
@@ -605,6 +643,9 @@ func TestGitHubTemplateInjection(t *testing.T) {
 			"          echo \"${{ format('a}} {0}', github.event.issue.title) }}\"\n" +
 			"          echo \"${{ format('a''}} {0}', github.event.pull_request.body) }}\"\n" +
 			"          echo \"${{ format('{0} {1}', github.event.pull_request.title == 'release', github.event.comment.body) }}\"\n" +
+			"          echo \"${{ format('{0} {1}', -1, github.head_ref) }}\"\n" +
+			"          echo \"${{ format('{0} {1} {2}', -2.5e-1, 0x1f, github.event.issue.title) }}\"\n" +
+			"          echo \"${{ format('{0} {1}', @, github.head_ref) }}\"\n" +
 			"      - run: >-\n" +
 			"          echo first &&\n" +
 			"          printf '%s\\n'\n" +
@@ -621,7 +662,7 @@ func TestGitHubTemplateInjection(t *testing.T) {
 			}
 			gotLines = append(gotLines, f.Line)
 		}
-		wantLines := []int{8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 23, 24}
+		wantLines := []int{8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 26, 27}
 		if !slices.Equal(gotLines, wantLines) {
 			t.Fatalf("got lines %v, want %v (findings=%+v)", gotLines, wantLines, res.ActiveFindings)
 		}
@@ -1052,6 +1093,34 @@ jobs:
       - run: echo "${{ github.event.pull_request.title }}"
 `,
 			want: 0,
+		},
+		{
+			name: "nested_secrets_property_not_treated_as_secrets_context",
+			wf: `on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  nested_step_output:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          MODEL: ${{ steps.secrets.outputs.openai_model }}
+          ALT_MODEL: ${{ steps['secrets'].outputs.openai_model }}
+        run: echo "${{ github.event.pull_request.title }}"
+  real_dot_secret:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          API_KEY: ${{ secrets.API_KEY }}
+        run: echo "${{ github.event.pull_request.title }}"
+  real_bracket_secret:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          API_KEY: ${{ secrets['API_KEY'] }}
+        run: echo "${{ github.event.pull_request.title }}"
+`,
+			want: 2,
 		},
 		{
 			name: "bypass_or_branch_allows_issue_comment_still_flagged",

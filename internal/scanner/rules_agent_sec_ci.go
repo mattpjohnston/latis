@@ -112,7 +112,7 @@ func extractGHASecretRefs(text string) []string {
 	for _, span := range extractGHAExpressions(text) {
 		toks, _ := tokenizeGHAExpr(span.inner)
 		for i := 0; i < len(toks); i++ {
-			if toks[i].kind != ghaTokIdent || !strings.EqualFold(toks[i].val, "secrets") {
+			if toks[i].kind != ghaTokIdent {
 				continue
 			}
 			p, end := readGHAContextPath(toks, i)
