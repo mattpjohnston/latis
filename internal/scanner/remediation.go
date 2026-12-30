@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"go/parser"
@@ -92,7 +93,7 @@ func VerifyFileRemediationWithTrees(
 					baseFiles[k] = v
 				}
 				baseFiles[rel] = baseBytes
-				baseWAFIdx = collectRepoWAFAssociations(baseFiles)
+				baseWAFIdx, _ = collectRepoWAFAssociations(context.Background(), baseFiles)
 			}
 		}
 		if headTree != nil {
@@ -103,7 +104,7 @@ func VerifyFileRemediationWithTrees(
 					headFiles[k] = v
 				}
 				headFiles[rel] = headBytes
-				headWAFIdx = collectRepoWAFAssociations(headFiles)
+				headWAFIdx, _ = collectRepoWAFAssociations(context.Background(), headFiles)
 			}
 		}
 	}
