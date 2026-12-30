@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/model"
 )
@@ -214,6 +215,13 @@ type Receipt struct {
 	AgentActions           *AgentActionsEntry    `json:"agent_actions,omitempty"`
 	Verdict                model.VerifyVerdict   `json:"verdict"`
 	Signature              *SignatureEntry       `json:"signature,omitempty"`
+
+	// Reserved evidence is digest-bound but cannot satisfy a check or obligation.
+	ModelChanges     json.RawMessage `json:"model_changes,omitempty"`
+	CheckBounds      json.RawMessage `json:"check_bounds,omitempty"`
+	TraceCoverage    json.RawMessage `json:"trace_coverage,omitempty"`
+	SemanticRelation json.RawMessage `json:"semantic_relation,omitempty"`
+	dsse             *attestation
 }
 
 // RequiredManifest declares repository-enforced required checks, obligations, and protected spec paths.
@@ -384,6 +392,28 @@ func (r *Receipt) ValidateInvariants() error {
 	if r.ProofConfig != nil {
 		if err := r.ProofConfig.validateInvariants(); err != nil {
 			return fmt.Errorf("receipt invariant violated: proof_config: %w", err)
+		}
+	}
+	for _, field := range [...]struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"model_changes", r.ModelChanges},
+		{"check_bounds", r.CheckBounds},
+		{"trace_coverage", r.TraceCoverage},
+		{"semantic_relation", r.SemanticRelation},
+	} {
+		if len(field.raw) == 0 {
+			continue
+		}
+		if !utf8.Valid(field.raw) {
+			return fmt.Errorf("receipt invariant violated: %s is not valid UTF-8", field.name)
+		}
+		if err := DecodeStrictJSON(field.raw, new(any)); err != nil {
+			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
+		}
+		if _, err := CanonicalJSON(field.raw); err != nil {
+			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
 		}
 	}
 	return nil
@@ -888,10 +918,25 @@ func classifyWrongKindReceiptJSON(data []byte) string {
 	return ""
 }
 
-// ParseReceipt strictly decodes a JSON receipt and validates its domain invariants.
+// ParseReceipt strictly decodes a receipt, optionally carried in DSSE or a
+// Sigstore bundle. VerifySignature establishes trust in the original bytes.
 func ParseReceipt(data []byte) (*Receipt, error) {
+	if len(data) > MaxReceiptBytes {
+		return nil, fmt.Errorf("parse receipt: input exceeds %d bytes", MaxReceiptBytes)
+	}
 	var r Receipt
 	if err := DecodeStrictJSON(data, &r); err != nil {
+		var header struct {
+			PayloadType string `json:"payloadType"`
+			MediaType   string `json:"mediaType"`
+		}
+		if json.Unmarshal(data, &header) == nil && (header.PayloadType != "" || header.MediaType != "") {
+			attested, parseErr := parseAttestation(data, header.MediaType != "")
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse receipt: %w", parseErr)
+			}
+			return attested, nil
+		}
 		if hint := classifyWrongKindReceiptJSON(data); hint != "" {
 			return nil, fmt.Errorf("parse receipt: %s", hint)
 		}

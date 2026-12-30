@@ -2780,6 +2780,36 @@ func TestProofObligationEvidenceKindsAcceptanceAndScope(t *testing.T) {
 	})
 }
 
+func TestReceiptRejectsInvalidReservedEvidence(t *testing.T) {
+	t.Parallel()
+	r := makeValidSealedReceipt(t)
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{`1e309`, `1e-1001`, "\"\xff\"", `{"n":1,"n":2}`, `{"n":1,"N":2}`} {
+		input := string(data[:len(data)-1]) + `,"model_changes":` + raw + `}`
+		if _, err := receipt.ParseReceipt([]byte(input)); err == nil {
+			t.Errorf("parsed invalid model_changes %q", raw)
+		}
+	}
+	for _, tc := range []struct {
+		field *json.RawMessage
+		raw   string
+	}{
+		{&r.ModelChanges, `{"n":1,"n":2}`},
+		{&r.CheckBounds, `[{"n":1,"N":2}]`},
+		{&r.TraceCoverage, "\"\x00\""},
+		{&r.SemanticRelation, `true false`},
+	} {
+		*tc.field = json.RawMessage(tc.raw)
+		if err := r.ValidateInvariants(); err == nil {
+			t.Errorf("accepted invalid raw evidence %q", tc.raw)
+		}
+		*tc.field = nil
+	}
+}
+
 func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

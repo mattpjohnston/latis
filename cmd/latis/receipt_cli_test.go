@@ -663,6 +663,125 @@ func TestCLIReceiptSignatureAndMapping(t *testing.T) {
 	}
 }
 
+func TestCLIReceiptExportAndVerify(t *testing.T) {
+	t.Parallel()
+	repo, dir := initCLITestRepo(t), t.TempDir()
+	input := filepath.Join(dir, "receipt.json")
+	issued := runLatis(t, dir, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix",
+		"--targets", "nginx.conf", "--rules", "LATIS-HARD-001", "--no-exec", "--receipt", input)
+	assertExitCode(t, issued, 0)
+	read := func(path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	original := read(input)
+	var source receipt.Receipt
+	if err := json.Unmarshal([]byte(original), &source); err != nil {
+		t.Fatal(err)
+	}
+	run := func(code int, args ...string) string {
+		t.Helper()
+		res := runLatis(t, dir, append([]string{"receipt"}, args...)...)
+		assertExitCode(t, res, code)
+		return res.stdout
+	}
+	verify := func(code int, path string, flags ...string) receipt.VerifyResult {
+		t.Helper()
+		out := run(code, append([]string{"verify", path, "--json", "--repo", repo}, flags...)...)
+		var result receipt.VerifyResult
+		if err := json.Unmarshal([]byte(out), &result); err != nil || result.ReceiptID != source.ReceiptID {
+			t.Fatalf("expected verification of %s, got %s", source.ReceiptID, out)
+		}
+		return result
+	}
+
+	key, pub := filepath.Join(dir, "producer.key"), filepath.Join(dir, "producer.pem")
+	run(0, "keygen", "--out-private", key, "--out-public", pub)
+	envelope := run(0, "export", "--receipt", input, "--key", key, "--format", "dsse")
+	var header struct {
+		PayloadType string `json:"payloadType"`
+	}
+	if err := json.Unmarshal([]byte(envelope), &header); err != nil || header.PayloadType != "application/vnd.in-toto+json" {
+		t.Fatalf("expected DSSE on stdout, got %s", envelope)
+	}
+	dsse := writeTestFile(t, dir, "envelope.json", envelope)
+	if got := run(0, "export", "--receipt", input, "--key", key, "--format", "dsse", "--json"); got != envelope {
+		t.Fatal("repeated export changed the envelope on stdout")
+	}
+	bundle := filepath.Join(dir, "bundle.json")
+	out := run(0, "export", "--receipt", input, "--key", key, "--format", "sigstore-bundle", "--out", bundle, "--json")
+	var metadata struct {
+		ReceiptID string `json:"receipt_id"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(out), &metadata); err != nil || metadata.ReceiptID != source.ReceiptID ||
+		metadata.Path != bundle || !strings.Contains(read(bundle), "application/vnd.dev.sigstore.bundle.v0.3+json") {
+		t.Fatalf("unexpected bundle export: %s", out)
+	}
+	for _, path := range []string{dsse, bundle} {
+		got := verify(0, path, "--public-key", pub, "--require-signature", "--require-verified")
+		if got.SignatureStatus != receipt.SignatureVerified || got.GitBinding != receipt.GitBindingValid ||
+			got.ScopeCompleteness != receipt.ScopeComplete || !got.ChangeAccepted || got.Replay != receipt.ReplayNotPerformed {
+			t.Fatalf("expected signed acceptance of %s, got %+v", path, got)
+		}
+	}
+	mapArgs := []string{"map", "--receipt", bundle, "--repo", repo, "--public-key", pub, "--framework", "soc2"}
+	table := run(0, mapArgs...)
+	if !strings.Contains(table, "Signing key: sha256:") || !strings.Contains(table, "| soc2 | CC8.1-attestation | satisfied |") {
+		t.Fatalf("expected a trusted bundle attestation: %s", table)
+	}
+	mapped := run(0, append(mapArgs, "--json")...)
+	var report receipt.ComplianceReport
+	if err := json.Unmarshal([]byte(mapped), &report); err != nil || !report.ChangeAccepted || report.ReceiptID != source.ReceiptID {
+		t.Fatalf("expected mapping for the accepted bundle receipt: %s", mapped)
+	}
+	run(1, "verify", dsse, "--public-key", pub, "--require-verified")
+	badType := writeTestFile(t, dir, "wrong-type.json", strings.Replace(envelope, header.PayloadType, "application/json", 1))
+	invalid := runLatis(t, dir, "receipt", "verify", badType, "--public-key", pub, "--require-signature")
+	assertExitCode(t, invalid, 2)
+	if !strings.Contains(invalid.stderr, "parse receipt "+badType+":") {
+		t.Fatalf("expected the malformed attestation path in stderr: %s", invalid.stderr)
+	}
+	manifest := writeTestFile(t, dir, "required.json", `{"schema":"latis-required-checks/v1","required_obligations":["sat.lrat.unsat"]}`)
+	unmet := verify(1, bundle, "--public-key", pub, "--required-manifest", manifest, "--require-verified")
+	if unmet.SignatureStatus != receipt.SignatureVerified || unmet.ScopeCompleteness != receipt.ScopeManifestUnmet ||
+		unmet.ChangeAccepted || !strings.Contains(strings.Join(unmet.Reasons, " "), "sat.lrat.unsat") {
+		t.Fatalf("expected a verified signature and an unmet obligation, got %+v", unmet)
+	}
+	wrong := filepath.Join(dir, "other.pem")
+	run(0, "keygen", "--out-private", filepath.Join(dir, "other.key"), "--out-public", wrong)
+	for _, rejected := range []receipt.VerifyResult{
+		verify(1, dsse, "--replay", "--public-key", wrong),
+		verify(1, bundle, "--replay"),
+	} {
+		if rejected.SignatureStatus != receipt.SignatureRejected || rejected.Replay != receipt.ReplayMatched || rejected.ChangeAccepted {
+			t.Fatalf("replay must not excuse an untrusted signature: %+v", rejected)
+		}
+	}
+	if got := verify(1, input, "--public-key", pub, "--require-signature"); got.SignatureStatus != receipt.SignatureRequired || read(input) != original {
+		t.Fatal("export should leave the original receipt unsigned and unchanged")
+	}
+	run(2, "verify", filepath.Join(dir, "missing.json"), "--public-key", pub, "--require-signature")
+
+	run(2, "export", "--receipt", input, "--key", key)
+	run(2, "export", "--receipt", input, "--key", key, "--format", "unknown")
+	run(2, "export", "--receipt", input, "--format", "dsse")
+	savedKey, savedBundle := read(key), read(bundle)
+	run(2, "export", "--receipt", input, "--key", key, "--format", "dsse", "--out", key)
+	run(2, "export", "--receipt", input, "--key", key, "--format", "dsse", "--out", input)
+	malformed := writeTestFile(t, dir, "duplicate.json", strings.Replace(original, "{", `{"verdict":"passed",`, 1))
+	run(2, "export", "--receipt", malformed, "--key", key, "--format", "dsse", "--out", bundle)
+	tampered := writeTestFile(t, dir, "tampered.json", strings.Replace(original, source.ReceiptID, "sha256:"+strings.Repeat("0", 64), 1))
+	run(2, "export", "--receipt", tampered, "--key", key, "--format", "dsse", "--out", bundle)
+	if read(input) != original || read(key) != savedKey || read(bundle) != savedBundle {
+		t.Fatal("failed export replaced the receipt, signing key, or previous bundle")
+	}
+}
+
 func TestCLIReceiptMapSkippedChecks(t *testing.T) {
 	t.Parallel()
 	repo, dir := initCLITestRepo(t), t.TempDir()

@@ -26,14 +26,14 @@ func runReceipt(ctx context.Context, args []string) (int, error) {
 		return 0, nil
 	case "keygen":
 		return runReceiptKeygen(args[1:])
-	case "sign":
-		return runReceiptSign(args[1:])
+	case "sign", "export":
+		return runReceiptSigning(args[0], args[1:])
 	case "map":
 		return runReceiptMap(ctx, args[1:])
 	case "verify":
 		return runReceiptVerify(ctx, args[1:])
 	default:
-		return 2, fmt.Errorf("unknown receipt subcommand %q (valid: keygen, sign, verify, map)", args[0])
+		return 2, fmt.Errorf("unknown receipt subcommand %q (valid: keygen, sign, export, verify, map)", args[0])
 	}
 }
 
@@ -242,17 +242,46 @@ func writeKeyPair(private, public string, priv, pub []byte, force bool) error {
 	return nil
 }
 
-func runReceiptSign(args []string) (int, error) {
-	fs := newFlagSet("receipt sign", "latis receipt sign --receipt <path> --key <private-pem> [flags]")
+func checkSigningOutput(out string, inputs ...string) error {
+	dst, err := os.Stat(out)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, input := range inputs {
+		src, err := os.Stat(input)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(src, dst) {
+			return fmt.Errorf("output would overwrite input %q", input)
+		}
+	}
+	return nil
+}
+
+func runReceiptSigning(command string, args []string) (int, error) {
+	usage := "latis receipt " + command + " --receipt <path> --key <private-pem>"
+	required := []string{"receipt", "key"}
+	dest := "signed receipt destination (default in place)"
+	if command == "export" {
+		usage += " --format dsse|sigstore-bundle"
+		required = append(required, "format")
+		dest = "attestation destination (default stdout)"
+	}
+	fs := newFlagSet("receipt "+command, usage+" [flags]")
 	path := fs.String("receipt", "", "latis-receipt/v1 JSON input")
 	key := fs.String("key", "", "Ed25519 PKCS#8 private key PEM")
-	out := fs.String("out", "", "signed receipt destination (default in place)")
-	jsonOut := fs.Bool("json", false, "print receipt ID, key ID, and path as JSON")
-	if err := parseReceiptFlags(fs, args, "receipt", "key"); err != nil {
-		return 2, err
+	out := fs.String("out", "", dest)
+	jsonOut := fs.Bool("json", false, "print metadata as JSON when writing a file")
+	var format string
+	if command == "export" {
+		fs.StringVar(&format, "format", "", "attestation format (dsse or sigstore-bundle)")
 	}
-	if *out == "" {
-		*out = *path
+	if err := parseReceiptFlags(fs, args, required...); err != nil {
+		return 2, err
 	}
 	raw, err := migrate.ReadBoundedRegularFile(*path, receipt.MaxReceiptBytes)
 	if err != nil {
@@ -270,17 +299,38 @@ func runReceiptSign(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	if err := receipt.SignReceipt(r, priv); err != nil {
-		return 2, err
-	}
-	if dst, err := os.Stat(*out); err == nil {
-		src, err := os.Stat(*key)
+	if command == "export" {
+		data, err := receipt.ExportAttestation(r, priv, format)
 		if err != nil {
 			return 2, err
 		}
-		if os.SameFile(src, dst) {
-			return 2, errors.New("signed receipt would overwrite private key")
+		if *out == "" {
+			if _, err := os.Stdout.Write(append(data, '\n')); err != nil {
+				return 2, err
+			}
+			return 0, nil
 		}
+		if err := checkSigningOutput(*out, *key, *path); err != nil {
+			return 2, err
+		}
+		if err := writeJSONFileAtomic(*out, data); err != nil {
+			return 2, err
+		}
+		if *jsonOut {
+			writeJSON(map[string]string{"receipt_id": r.ReceiptID, "format": format, "path": *out})
+		} else {
+			fmt.Printf("Exported %s to %q\n", r.ReceiptID, *out)
+		}
+		return 0, nil
+	}
+	if err := receipt.SignReceipt(r, priv); err != nil {
+		return 2, err
+	}
+	if *out == "" {
+		*out = *path
+	}
+	if err := checkSigningOutput(*out, *key); err != nil {
+		return 2, err
 	}
 	if err := migrate.WriteReceiptAtomic(*out, r); err != nil {
 		return 2, err
@@ -362,7 +412,7 @@ func printComplianceReport(report receipt.ComplianceReport, res *receipt.VerifyR
 	fmt.Printf("Receipt: %s\nCommit: %s  Step: %s\n", safe(report.ReceiptID), safe(res.HeadCommitSHA), safe(res.StepID))
 	fmt.Printf("Policy: %s  Pack: %s  Provenance: %s  Trusted producer: %s\n", safe(res.Policy), res.Pack, res.ProvenanceClass, res.TrustedProducer)
 	if res.TrustedProducer == receipt.ProducerVerified {
-		fmt.Printf("Signing key: %s\n", safe(res.Receipt.Signature.KeyID))
+		fmt.Printf("Signing key: %s\n", safe(res.SigningKeyID()))
 	}
 	if len(report.SkippedChecks) > 0 {
 		fmt.Printf("Skipped checks: %s\n", safe(strings.Join(report.SkippedChecks, ", ")))

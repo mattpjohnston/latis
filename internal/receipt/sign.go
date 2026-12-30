@@ -88,13 +88,23 @@ func signaturePayload(receiptID string) []byte {
 	return []byte(SchemaVersion + "\x00" + receiptID)
 }
 
-// SignReceipt signs the canonical ID of an intact receipt and replaces its signature.
-func SignReceipt(r *Receipt, priv ed25519.PrivateKey) error {
+func checkSigningInput(r *Receipt, priv ed25519.PrivateKey) error {
 	if status, reasons := VerifyIntegrity(r); status != IntegrityValid {
 		return fmt.Errorf("cannot sign receipt with invalid integrity: %s", strings.Join(reasons, "; "))
 	}
+	if r.dsse != nil {
+		return errors.New("expected a latis-receipt/v1 input, got an attestation")
+	}
 	if len(priv) != ed25519.PrivateKeySize || !priv.Equal(ed25519.NewKeyFromSeed(priv.Seed())) {
 		return errors.New("invalid Ed25519 private key")
+	}
+	return nil
+}
+
+// SignReceipt signs the canonical ID of an intact receipt and replaces its signature.
+func SignReceipt(r *Receipt, priv ed25519.PrivateKey) error {
+	if err := checkSigningInput(r, priv); err != nil {
+		return err
 	}
 	pub := priv.Public().(ed25519.PublicKey)
 	sig := ed25519.Sign(priv, signaturePayload(r.ReceiptID))
@@ -235,13 +245,13 @@ func readPublicKey(root *os.Root, name string) (ed25519.PublicKey, error) {
 }
 
 // VerifySignature establishes producer trust only after validating receipt
-// integrity and verifying an Ed25519 signature with the advertised trusted key.
+// integrity and verifying all supplied signatures against caller-selected keys.
 func VerifySignature(r *Receipt, trusted map[string]ed25519.PublicKey) (TrustedProducerStatus, []string) {
 	if r == nil {
 		return ProducerNotEstablished, []string{"cannot verify signature on a nil receipt"}
 	}
 	sig := r.Signature
-	if sig == nil {
+	if sig == nil && r.dsse == nil {
 		if len(trusted) == 0 {
 			return ProducerNotEstablished, nil
 		}
@@ -249,6 +259,13 @@ func VerifySignature(r *Receipt, trusted map[string]ed25519.PublicKey) (TrustedP
 	}
 	if status, reasons := VerifyIntegrity(r); status != IntegrityValid {
 		return ProducerNotEstablished, reasons
+	}
+	if r.dsse != nil {
+		status, reasons := r.dsse.verify(trusted)
+		if status != ProducerVerified || sig == nil {
+			return status, reasons
+		}
+		// A valid envelope cannot rescue a rejected signature inside it.
 	}
 	if sig.Algorithm != signatureAlgorithm {
 		return ProducerNotEstablished, []string{fmt.Sprintf("unsupported receipt signature algorithm %q", sig.Algorithm)}

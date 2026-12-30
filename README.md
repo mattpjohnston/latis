@@ -131,6 +131,28 @@ Omit `--out` to sign in place. On the verifier, supply an independently trusted 
 
 Omit `--framework` to include `cnsa-2.0`, `nist-ir-8547`, `soc2`, `iso-27001`, `dora`, and `eu-cra`. A successful report can contain unsatisfied checks. Rule-based checks need verified file and rule pairs from a plan step because selecting `--rules` alone can leave warnings unresolved. Each status describes technical evidence within the evaluated change. It cannot certify an organization or product.
 
+### Export and verify a receipt attestation
+
+`receipt export` checks the receipt's integrity and signs an in-toto Statement v1 with Ed25519. The subjects identify the Git commit and the canonical receipt ID. The `https://latis.dev/receipt/v1` predicate carries the receipt, including its checks and obligations. Latis never claims a SLSA build level.
+
+```bash
+latis receipt export --receipt receipt.json --key "$HOME/.latis/producer.key" --format dsse > envelope.json
+latis receipt export --receipt receipt.json --key "$HOME/.latis/producer.key" --format sigstore-bundle --out bundle.json
+latis receipt verify bundle.json --public-key "$HOME/.latis/producer.pem" --repo . --require-signature --require-verified
+```
+
+Omit `--out` to write the attestation to stdout. With `--out`, add `--json` to print the receipt ID, format, and path. The 8 MiB limit applies to the entire export, including base64 encoding.
+
+`receipt verify` detects either format. It uses only the keys you supply with `--public-key`. If the receipt already carries a signature, both signatures must verify. **A valid DSSE or Sigstore signature alone does not establish change acceptance.** Use `--repo` and `--require-verified` to enforce Git binding, scope, required checks, obligations, and anti-drift rules. Add `--replay` to repeat the deterministic checks.
+
+For a local signature check with Cosign 3, supply the expected Git commit independently. This Sigstore v0.3 bundle uses a local key and has no transparency log entry or timestamp. The following command skips those checks and does not evaluate Latis policy.
+
+```bash
+cosign verify-blob-attestation --bundle bundle.json --key "$HOME/.latis/producer.pem" \
+  --type https://latis.dev/receipt/v1 --digestAlg gitCommit --digest "$(git rev-parse HEAD)" \
+  --rekor-threshold=0 --timestamp-threshold=0
+```
+
 ### Passive verification over MCP
 
 `latis mcp` serves newline-delimited JSON-RPC 2.0 over stdin and stdout with `os.OpenRoot` confinement to `--repo`. It exposes seven passive tools (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) and no ambient file-write tools. Both command execution and live network probing stay off by default (`--allow-exec=false`, `--allow-probe=false`, passive mode), so passive MCP refuses live `latis_probe` (`discover_only: false`) with `error_code: "network_disabled"`. Pass `--allow-probe=true` (or `--allow-exec=true`, which also authorizes executing repository verify commands) only when live probing is authorized; note that enabling live probing lets callers request `vantage: "internal"` for loopback/RFC 1918 targets, while default `vantage: "external"` blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified remain unconditionally blocked (`latis_receipt_verify` remains strictly passive in all modes).
