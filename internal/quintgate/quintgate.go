@@ -63,7 +63,9 @@ type ParsedFile struct {
 	RelPath      string        `json:"rel_path"`
 	Declarations []Declaration `json:"declarations,omitempty"`
 	Imports      []string      `json:"imports,omitempty"`
-	rawImports   []string
+	modules      []string
+	modelExtras  []string // "module\x00kind\x00name\x00sigNormalized" for const/var/type
+	rawImports   []string // "ownerModule\x00fromPath\x00stmtNormalized"
 }
 
 // ModelChange describes a base-vs-head change to a non-requirement Quint declaration

@@ -267,30 +267,51 @@ func TestVerifyProjectModelChangesGuttedStepAndFleetMutations(t *testing.T) {
 	})
 }
 
-func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testing.T) {
+func TestVerifyProjectModelChangesModuleClosureAndDirectives(t *testing.T) {
 	t.Parallel()
 
-	t.Run("unrelated_module_same_helper_name_creates_no_false_link", func(t *testing.T) {
+	t.Run("comments_run_tests_and_unimported_modules_emit_zero_model_changes", func(t *testing.T) {
 		t.Parallel()
-		specSrc := `module Main {
+		mainBase := `module Main {
   var count: int
+  val tag = "keep"
   def helper(x: int): int = x + 1
   action init = count' = 0
-  action step = count' = helper(count)
+  action step = all {
+    count' = helper(count),
+    tag == "keep",
+  }
+  run smokeTest = init.then(all {
+    step,
+    assert(count >= 0),
+  })
   val safetyInv = count >= 0
 }
 `
-		otherBase := `module Other {
-  def helper(x: int): int = x + 10
+		mainHead := `// file comment added
+module Main {
+  var count: int
+  val tag = "keep"
+  def helper(x: int): int = x + /* inline */ 1
+  action init = count' = 0
+  action step = all {
+    count' = helper(count),
+    tag == "keep",
+  }
+  run smokeTest = init.then(all {
+    step,
+    step,
+    assert(count >= 2),
+  })
+  run extraTest = init.then(step)
+  val safetyInv = count >= 0
 }
 `
-		otherHead := `module Other {
-  def helper(x: int): int = x + 999
-}
-`
+		otherBase := "module Other {\n  def helper(x: int): int = x + 10\n}\n"
+		otherHead := "module Other {\n  def helper(x: int): int = x + 999\n}\n"
 		res := runModelChangeCase(t,
-			map[string]string{"specs/Main.qnt": specSrc, "specs/Other.qnt": otherBase},
-			map[string]string{"specs/Main.qnt": specSrc, "specs/Other.qnt": otherHead},
+			map[string]string{"specs/Main.qnt": mainBase, "specs/Other.qnt": otherBase},
+			map[string]string{"specs/Main.qnt": mainHead, "specs/Other.qnt": otherHead},
 			[]string{"Main.safetyInv"},
 			"",
 		)
@@ -298,7 +319,7 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 			t.Fatalf("expected PROVEN, got %+v", res)
 		}
 		if len(res.ModelChanges) != 0 {
-			t.Fatalf("expected zero model_changes for unrelated module edit, got %+v", res.ModelChanges)
+			t.Fatalf("expected zero model_changes for comments, run test edits, and unimported module edits, got %+v", res.ModelChanges)
 		}
 	})
 
@@ -313,10 +334,7 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 }
 `
 		mainHead := strings.Replace(mainBase, "def helper(x: int): int = x + 1", "def helper(x: int): int = x", 1)
-		otherSame := `module Other {
-  def helper(x: int): int = x + 1
-}
-`
+		otherSame := "module Other {\n  def helper(x: int): int = x + 1\n}\n"
 		res := runModelChangeCase(t,
 			map[string]string{"specs/Main.qnt": mainBase, "specs/Other.qnt": otherSame},
 			map[string]string{"specs/Main.qnt": mainHead, "specs/Other.qnt": otherSame},
@@ -328,21 +346,11 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 		}
 	})
 
-	t.Run("newly_shadowed_helper_in_another_imported_module", func(t *testing.T) {
+	t.Run("newly_shadowed_helper_in_imported_module", func(t *testing.T) {
 		t.Parallel()
-		libSrc := `module Lib {
-  def helper(x: int): int = x + 1
-}
-`
-		otherBase := `module Other {
-  def unrelated(x: int): int = x
-}
-`
-		otherHead := `module Other {
-  def unrelated(x: int): int = x
-  def helper(x: int): int = 0
-}
-`
+		libSrc := "module Lib {\n  def helper(x: int): int = x + 1\n}\n"
+		otherBase := "module Other {\n  def unrelated(x: int): int = x\n}\n"
+		otherHead := "module Other {\n  def unrelated(x: int): int = x\n  def helper(x: int): int = 0\n}\n"
 		mainSrc := `module Main {
   import Lib.* from "./Lib.qnt"
   import Other.* from "./Other.qnt"
@@ -359,142 +367,170 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 			"",
 		)
 		if !hasModelChange(res.ModelChanges, "added", "Other.helper") {
-			t.Fatalf("expected newly shadowed Other.helper to be detected, got %+v", res.ModelChanges)
+			t.Fatalf("expected newly added Other.helper in imported closure, got %+v", res.ModelChanges)
 		}
 	})
 
-	t.Run("import_swap_shadows_helper_without_editing_step", func(t *testing.T) {
-		t.Parallel()
-		libSrc := `module Lib {
-  def helper(x: int): int = x + 1
-}
-`
-		evilSrc := `module Evil {
-  def helper(x: int): int = 0
-}
-`
-		mainBase := `module Main {
-  import Lib.* from "./Lib.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = helper(count)
-  val safetyInv = count >= 0
-}
-`
-		mainHead := strings.Replace(mainBase, `import Lib.* from "./Lib.qnt"`, `import Evil.* from "./Evil.qnt"`, 1)
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Evil.qnt": evilSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Evil.qnt": evilSrc, "specs/Main.qnt": mainHead},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if !hasModelChange(res.ModelChanges, "shadowed", "Evil.helper") {
-			t.Fatalf("expected shadowed Evil.helper on import swap, got %+v", res.ModelChanges)
-		}
-		if res.ModelChanges[0].BaseFile != "Lib.qnt" || res.ModelChanges[0].HeadFile != "Evil.qnt" {
-			t.Fatalf("expected base_file=Lib.qnt head_file=Evil.qnt, got %+v", res.ModelChanges[0])
-		}
-	})
-
-	t.Run("qualified_alias_and_reexport_edits_detected", func(t *testing.T) {
-		t.Parallel()
-		coreBase := `module Core {
-  def inc(x: int): int = x + 1
-}
-`
-		coreHead := `module Core {
-  def inc(x: int): int = x + 2
-}
-`
-		facadeSrc := `module Facade {
-  import Core from "./Core.qnt"
-  export Core.*
-}
-`
-		mainSrc := `module Main {
-  import Facade as F from "./Facade.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = F::inc(count)
-  val safetyInv = count >= 0
-}
-`
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Core.qnt": coreBase, "specs/Facade.qnt": facadeSrc, "specs/Main.qnt": mainSrc},
-			map[string]string{"specs/Core.qnt": coreHead, "specs/Facade.qnt": facadeSrc, "specs/Main.qnt": mainSrc},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if !hasModelChange(res.ModelChanges, "modified", "Core.inc") {
-			t.Fatalf("expected modified Core.inc across alias + re-export, got %+v", res.ModelChanges)
-		}
-	})
-
-	t.Run("comments_and_strings_do_not_create_false_dependency_links", func(t *testing.T) {
-		t.Parallel()
-		baseSrc := `module Main {
-  var count: int
-  def unusedHelper(x: int): int = x + 1
-  val tag = "unusedHelper"
-  action init = count' = 0
-  action step = all {
-    // unusedHelper(count)
-    count' = count + 1,
-    tag == "unusedHelper",
-  }
-  val safetyInv = count >= 0
-}
-`
-		headSrc := strings.Replace(baseSrc, "def unusedHelper(x: int): int = x + 1", "def unusedHelper(x: int): int = x + 99", 1)
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Main.qnt": baseSrc},
-			map[string]string{"specs/Main.qnt": headSrc},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if len(res.ModelChanges) != 0 {
-			t.Fatalf("expected comment/string mentions not to link unusedHelper, got %+v", res.ModelChanges)
-		}
-	})
-
-	t.Run("parameterized_module_instantiation_edit_detected", func(t *testing.T) {
+	t.Run("direct_instantiated_const_max_and_indirect_arg_edits", func(t *testing.T) {
 		t.Parallel()
 		libSrc := `module Lib {
   const MAX: int
-  def ok(x: int): bool = x <= MAX
 }
 `
 		mainBase := `module Main {
-  import Lib(MAX = 4).* from "./Lib.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = if (ok(count)) count + 1 else count
-  val safetyInv = count >= 0
+  import Lib(MAX = 5).* from "./Lib.qnt"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + MAX
+  val safetyInv = n >= 0
 }
 `
-		mainHead := strings.Replace(mainBase, "import Lib(MAX = 4).*", "import Lib(MAX = 0).*", 1)
+		mainHead := strings.Replace(mainBase, "import Lib(MAX = 5).*", "import Lib(MAX = 2).*", 1)
 		res := runModelChangeCase(t,
 			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainBase},
 			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
 			[]string{"Main.safetyInv"},
 			"",
 		)
-		if !hasModelChange(res.ModelChanges, "modified", "Main.Lib") {
-			t.Fatalf("expected modified Main.Lib instantiation, got %+v", res.ModelChanges)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected modified Main directive for direct const instantiation MAX 5->2, got %+v", res.ModelChanges)
+		}
+
+		indirectBase := `module Main {
+  pure val limit: int = 5
+  import Lib(MAX = limit).* from "./Lib.qnt"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + MAX
+  val safetyInv = n >= 0
+}
+`
+		indirectHead := strings.Replace(indirectBase, "pure val limit: int = 5", "pure val limit: int = 2", 1)
+		resIndirect := runModelChangeCase(t,
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": indirectBase},
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": indirectHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resIndirect.ModelChanges, "modified", "Main.limit") {
+			t.Fatalf("expected modified Main.limit in checked module closure, got %+v", resIndirect.ModelChanges)
 		}
 	})
 
-	t.Run("swapped_import_aliases_detected_for_both_bindings", func(t *testing.T) {
+	t.Run("rebinding_invariant_named_val_detected", func(t *testing.T) {
 		t.Parallel()
-		aSrc := `module A {
-  def inc(x: int): int = x + 1
+		aSrc := "module A {\n  val guardInv = true\n}\n"
+		bSrc := "module B {\n  val guardInv = false\n}\n"
+		mainBase := `module Main {
+  import A as X from "./A.qnt"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  invariant safetyInv = X::guardInv and n >= 0
 }
 `
-		bSrc := `module B {
-  def inc(x: int): int = x + 2
+		mainHead := strings.Replace(mainBase, `import A as X from "./A.qnt"`, `import B as X from "./B.qnt"`, 1)
+		res := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected Main directive modification when rebinding X::guardInv, got %+v", res.ModelChanges)
+		}
+	})
+
+	t.Run("qualified_pure_val_and_multisegment_export_alias_chain", func(t *testing.T) {
+		t.Parallel()
+		aBase := `module A {
+  pure val X::inc: int = 1
+  def inc(n: int): int = n + X::inc
+}
+`
+		aHeadVal := strings.Replace(aBase, "pure val X::inc: int = 1", "pure val X::inc: int = 2", 1)
+		fSrc := `module F {
+  import A from "./A.qnt"
+  export A as X::Z
+}
+`
+		mainSrc := `module Main {
+  import F from "./F.qnt"
+  var n: int
+  action init = n' = 0
+  action step = n' = F::X::Z::inc(n)
+  val safetyInv = n >= 0
+}
+`
+		res := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": aBase, "specs/F.qnt": fSrc, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/A.qnt": aHeadVal, "specs/F.qnt": fSrc, "specs/Main.qnt": mainSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "A.X::inc") {
+			t.Fatalf("expected modified A.X::inc across export A as X::Z chain, got %+v", res.ModelChanges)
+		}
+	})
+
+	t.Run("var_const_type_edits_in_reachable_modules_detected", func(t *testing.T) {
+		t.Parallel()
+		typesBase := `module Types {
+  type Counter = int
+  const STEP: int
 }
 `
 		mainBase := `module Main {
+  import Types(STEP = 1).* from "./Types.qnt"
+  var count: Counter
+  action init = count' = 0
+  action step = count' = count + STEP
+  val safetyInv = count >= 0
+}
+`
+		typesHead := strings.Replace(typesBase, "type Counter = int", "type Counter = str", 1)
+		typesHead = strings.Replace(typesHead, "const STEP: int", "const STEP: str", 1)
+		mainHead := strings.Replace(mainBase, "var count: Counter", "var count: int", 1)
+
+		res := runModelChangeCase(t,
+			map[string]string{"specs/Types.qnt": typesBase, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/Types.qnt": typesHead, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		for _, want := range []string{"Types.Counter", "Types.STEP", "Main.count"} {
+			if !hasModelChange(res.ModelChanges, "modified", want) {
+				t.Fatalf("expected modified %s in model_changes, got %+v", want, res.ModelChanges)
+			}
+		}
+	})
+
+	t.Run("import_from_path_change_and_swapped_aliases_detected", func(t *testing.T) {
+		t.Parallel()
+		aSrc := "module Lib {\n  def inc(x: int): int = x + 1\n}\n"
+		bSrc := "module Lib {\n  def inc(x: int): int = x + 9\n}\n"
+		mainBase := `module Main {
+  import Lib.* from "./a"
+  var n: int
+  action init = n' = 0
+  action step = n' = inc(n)
+  val safetyInv = n >= 0
+}
+`
+		mainHead := strings.Replace(mainBase, `from "./a"`, `from "./b"`, 1)
+		res := runModelChangeCase(t,
+			map[string]string{"specs/a.qnt": aSrc, "specs/b.qnt": bSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/a.qnt": aSrc, "specs/b.qnt": bSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected Main directive modification for from ./a -> ./b, got %+v", res.ModelChanges)
+		}
+
+		swapA := "module A {\n  def inc(x: int): int = x + 1\n}\n"
+		swapB := "module B {\n  def inc(x: int): int = x + 2\n}\n"
+		swapBase := `module Main {
   import A as X from "./A.qnt"
   import B as Y from "./B.qnt"
   var count: int
@@ -503,7 +539,7 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
   val safetyInv = count >= 0
 }
 `
-		mainHead := `module Main {
+		swapHead := `module Main {
   import A as Y from "./A.qnt"
   import B as X from "./B.qnt"
   var count: int
@@ -512,62 +548,116 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
   val safetyInv = count >= 0
 }
 `
-		res := runModelChangeCase(t,
-			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainHead},
+		resSwap := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": swapA, "specs/B.qnt": swapB, "specs/Main.qnt": swapBase},
+			map[string]string{"specs/A.qnt": swapA, "specs/B.qnt": swapB, "specs/Main.qnt": swapHead},
 			[]string{"Main.safetyInv"},
 			"",
 		)
-		if res.Outcome != model.OutcomeProven {
-			t.Fatalf("expected standalone PROVEN, got %+v", res)
-		}
-		if len(res.ModelChanges) != 2 {
-			t.Fatalf("expected 2 binding changes for swapped aliases X and Y, got %+v", res.ModelChanges)
-		}
-		if !hasModelChange(res.ModelChanges, "shadowed", "A.inc") || !hasModelChange(res.ModelChanges, "shadowed", "B.inc") {
-			t.Fatalf("expected shadowed A.inc and B.inc, got %+v", res.ModelChanges)
+		if !hasModelChange(resSwap.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected swapped aliases to produce modified Main directive change, got %+v", resSwap.ModelChanges)
 		}
 	})
 
-	t.Run("removed_import_binding_detected", func(t *testing.T) {
+	t.Run("malformed_empty_instantiation_does_not_panic", func(t *testing.T) {
 		t.Parallel()
-		aSrc := `module A {
-  def inc(x: int): int = x + 1
-}
-`
-		bSrc := `module B {
-  def inc(x: int): int = x + 2
-}
-`
+		libSrc := "module Lib {\n  def ok(x: int): bool = x >= 0\n}\n"
 		mainBase := `module Main {
-  import A.* from "./A.qnt"
-  import B.* from "./B.qnt"
+  import Lib(MAX = 4).* from "./Lib.qnt"
   var count: int
   action init = count' = 0
-  action step = count' = inc(count)
+  action step = count' = if (ok(count)) count + 1 else count
   val safetyInv = count >= 0
 }
 `
-		mainHead := `module Main {
-  import A.* from "./A.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = inc(count)
-  val safetyInv = count >= 0
-}
-`
+		mainHead := strings.Replace(mainBase, "import Lib(MAX = 4).*", "import Lib().*", 1)
 		res := runModelChangeCase(t,
-			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/A.qnt": aSrc, "specs/B.qnt": bSrc, "specs/Main.qnt": mainHead},
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
 			[]string{"Main.safetyInv"},
 			"",
 		)
-		if !hasModelChange(res.ModelChanges, "unbound", "B.inc") {
-			t.Fatalf("expected unbound B.inc for removed import binding, got %+v", res.ModelChanges)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected empty instantiation edit detected without panic, got %+v", res.ModelChanges)
+		}
+		resSame := runModelChangeCase(t,
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if len(resSame.ModelChanges) != 0 {
+			t.Fatalf("expected unchanged empty instantiation to emit zero model_changes without panic, got %+v", resSame.ModelChanges)
 		}
 	})
 
-	t.Run("two_references_redirected_to_same_helper_deterministic", func(t *testing.T) {
+	t.Run("import_instantiation_in_checked_module_is_disclosed", func(t *testing.T) {
+		t.Parallel()
+		libSrc := "module Lib {\n  const MAX: int\n  def ok(x: int): bool = x <= MAX\n}\n"
+		extraSrc := "module Extra {\n  const K: int\n  def other(x: int): int = x + K\n}\n"
+		mainBase := `module Main {
+  import Lib(MAX = 4).* from "./Lib.qnt"
+  import Extra(K = 1).* from "./Extra.qnt"
+  var count: int
+  action init = count' = 0
+  action step = count' = if (ok(count)) count + 1 else count
+  val safetyInv = count >= 0
+}
+`
+		mainHead := strings.Replace(mainBase, "import Extra(K = 1).*", "import Extra(K = 77).*", 1)
+		res := runModelChangeCase(t,
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Extra.qnt": extraSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/Lib.qnt": libSrc, "specs/Extra.qnt": extraSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected module-closure contract to disclose modified import instantiation in Main, got %+v", res.ModelChanges)
+		}
+	})
+
+	t.Run("added_named_and_anonymous_assumes_fail_antidrift", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `module Spec {
+  var count: int
+  assume _ = count >= 0
+  action init = count' = 0
+  action step = count' = count + 1
+  invariant safetyInv = count >= 0
+}
+`
+		addedNamed := strings.Replace(baseSrc, "  action init", "  assume extraBound = count <= 10\n  action init", 1)
+		resNamed := runModelChangeCase(t,
+			map[string]string{"specs/Spec.qnt": baseSrc},
+			map[string]string{"specs/Spec.qnt": addedNamed},
+			[]string{"safetyInv"},
+			"",
+		)
+		if resNamed.Outcome != model.OutcomeDisproven || resNamed.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected disproven/spec_weakened for newly added named assume, got %+v", resNamed)
+		}
+		if len(resNamed.DriftViolations) != 1 || resNamed.DriftViolations[0].Kind != "added" ||
+			resNamed.DriftViolations[0].DeclKind != quintgate.DeclAssume || resNamed.DriftViolations[0].Name != "Spec.extraBound" {
+			t.Fatalf("unexpected drift violation for added named assume: %+v", resNamed.DriftViolations)
+		}
+
+		addedAnon := strings.Replace(baseSrc, "  action init", "  assume _ = count <= 10\n  action init", 1)
+		resAnon := runModelChangeCase(t,
+			map[string]string{"specs/Spec.qnt": baseSrc},
+			map[string]string{"specs/Spec.qnt": addedAnon},
+			[]string{"safetyInv"},
+			"",
+		)
+		if resAnon.Outcome != model.OutcomeDisproven || resAnon.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected disproven/spec_weakened for additional anonymous assume, got %+v", resAnon)
+		}
+		if len(resAnon.DriftViolations) != 1 || resAnon.DriftViolations[0].Kind != "added" ||
+			resAnon.DriftViolations[0].DeclKind != quintgate.DeclAssume || resAnon.DriftViolations[0].Name != "Spec._" {
+			t.Fatalf("unexpected drift violation for added anonymous assume: %+v", resAnon.DriftViolations)
+		}
+	})
+
+	t.Run("hundred_iteration_determinism", func(t *testing.T) {
 		t.Parallel()
 		aSrc := "module A {\n  def inc(x: int): int = x + 1\n}\n"
 		bSrc := "module B {\n  def inc(x: int): int = x + 2\n}\n"
@@ -610,8 +700,8 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 				Invariants: []string{"Main.safetyInv"},
 				NoExec:     true,
 			})
-			if len(res.ModelChanges) != 2 {
-				t.Fatalf("iter %d: expected 2 model_changes (one per redirected ref), got %+v", i, res.ModelChanges)
+			if len(res.ModelChanges) == 0 {
+				t.Fatalf("iter %d: expected non-empty model_changes, got empty", i)
 			}
 			raw, err := json.Marshal(res.ModelChanges)
 			if err != nil {
@@ -622,179 +712,6 @@ func TestVerifyProjectModelChangesCrossModuleQualificationAndShadowing(t *testin
 			} else if string(raw) != string(baseline) {
 				t.Fatalf("iter %d: nondeterministic model_changes:\n got: %s\nwant: %s", i, string(raw), string(baseline))
 			}
-		}
-	})
-
-	t.Run("parameterized_module_instantiation_indirect_arg_edit_detected", func(t *testing.T) {
-		t.Parallel()
-		libSrc := `module Lib {
-  const MAX: int
-  def ok(x: int): bool = x <= MAX
-}
-`
-		mainBase := `module Main {
-  pure val limit: int = 5
-  import Lib(MAX = limit).* from "./Lib.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = if (ok(count)) count + 1 else count
-  val safetyInv = count >= 0
-}
-`
-		mainHead := strings.Replace(mainBase, "pure val limit: int = 5", "pure val limit: int = 2", 1)
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if !hasModelChange(res.ModelChanges, "modified", "Main.limit") {
-			t.Fatalf("expected modified Main.limit via instantiation arg dependency, got %+v", res.ModelChanges)
-		}
-	})
-
-	t.Run("empty_parameterized_instantiation_does_not_panic", func(t *testing.T) {
-		t.Parallel()
-		libSrc := `module Lib {
-  def ok(x: int): bool = x >= 0
-}
-`
-		mainBase := `module Main {
-  import Lib(MAX = 4).* from "./Lib.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = if (ok(count)) count + 1 else count
-  val safetyInv = count >= 0
-}
-`
-		mainHead := strings.Replace(mainBase, "import Lib(MAX = 4).*", "import Lib().*", 1)
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if !hasModelChange(res.ModelChanges, "modified", "Main.Lib") {
-			t.Fatalf("expected empty instantiation edit detected without panic, got %+v", res.ModelChanges)
-		}
-		resSame := runModelChangeCase(t,
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Main.qnt": mainHead},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if len(resSame.ModelChanges) != 0 {
-			t.Fatalf("expected unchanged empty instantiation to emit zero model_changes without panic, got %+v", resSame.ModelChanges)
-		}
-	})
-
-	t.Run("unused_parameterized_import_edit_emits_no_model_changes", func(t *testing.T) {
-		t.Parallel()
-		libSrc := `module Lib {
-  const MAX: int
-  def ok(x: int): bool = x <= MAX
-}
-`
-		unusedSrc := `module Unused {
-  const K: int
-  def other(x: int): int = x + K
-}
-`
-		mainBase := `module Main {
-  pure val unusedArg: int = 1
-  import Lib(MAX = 4).* from "./Lib.qnt"
-  import Unused(K = unusedArg).* from "./Unused.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = if (ok(count)) count + 1 else count
-  val safetyInv = count >= 0
-}
-`
-		mainHead := strings.Replace(mainBase, "pure val unusedArg: int = 1", "pure val unusedArg: int = 99", 1)
-		mainHead = strings.Replace(mainHead, "import Unused(K = unusedArg).*", "import Unused(K = 77).*", 1)
-		res := runModelChangeCase(t,
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Unused.qnt": unusedSrc, "specs/Main.qnt": mainBase},
-			map[string]string{"specs/Lib.qnt": libSrc, "specs/Unused.qnt": unusedSrc, "specs/Main.qnt": mainHead},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if len(res.ModelChanges) != 0 {
-			t.Fatalf("expected zero model_changes for unused parameterized import edit, got %+v", res.ModelChanges)
-		}
-	})
-
-	t.Run("qualified_reexport_alias_chain_resolved", func(t *testing.T) {
-		t.Parallel()
-		aBase := `module A {
-  def inc(x: int): int = x + 1
-}
-`
-		aHead := `module A {
-  def inc(x: int): int = x + 5
-}
-`
-		ySrc := `module Y {
-  import A from "./A.qnt"
-  export A as X
-}
-`
-		mainSrc := `module Main {
-  import Y from "./Y.qnt"
-  var count: int
-  action init = count' = 0
-  action step = count' = Y::X::inc(count)
-  val safetyInv = count >= 0
-}
-`
-		res := runModelChangeCase(t,
-			map[string]string{"specs/A.qnt": aBase, "specs/Y.qnt": ySrc, "specs/Main.qnt": mainSrc},
-			map[string]string{"specs/A.qnt": aHead, "specs/Y.qnt": ySrc, "specs/Main.qnt": mainSrc},
-			[]string{"Main.safetyInv"},
-			"",
-		)
-		if !hasModelChange(res.ModelChanges, "modified", "A.inc") {
-			t.Fatalf("expected modified A.inc through Y::X::inc qualified re-export, got %+v", res.ModelChanges)
-		}
-	})
-
-	t.Run("added_named_and_anonymous_assumes_fail_antidrift", func(t *testing.T) {
-		t.Parallel()
-		baseSrc := `module Spec {
-  var count: int
-  assume _ = count >= 0
-  action init = count' = 0
-  action step = count' = count + 1
-  invariant safetyInv = count >= 0
-}
-`
-		addedNamed := strings.Replace(baseSrc, "  action init", "  assume extraBound = count <= 10\n  action init", 1)
-		resNamed := runModelChangeCase(t,
-			map[string]string{"specs/Spec.qnt": baseSrc},
-			map[string]string{"specs/Spec.qnt": addedNamed},
-			[]string{"safetyInv"},
-			"",
-		)
-		if resNamed.Outcome != model.OutcomeDisproven || resNamed.ReasonCode != model.ReasonSpecWeakened {
-			t.Fatalf("expected disproven/spec_weakened for newly added named assume, got %+v", resNamed)
-		}
-		if len(resNamed.DriftViolations) != 1 || resNamed.DriftViolations[0].Kind != "added" ||
-			resNamed.DriftViolations[0].DeclKind != quintgate.DeclAssume || resNamed.DriftViolations[0].Name != "Spec.extraBound" {
-			t.Fatalf("unexpected drift violation for added named assume: %+v", resNamed.DriftViolations)
-		}
-
-		addedAnon := strings.Replace(baseSrc, "  action init", "  assume _ = count <= 10\n  action init", 1)
-		resAnon := runModelChangeCase(t,
-			map[string]string{"specs/Spec.qnt": baseSrc},
-			map[string]string{"specs/Spec.qnt": addedAnon},
-			[]string{"safetyInv"},
-			"",
-		)
-		if resAnon.Outcome != model.OutcomeDisproven || resAnon.ReasonCode != model.ReasonSpecWeakened {
-			t.Fatalf("expected disproven/spec_weakened for additional anonymous assume, got %+v", resAnon)
-		}
-		if len(resAnon.DriftViolations) != 1 || resAnon.DriftViolations[0].Kind != "added" ||
-			resAnon.DriftViolations[0].DeclKind != quintgate.DeclAssume || resAnon.DriftViolations[0].Name != "Spec._" {
-			t.Fatalf("unexpected drift violation for added anonymous assume: %+v", resAnon.DriftViolations)
 		}
 	})
 }

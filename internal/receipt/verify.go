@@ -154,20 +154,13 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func receiptHasExplicitModelChanges(r *Receipt) bool {
-	if r == nil {
-		return false
-	}
-	return len(bytes.TrimSpace(r.ModelChanges)) > 0 ||
-		slices.Contains(r.ExecutionContext.Assumptions, ModelChangedAssumption)
-}
-
 func receiptHasModelChanges(r *Receipt) bool {
-	if receiptHasExplicitModelChanges(r) {
-		return true
-	}
 	if r == nil {
 		return false
+	}
+	if len(bytes.TrimSpace(r.ModelChanges)) > 0 ||
+		slices.Contains(r.ExecutionContext.Assumptions, ModelChangedAssumption) {
+		return true
 	}
 	for i := range r.Obligations {
 		if slices.Contains(r.Obligations[i].Assumptions, ModelChangedAssumption) {
@@ -659,13 +652,12 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res.HeadCommitSHA = in.Receipt.HeadCommitSHA
 	res.HeadTreeSHA = in.Receipt.HeadTreeSHA
 	unapprovedModelChanges := receiptHasModelChanges(in.Receipt) && !in.ApproveModelChanges
-	receiptLevelMC := receiptHasExplicitModelChanges(in.Receipt)
 	if len(in.Receipt.Obligations) > 0 {
 		res.Obligations = make([]ObligationSummary, 0, len(in.Receipt.Obligations))
 		for _, ob := range in.Receipt.Obligations {
 			outcome := ob.Outcome
-			if unapprovedModelChanges && outcome.IsSatisfied() && (receiptLevelMC ||
-				slices.Contains(ob.Assumptions, ModelChangedAssumption) ||
+			if unapprovedModelChanges && outcome.IsSatisfied() && (slices.Contains(ob.Assumptions, ModelChangedAssumption) ||
+				strings.HasPrefix(ob.ID, "quint.") ||
 				(!obligationSatisfied(ob, in.Receipt, false) && obligationSatisfied(ob, in.Receipt, true))) {
 				outcome = model.OutcomeUnknown
 			}
@@ -1017,6 +1009,18 @@ func verifyNextHint(res *VerifyResult) string {
 	default:
 	}
 	if res.GitBinding != GitBindingInvalid && res.Replay != ReplayMismatch && len(res.SpecDrift) == 0 && receiptHasModelChanges(res.Receipt) {
+		needsRegen := res.Receipt.Verdict != model.VerifyVerdictPassed
+		if !needsRegen {
+			for i := range res.Receipt.Obligations {
+				if !res.Receipt.Obligations[i].Outcome.IsSatisfied() {
+					needsRegen = true
+					break
+				}
+			}
+		}
+		if needsRegen {
+			return "review model_changes and regenerate the receipt with latis verify-step --approve-model-changes if authorized"
+		}
 		return "review model_changes and re-run with --approve-model-changes if authorized"
 	}
 	return ""

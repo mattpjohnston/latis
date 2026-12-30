@@ -3325,4 +3325,73 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 			t.Fatalf("expected explicit model_changes %s accepted when approved, got %+v", string(emptyRaw), approved)
 		}
 	}
+
+	// 7. Mixed receipt (sat.lrat.unsat + quint.spec.verify) downgrades ONLY affected Quint obligation
+	// to unknown, leaving sat.lrat.unsat proven, while still failing closed on scope and acceptance.
+	mixed := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
+	mixed.TrustedProducer = receipt.ProducerVerified
+	mixed.Receipt.Obligations = append([]receipt.ObligationEntry{{
+		ID:              "sat.lrat.unsat",
+		ProvenanceClass: model.ProvenanceIndependentlyVerified,
+		Method:          model.MethodSATSMT,
+		Outcome:         model.OutcomeProven,
+		Scope:           "dimacs-cnf+lrat/v1",
+		Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+		Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+		Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:abcd"},
+	}}, mixed.Receipt.Obligations...)
+	if err := receipt.NormalizeAndSeal(mixed.Receipt); err != nil {
+		t.Fatalf("NormalizeAndSeal mixed receipt: %v", err)
+	}
+	mixedRes := receipt.EvaluateAcceptance(mixed)
+	if mixedRes.ChangeAccepted || mixedRes.ScopeCompleteness != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected mixed receipt rejected with ScopeManifestUnmet, got %+v", mixedRes)
+	}
+	if len(mixedRes.Obligations) != 2 {
+		t.Fatalf("expected 2 obligation summaries, got %+v", mixedRes.Obligations)
+	}
+	var lratOutcome, quintOutcome model.CheckOutcome
+	for _, ob := range mixedRes.Obligations {
+		switch ob.ID {
+		case "sat.lrat.unsat":
+			lratOutcome = ob.Outcome
+		case "quint.spec.verify":
+			quintOutcome = ob.Outcome
+		}
+	}
+	if lratOutcome != model.OutcomeProven || quintOutcome != model.OutcomeUnknown {
+		t.Fatalf("expected sat.lrat.unsat=proven and quint.spec.verify=unknown, got lrat=%q quint=%q", lratOutcome, quintOutcome)
+	}
+
+	// 8. Verify next-step hints: passing receipt recommends receipt verify --approve-model-changes;
+	// review_required or unsatisfied-obligation receipt recommends regenerating via verify-step.
+	if !strings.Contains(rendered, "review model_changes and re-run with --approve-model-changes if authorized") {
+		t.Fatalf("expected passing-verdict next hint for signed receipt:\n%s", rendered)
+	}
+	reviewReq := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
+	reviewReq.TrustedProducer = receipt.ProducerVerified
+	reviewReq.Receipt.Verdict = model.VerifyVerdictReviewRequired
+	if err := receipt.NormalizeAndSeal(reviewReq.Receipt); err != nil {
+		t.Fatalf("NormalizeAndSeal review_required receipt: %v", err)
+	}
+	reviewReqRes := receipt.EvaluateAcceptance(reviewReq)
+	reviewReqText := receipt.RenderVerifyText(&reviewReqRes)
+	wantRegenHint := "review model_changes and regenerate the receipt with latis verify-step --approve-model-changes if authorized"
+	if !strings.Contains(reviewReqText, wantRegenHint) {
+		t.Fatalf("expected regenerate hint for review_required receipt, got:\n%s", reviewReqText)
+	}
+
+	unsatOb := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
+	unsatOb.TrustedProducer = receipt.ProducerVerified
+	unsatOb.Receipt.Obligations[0].Outcome = model.OutcomeUnknown
+	unsatOb.Receipt.Obligations[0].ReasonCode = model.ReasonIncompleteInputs
+	unsatOb.Receipt.Obligations[0].Coverage.CompleteForScope = false
+	if err := receipt.NormalizeAndSeal(unsatOb.Receipt); err != nil {
+		t.Fatalf("NormalizeAndSeal unsatisfied-obligation receipt: %v", err)
+	}
+	unsatObRes := receipt.EvaluateAcceptance(unsatOb)
+	unsatObText := receipt.RenderVerifyText(&unsatObRes)
+	if !strings.Contains(unsatObText, wantRegenHint) {
+		t.Fatalf("expected regenerate hint for unsatisfied-obligation receipt, got:\n%s", unsatObText)
+	}
 }

@@ -246,11 +246,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			ce = buildDriftCounterexample(d)
 			return finalize(model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree, fmt.Sprintf("quint spec anti-drift failed (%d violation(s)): %s", len(d), d[0].Detail), "", digest)
 		}
-		var mcErr error
-		modelChanges, mcErr = detectModelChanges(&baseProj, &headProj, invariants, inductiveInv)
-		if mcErr != nil {
-			return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree, fmt.Sprintf("analyze quint model changes: %v", mcErr), "", digest)
-		}
+		modelChanges = detectModelChanges(&baseProj, &headProj, invariants, inductiveInv)
 	}
 
 	// Run static hygiene / vacuity guard before NoExec or quint lookup.

@@ -455,8 +455,7 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 
 func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, error) {
 	var decls []Declaration
-	var imports []string
-	var rawImports []string
+	var imports, rawImports, declaredModules, modelExtras []string
 	var modules []moduleFrame
 	depth := 0
 
@@ -489,6 +488,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 				if nextIdx < len(tokens) && tokens[nextIdx].kind == tokPunct && tokens[nextIdx].text == "{" {
 					depth++
 					modules = append(modules, moduleFrame{name: modName, depth: depth})
+					declaredModules = append(declaredModules, currentModuleName())
 					i = nextIdx + 1
 					continue
 				}
@@ -499,24 +499,31 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 				// Fall through to shared import/export/module-instantiation scanner below.
 			}
 
-			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module") {
+			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module" ||
+				tok.text == "run" || tok.text == "const" || tok.text == "var" || tok.text == "type") {
 				j := i + 1
-				impDepth := 0
+				brDepth := 0
 				fromPath := ""
 				stmtEnd := -1
+				var hdr []string
+				isDir := tok.text == "import" || tok.text == "export" || tok.text == "module"
+				if isDir {
+					hdr = []string{tok.text}
+				}
+				joinNext := false
 				for j < len(tokens) {
 					t := tokens[j]
-					if impDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
+					if brDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
 						break
 					}
 					if t.kind == tokPunct {
 						if t.text == "{" || t.text == "(" || t.text == "[" {
-							impDepth++
-						} else if (t.text == "}" || t.text == ")" || t.text == "]") && impDepth > 0 {
-							impDepth--
+							brDepth++
+						} else if (t.text == "}" || t.text == ")" || t.text == "]") && brDepth > 0 {
+							brDepth--
 						}
 					}
-					if tok.text == "import" && impDepth == 0 && t.kind == tokIdent && t.text == "from" {
+					if tok.text == "import" && brDepth == 0 && t.kind == tokIdent && t.text == "from" {
 						if j+1 >= len(tokens) || tokens[j+1].kind != tokString {
 							return ParsedFile{}, fmt.Errorf("%s:%d: malformed import from clause (expected string literal)", relPath, t.line)
 						}
@@ -530,12 +537,46 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 						j += 2
 						continue
 					}
+					if isDir && brDepth == 0 && stmtEnd < 0 && (t.kind != tokPunct || (t.text != "(" && t.text != ")")) {
+						switch {
+						case t.kind == tokPunct && t.text == "::":
+							joinNext = true
+						case joinNext:
+							hdr[len(hdr)-1] += "::" + t.text
+							joinNext = false
+						default:
+							hdr = append(hdr, t.text)
+						}
+					}
 					j++
 				}
 				if stmtEnd < 0 {
 					stmtEnd = j
 				}
-				rawImports = append(rawImports, currentModuleName()+"\x00"+fromPath+"\x00"+joinNormalizedTokens(tokens[i:stmtEnd]))
+				if isDir {
+					src, alias := "", ""
+					if len(hdr) >= 4 && hdr[0] == "module" && hdr[2] == "=" {
+						src, alias = hdr[3], hdr[1]
+					} else if len(hdr) >= 2 && hdr[0] != "module" {
+						src = hdr[1]
+						if len(hdr) >= 4 && hdr[2] == "as" {
+							alias = hdr[3]
+						} else if len(hdr) == 2 {
+							alias = src
+						}
+					}
+					stmt := joinNormalizedTokens(tokens[i:stmtEnd])
+					if fromPath != "" {
+						stmt += " from " + strconv.Quote(fromPath)
+					}
+					rawImports = append(rawImports, currentModuleName()+"\x00"+fromPath+"\x00"+src+"\x00"+alias+"\x00"+stmt)
+				} else if tok.text != "run" {
+					name, _, ok := consumeQualifiedIdent(tokens, i+1)
+					if !ok {
+						name = tok.text
+					}
+					modelExtras = append(modelExtras, currentModuleName()+"\x00"+tok.text+"\x00"+name+"\x00"+joinNormalizedTokens(tokens[i:j]))
+				}
 				i = j
 				continue
 			}
@@ -581,10 +622,13 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 	}
 
 	sort.Strings(imports)
+	sort.Strings(declaredModules)
 	return ParsedFile{
 		RelPath:      relPath,
 		Declarations: decls,
 		Imports:      compactStrings(imports),
+		modules:      compactStrings(declaredModules),
+		modelExtras:  modelExtras,
 		rawImports:   rawImports,
 	}, nil
 }
@@ -1129,6 +1173,13 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 	for k := range baseMap {
 		keys = append(keys, k)
 	}
+	for k := range headMap {
+		if k.kind == DeclAssume {
+			if _, exists := baseMap[k]; !exists {
+				keys = append(keys, k)
+			}
+		}
+	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].file != keys[j].file {
 			return keys[i].file < keys[j].file
@@ -1252,41 +1303,6 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 					Detail:        fmt.Sprintf("assume %s in %s was added relative to base", name, k.file),
 				})
 			}
-		}
-	}
-
-	var addedAssumeKeys []declKey
-	for k := range headMap {
-		if k.kind != DeclAssume {
-			continue
-		}
-		if _, exists := baseMap[k]; !exists {
-			addedAssumeKeys = append(addedAssumeKeys, k)
-		}
-	}
-	sort.Slice(addedAssumeKeys, func(i, j int) bool {
-		if addedAssumeKeys[i].file != addedAssumeKeys[j].file {
-			return addedAssumeKeys[i].file < addedAssumeKeys[j].file
-		}
-		if addedAssumeKeys[i].module != addedAssumeKeys[j].module {
-			return addedAssumeKeys[i].module < addedAssumeKeys[j].module
-		}
-		if addedAssumeKeys[i].name != addedAssumeKeys[j].name {
-			return addedAssumeKeys[i].name < addedAssumeKeys[j].name
-		}
-		return addedAssumeKeys[i].kind < addedAssumeKeys[j].kind
-	})
-	for _, k := range addedAssumeKeys {
-		name := displayName(k)
-		for _, h := range headMap[k] {
-			violations = append(violations, DriftViolation{
-				Kind:          "added",
-				Name:          name,
-				DeclKind:      DeclAssume,
-				HeadFile:      h.File,
-				HeadSignature: h.SignatureNormalized,
-				Detail:        fmt.Sprintf("assume %s in %s was added relative to base", name, k.file),
-			})
 		}
 	}
 
