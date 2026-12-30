@@ -2,6 +2,7 @@ package policy
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -288,6 +289,16 @@ func readConfinedLatisFile(repoRoot, relPath string, maxBytes int64) ([]byte, bo
 }
 
 func writeConfinedLatisFileAtomic(root *os.Root, relPath, tmpPrefix string, data []byte) error {
+	return writeConfinedLatisFileAtomicContext(context.Background(), root, relPath, tmpPrefix, data)
+}
+
+func writeConfinedLatisFileAtomicContext(ctx context.Context, root *os.Root, relPath, tmpPrefix string, data []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if fileInfo, statErr := root.Lstat(relPath); statErr == nil {
 		if !fileInfo.Mode().IsRegular() {
 			return fmt.Errorf("%s must be a regular file (symlinks are not allowed)", relPath)
@@ -311,6 +322,10 @@ func writeConfinedLatisFileAtomic(root *os.Root, relPath, tmpPrefix string, data
 			_ = root.Remove(tmpRel)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
 	if _, writeErr := tmpFile.Write(data); writeErr != nil {
 		_ = tmpFile.Close()
 		return writeErr
@@ -325,6 +340,9 @@ func writeConfinedLatisFileAtomic(root *os.Root, relPath, tmpPrefix string, data
 	}
 	if closeErr := tmpFile.Close(); closeErr != nil {
 		return closeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if renameErr := root.Rename(tmpRel, relPath); renameErr != nil {
 		return renameErr
@@ -550,23 +568,48 @@ func (l *AuditStateLedger) Save(repoRoot string) error {
 // UpdateAuditState acquires an exclusive ledger lock on .latis inside repoRoot,
 // loads .latis/audit-state.json, applies fn, and atomically writes the result.
 func UpdateAuditState(repoRoot string, fn func(*AuditStateLedger) error) (*AuditStateLedger, error) {
+	return UpdateAuditStateContext(context.Background(), repoRoot, fn)
+}
+
+// UpdateAuditStateContext acquires an exclusive ledger lock on .latis inside repoRoot,
+// loads .latis/audit-state.json, applies fn, and atomically writes the result while
+// respecting context cancellation up to the final atomic rename.
+func UpdateAuditStateContext(ctx context.Context, repoRoot string, fn func(*AuditStateLedger) error) (*AuditStateLedger, error) {
 	if fn == nil {
 		return nil, errors.New("audit state update function is required")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var updated *AuditStateLedger
 	err := withLedgerLock(repoRoot, func(root *os.Root) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ledger, loadErr := loadAuditStateFromRoot(root, repoRoot)
 		if loadErr != nil {
 			return loadErr
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if fnErr := fn(ledger); fnErr != nil {
 			return fnErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		b, targetVersion, toMarshal, prepErr := prepareAuditStateSave(ledger)
 		if prepErr != nil {
 			return prepErr
 		}
-		if writeErr := writeConfinedLatisFileAtomic(root, auditStateRelPath, ".audit-state-", b); writeErr != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if writeErr := writeConfinedLatisFileAtomicContext(ctx, root, auditStateRelPath, ".audit-state-", b); writeErr != nil {
 			return writeErr
 		}
 		ledger.Version = targetVersion

@@ -2,11 +2,14 @@ package policy_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -960,5 +963,120 @@ func TestAuditStateManualAssertionsAndMultiPackCleanliness(t *testing.T) {
 	ms, ok := reloaded.LookupFinding("latis-manual-static-1")
 	if !ok || !ms.ManualAssertion || ms.Origin != "manual" || ms.EvidenceCommitSHA != "cafebabe9999" || ms.Reason != "manual review pending" {
 		t.Fatalf("static RecordFindings clobbered manual needs_validation/static entry: ok=%v rec=%+v", ok, ms)
+	}
+}
+
+type auditErrCountingCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int64
+	calls    atomic.Int64
+	onCancel func()
+}
+
+func (c *auditErrCountingCtx) Err() error {
+	n := c.calls.Add(1)
+	if c.cancelAt > 0 && n == c.cancelAt {
+		if c.onCancel != nil {
+			c.onCancel()
+		}
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestUpdateAuditStateContextCancellationCleansTempFileAndPreservesLedger(t *testing.T) {
+	t.Parallel()
+
+	seedLedger := func(dir string) []byte {
+		t.Helper()
+		initial := policy.NewAuditStateLedger()
+		initial.Policy = "nsa-hybrid-2026+pqc"
+		if err := initial.RecordFile(policy.AuditedFileRecord{
+			File:          "pkg/orig.go",
+			ContentSHA256: policy.ContentSHA256([]byte("package pkg\n")),
+			Policy:        "nsa-hybrid-2026+pqc",
+			Clean:         true,
+			AuditedAt:     time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC).Format(time.RFC3339),
+		}); err != nil {
+			t.Fatalf("RecordFile(orig): %v", err)
+		}
+		if err := initial.Save(dir); err != nil {
+			t.Fatalf("Save initial ledger: %v", err)
+		}
+		raw, err := os.ReadFile(policy.AuditStatePath(dir))
+		if err != nil {
+			t.Fatalf("ReadFile initial ledger: %v", err)
+		}
+		return raw
+	}
+
+	mutate := func(l *policy.AuditStateLedger) error {
+		return l.RecordFile(policy.AuditedFileRecord{
+			File:          "pkg/added.go",
+			ContentSHA256: policy.ContentSHA256([]byte("package pkg\nfunc Added() {}\n")),
+			Policy:        "nsa-hybrid-2026+pqc",
+			Clean:         true,
+			AuditedAt:     time.Date(2026, 12, 30, 12, 5, 0, 0, time.UTC).Format(time.RFC3339),
+		})
+	}
+
+	// Probe exact ctx.Err() checkpoint count through UpdateAuditStateContext -> pre-rename.
+	measureDir := t.TempDir()
+	seedLedger(measureDir)
+	probeBase, probeCancel := context.WithCancel(t.Context())
+	defer probeCancel()
+	probeCtx := &auditErrCountingCtx{Context: probeBase, cancel: probeCancel}
+	if _, err := policy.UpdateAuditStateContext(probeCtx, measureDir, mutate); err != nil {
+		t.Fatalf("probe UpdateAuditStateContext: %v", err)
+	}
+	totalChecks := probeCtx.calls.Load()
+	if totalChecks < 8 {
+		t.Fatalf("expected at least 8 ctx.Err checkpoints across lock/load/callback/write/rename, got %d", totalChecks)
+	}
+
+	targetDir := t.TempDir()
+	beforeBytes := seedLedger(targetDir)
+	ledgerPath := policy.AuditStatePath(targetDir)
+	latisDir := filepath.Dir(ledgerPath)
+
+	sawTempBeforeRename := false
+	for cancelAt := int64(1); cancelAt <= totalChecks; cancelAt++ {
+		base, cancel := context.WithCancel(t.Context())
+		cctx := &auditErrCountingCtx{
+			Context:  base,
+			cancel:   cancel,
+			cancelAt: cancelAt,
+		}
+		if cancelAt == totalChecks {
+			cctx.onCancel = func() {
+				matches, globErr := filepath.Glob(filepath.Join(latisDir, ".audit-state-*.tmp"))
+				if globErr == nil && len(matches) == 1 {
+					sawTempBeforeRename = true
+				}
+			}
+		}
+		updated, err := policy.UpdateAuditStateContext(cctx, targetDir, mutate)
+		cancel()
+		if !errors.Is(err, context.Canceled) || updated != nil {
+			t.Fatalf("cancelAt=%d/%d: expected (nil, context.Canceled), got (%v, %v)", cancelAt, totalChecks, updated != nil, err)
+		}
+		leftovers, globErr := filepath.Glob(filepath.Join(latisDir, ".audit-state-*.tmp"))
+		if globErr != nil {
+			t.Fatalf("cancelAt=%d: glob temp files: %v", cancelAt, globErr)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("cancelAt=%d/%d: expected temp files cleaned up, found %v", cancelAt, totalChecks, leftovers)
+		}
+		afterBytes, readErr := os.ReadFile(ledgerPath)
+		if readErr != nil {
+			t.Fatalf("cancelAt=%d: read ledger: %v", cancelAt, readErr)
+		}
+		if !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("cancelAt=%d/%d: canceled UpdateAuditStateContext altered persisted ledger", cancelAt, totalChecks)
+		}
+	}
+	if !sawTempBeforeRename {
+		t.Fatal("final cancellation checkpoint did not fire while .audit-state-*.tmp existed immediately before rename")
 	}
 }

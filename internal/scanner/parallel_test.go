@@ -761,6 +761,7 @@ type cancelOnErrCountContext struct {
 	cancel   context.CancelFunc
 	cancelAt int64
 	calls    atomic.Int64
+	onCancel func()
 }
 
 func newCancelOnErrCountContext(parent context.Context, cancelAt int64) (*cancelOnErrCountContext, context.CancelFunc) {
@@ -774,7 +775,10 @@ func newCancelOnErrCountContext(parent context.Context, cancelAt int64) (*cancel
 
 func (c *cancelOnErrCountContext) Err() error {
 	n := c.calls.Add(1)
-	if c.cancelAt > 0 && n >= c.cancelAt {
+	if c.cancelAt > 0 && n == c.cancelAt {
+		if c.onCancel != nil {
+			c.onCancel()
+		}
 		c.cancel()
 	}
 	return c.Context.Err()
@@ -892,13 +896,32 @@ func TestParallelScanContextCancellation(t *testing.T) {
 		}
 		writeFixtureMap(t, targetDir, addedFiles)
 
-		// Cancel deterministically at every late checkpoint (aggregation, post-eval, post-git, audit callback entry & pre-commit).
-		for cancelAt := totalChecks - 5; cancelAt <= totalChecks; cancelAt++ {
+		// Cancel deterministically at every late checkpoint (aggregation, post-eval, post-git,
+		// ledger lock/load, callback entry/exit, temp file write, and immediately before rename).
+		latisDir := filepath.Dir(ledgerPath)
+		sawTempBeforeRename := false
+		startCheck := max(int64(1), totalChecks-12)
+		for cancelAt := startCheck; cancelAt <= totalChecks; cancelAt++ {
 			ctx, cancel := newCancelOnErrCountContext(t.Context(), cancelAt)
+			if cancelAt == totalChecks {
+				ctx.onCancel = func() {
+					matches, globErr := filepath.Glob(filepath.Join(latisDir, ".audit-state-*.tmp"))
+					if globErr == nil && len(matches) == 1 {
+						sawTempBeforeRename = true
+					}
+				}
+			}
 			res, scanErr := scanRepoWithOptionsWorkers(ctx, targetDir, polAll, ScanOptions{SaveAuditState: true}, 1)
 			cancel()
 			if !errors.Is(scanErr, context.Canceled) {
 				t.Fatalf("cancelAt=%d/%d: expected context.Canceled, got res=%v err=%v", cancelAt, totalChecks, res != nil, scanErr)
+			}
+			leftovers, globErr := filepath.Glob(filepath.Join(latisDir, ".audit-state-*.tmp"))
+			if globErr != nil {
+				t.Fatalf("cancelAt=%d: glob temp files: %v", cancelAt, globErr)
+			}
+			if len(leftovers) != 0 {
+				t.Fatalf("cancelAt=%d/%d: expected temp files cleaned up, found %v", cancelAt, totalChecks, leftovers)
 			}
 			afterBytes, readErr := os.ReadFile(ledgerPath)
 			if readErr != nil {
@@ -907,6 +930,9 @@ func TestParallelScanContextCancellation(t *testing.T) {
 			if !bytes.Equal(beforeBytes, afterBytes) {
 				t.Fatalf("cancelAt=%d/%d: canceled scan modified persisted audit ledger", cancelAt, totalChecks)
 			}
+		}
+		if !sawTempBeforeRename {
+			t.Fatal("final cancellation checkpoint did not fire while .audit-state-*.tmp existed immediately before rename")
 		}
 
 		// Also verify 8-worker parallel scan canceling during git metadata collection (strictly after worker pool finishes).

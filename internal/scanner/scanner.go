@@ -238,7 +238,7 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 			skippedSet[path.Clean(strings.TrimPrefix(filepath.ToSlash(sp), "./"))] = true
 		}
 
-		if _, updateErr := policy.UpdateAuditState(absRoot, func(latest *policy.AuditStateLedger) error {
+		if _, updateErr := policy.UpdateAuditStateContext(ctx, absRoot, func(latest *policy.AuditStateLedger) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
