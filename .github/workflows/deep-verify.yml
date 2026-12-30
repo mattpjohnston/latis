@@ -14,6 +14,28 @@ env:
   BUILD_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl,nethttpomithttp2"
 
 jobs:
+  fleet-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '25.0.5+100000002.0.LTS' # Temurin 25.0.5.1+2
+      - name: Install Quint
+        run: |
+          npm install --prefix "$RUNNER_TEMP/quint" --no-save --ignore-scripts --no-audit --no-fund @informalsystems/quint@0.35.1
+          echo "$RUNNER_TEMP/quint/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check fleet invariants and seeded bugs with TLC
+        run: ./scripts/verify-fleet-model
+
   deep-verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45

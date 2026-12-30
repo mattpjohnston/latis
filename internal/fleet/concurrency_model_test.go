@@ -2,6 +2,7 @@ package fleet_test
 
 import (
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -40,6 +41,46 @@ func TestFleetConcurrencyQuintSpecParsesAndNonVacuous(t *testing.T) {
 	violations := quintgate.CheckVacuity(parsed.Declarations, requiredInvariants)
 	if len(violations) > 0 {
 		t.Fatalf("CheckVacuity reported violations on formal/fleet_concurrency.qnt: %+v", violations)
+	}
+}
+
+func TestFleetClaimReapsExpiredSiblings(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	ckpt := fleet.NewCheckpoint("reap", "nsa-hybrid-2026", t.TempDir(), fleet.Budget{MaxSteps: 3}, now)
+	req := fleet.ClaimRequest{StepID: "w1", OwnerID: "worker-1", TTL: time.Second, ReservedSteps: 1}
+	for _, repo := range []string{"repo-a", "repo-b", "repo-c"} {
+		req.RepoID = repo
+		if repo == "repo-c" {
+			req.TTL = 2 * time.Second
+		}
+		if _, err := ckpt.ClaimTask(req, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// As in claimReapsExpiredTest, both A and B expire exactly at the next tick.
+	// C stays live and its reservation still counts, even on a failed claim.
+	now = now.Add(time.Second)
+	before := maps.Clone(ckpt.Leases)
+	req.RepoID, req.OwnerID, req.ReservedSteps = "repo-a", "worker-2", 3
+	if _, err := ckpt.ClaimTask(req, now); !errors.Is(err, fleet.ErrBudgetExceeded) {
+		t.Fatalf("over-budget claim: %v", err)
+	}
+	if !maps.Equal(ckpt.Leases, before) || ckpt.NextFencingToken != 3 {
+		t.Fatalf("rejected claim changed leases or token: %+v, %d", ckpt.Leases, ckpt.NextFencingToken)
+	}
+
+	req.ReservedSteps = 2
+	replacement, err := ckpt.ClaimTask(req, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := fleet.PRKey("repo-c", "w1")
+	want := map[string]fleet.TaskLease{replacement.TaskID: replacement, live: before[live]}
+	if !maps.Equal(ckpt.Leases, want) || replacement.FencingToken != 4 {
+		t.Fatalf("expected replacement token 4 and unchanged live sibling, got %+v", ckpt.Leases)
 	}
 }
 
