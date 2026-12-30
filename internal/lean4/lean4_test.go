@@ -702,6 +702,10 @@ func TestParsePrintAxiomsOutput(t *testing.T) {
 		t.Errorf("Foo.wrapped axioms = %v, want %v", parsed["Foo.wrapped"], wantWrapped)
 	}
 
+	if _, nameErr := lean4.ParsePrintAxiomsOutput("'Foo.error' depends on axioms: [propext]\n'fatal' does not depend on any axioms\n"); nameErr != nil {
+		t.Errorf("theorem names must not read as diagnostics: %v", nameErr)
+	}
+
 	malformed := []string{
 		"' does not depend on any axioms",
 		"'' does not depend on any axioms",

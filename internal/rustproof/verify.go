@@ -25,26 +25,42 @@ import (
 
 const (
 	maxCapturedBytes = 4 * 1024 * 1024
-	execWaitDelay    = 500 * time.Millisecond
+	// Solver descendants can take over 500ms to release inherited pipes after the checker exits.
+	execWaitDelay = 5 * time.Second
 )
 
 var (
-	errRustProjectIO = errors.New("rust proof project I/O error")
+	errRustProjectIO   = errors.New("rust proof project I/O error")
+	errOutputTruncated = errors.New("rust proof checker output exceeded max capture size")
 
-	verusResultsRe = regexp.MustCompile(`(?i)(?:^|[^\w-])([0-9]+)\s+verified,\s+([0-9]+)\s+errors?(?:$|[^\w-])`)
+	newlineNormalizer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+	verusResultsRe = regexp.MustCompile(`(?i)\b([0-9]+)\s+verified,\s+([0-9]+)\s+errors?\b`)
 	verusAdmitRe   = regexp.MustCompile(`(?i)\b(?:admit|assume)\b`)
-	verusErrLineRe = regexp.MustCompile(`(?i)(?:^\s*error(?:\[[^\]]+\]|\s*:)|\bverification\s+failed\b|\bpanicked\s+at\b|\bexternal_body\b)`)
+	verusFailRe    = regexp.MustCompile(`(?i)\b(?:verification\s+failed|panicked\s+at|external_body)\b`)
+	verusErrLineRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])error(?:\[[^\]]+\])?:`)
+	verusSourceRe  = regexp.MustCompile(`^\s*(?:\d+\s*)?\|`)
 	verusTimeoutRe = regexp.MustCompile(`(?i)(?:\brlimit\s+exceeded\b|\btimed\s+out\b|\btimeout\s+exceeded\b|\bresource\s+limit\b)`)
 
 	kaniSuccessRe   = regexp.MustCompile(`(?m)^\s*VERIFICATION:-\s+SUCCESSFUL\s*$`)
 	kaniFailRe      = regexp.MustCompile(`(?i)(?:VERIFICATION:-\s+FAILED\b|\bStatus:\s*FAIL(?:ED|URE)\b|\b[1-9]\d*\s+of\s+\d+\s+failed\b)`)
 	kaniUndetRe     = regexp.MustCompile(`(?i)(?:VERIFICATION:-\s+UNDETERMINED\b|\bStatus:\s*UNDETERMINED\b)`)
 	kaniUnreachRe   = regexp.MustCompile(`(?i)(?:VERIFICATION:-\s+UNREACHABLE\b|\bStatus:\s*UNREACHABLE\b)`)
-	kaniSummaryRe   = regexp.MustCompile(`(?i)\b([0-9]+)\s+successfully\s+verified\s+harnesses?,\s+([0-9]+)\s+failures?,\s+([0-9]+)\s+total\b`)
+	kaniSummaryRe   = regexp.MustCompile(`(?i)\b([0-9]+)\s+successfully\s+verified\s+harness(?:es)?,\s+([0-9]+)\s+failures?,\s+([0-9]+)\s+total\b`)
 	kaniBadWordRe   = regexp.MustCompile(`(?i)\b(?:FAILED|UNDETERMINED|UNREACHABLE)\b`)
 	kaniZeroAllowRe = regexp.MustCompile(`(?i)\b(?:0\s+(?:of\s+\d+\s+)?(?:failed|failures|undetermined|unreachable)|no\s+(?:failed|failures|undetermined|unreachable))\b`)
 	kaniTimeoutRe   = regexp.MustCompile(`(?i)(?:\btimed\s+out\b|\btimeout\s+exceeded\b|\bout\s+of\s+memory\b|\bpanicked\s+at\b)`)
 )
+
+// ansiEscapeRe matches CSI, OSC and charset-selection sequences. OSC stops at a
+// line break so an unterminated one cannot swallow later diagnostics.
+var ansiEscapeRe = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b\r\n]*(?:\x07|\x1b\\\\)|[ -/]+[0-~])")
+
+// normalizeOutput strips terminal styling and turns every line break into "\n",
+// so neither can hide a marker from the output checks.
+func normalizeOutput(output string) string {
+	return newlineNormalizer.Replace(ansiEscapeRe.ReplaceAllString(output, ""))
+}
 
 type loadedRustFile struct {
 	relPath string
@@ -360,6 +376,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			}
 			combined.WriteString(strings.TrimSpace(out))
 		}
+		out = normalizeOutput(out)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return buildResult(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, model.EvidenceReplayableObligation,
 				fmt.Sprintf("%s verification canceled", mode),
@@ -375,14 +392,15 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		var outcome model.CheckOutcome
 		var reason model.ReasonCode
 		var msg string
+		var unsupported []string
 		if mode == ModeVerus {
-			count, outcome, reason, msg = evaluateVerusOutput(inv.target, out, runErr)
+			count, outcome, reason, msg, unsupported = evaluateVerusOutput(inv.target, out, runErr)
 		} else {
-			count, outcome, reason, msg = evaluateKaniOutput(inv.target, out, runErr)
+			count, outcome, reason, msg, unsupported = evaluateKaniOutput(inv.target, out, runErr)
 		}
 		if outcome != model.OutcomeProven {
 			return buildResult(outcome, reason, model.MethodWorkingDirCommand, model.EvidenceReplayableObligation,
-				msg, len(headCrate.files), itemsChecked, totalVerified, nil, nil, nil, combined.String(), false, nil, digest)
+				msg, len(headCrate.files), itemsChecked, totalVerified, nil, nil, nil, combined.String(), false, unsupported, digest)
 		}
 		totalVerified += count
 	}
@@ -657,104 +675,153 @@ func isTimeoutOutput(mode Mode, out string) bool {
 	return kaniTimeoutRe.MatchString(out)
 }
 
-func evaluateVerusOutput(target, out string, runErr error) (verified int, outcome model.CheckOutcome, reason model.ReasonCode, msg string) {
-	if runErr != nil {
-		return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-			fmt.Sprintf("verus %s failed: %v", target, runErr)
+// captureGap reports why output from a checker that exited 0 cannot be trusted
+// as complete. It returns nil when runErr is not a capture failure.
+func captureGap(runErr error) (unsupported []string, detail string) {
+	switch {
+	case errors.Is(runErr, errOutputTruncated):
+		return []string{"truncated_checker_output"}, fmt.Sprintf("output exceeded max capture size of %d bytes", maxCapturedBytes)
+	case errors.Is(runErr, exec.ErrWaitDelay):
+		return []string{"incomplete_checker_output"}, "exited 0 but output pipes remained open past wait delay"
+	default:
+		return nil, ""
 	}
-	matches := verusResultsRe.FindAllStringSubmatch(out, -1)
-	if len(matches) == 0 {
+}
+
+// verusSummaries returns the verified and error counts of every summary in the
+// output, including summaries wrapped across lines. It skips counts that a
+// leading '-' makes negative or part of a name.
+func verusSummaries(output string) [][]string {
+	var summaries [][]string
+	for _, loc := range verusResultsRe.FindAllStringSubmatchIndex(output, -1) {
+		if loc[0] > 0 && output[loc[0]-1] == '-' {
+			continue
+		}
+		summaries = append(summaries, []string{output[loc[0]:loc[1]], output[loc[2]:loc[3]], output[loc[4]:loc[5]]})
+	}
+	return summaries
+}
+
+func evaluateVerusOutput(target, out string, runErr error) (verified int, outcome model.CheckOutcome, reason model.ReasonCode, msg string, unsupported []string) {
+	gap, gapDetail := captureGap(runErr)
+	if runErr != nil && gap == nil {
+		return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("verus %s failed: %v", target, runErr), nil
+	}
+	matches := verusSummaries(out)
+	if len(matches) == 0 && gap == nil {
 		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			fmt.Sprintf("verus %s exited 0 without recognized verification summary", target)
+			fmt.Sprintf("verus %s exited 0 without recognized verification summary", target), nil
 	}
 	// Reject admit/assume/error lines even on exit 0.
-	normalized := strings.ReplaceAll(out, "\r\n", "\n")
-	for _, line := range strings.Split(normalized, "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		scrubbed := verusResultsRe.ReplaceAllString(line, "")
-		if verusAdmitRe.MatchString(scrubbed) || verusErrLineRe.MatchString(scrubbed) {
+		// Compiler excerpts quote source, where "error:" can be a field name. The
+		// other markers disqualify a proof wherever they appear.
+		if verusAdmitRe.MatchString(scrubbed) || verusFailRe.MatchString(scrubbed) ||
+			(!verusSourceRe.MatchString(line) && verusErrLineRe.MatchString(scrubbed)) {
 			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("verus %s output contains disqualifying admit/assume/error marker", target)
+				fmt.Sprintf("verus %s output contains disqualifying admit/assume/error marker", target), nil
 		}
 		if strings.Contains(strings.ToLower(scrubbed), "warning") &&
 			(strings.Contains(strings.ToLower(scrubbed), "error") || strings.Contains(strings.ToLower(scrubbed), "unverified") || strings.Contains(strings.ToLower(scrubbed), "skipped")) {
 			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("verus %s output contains disqualifying verification warning", target)
+				fmt.Sprintf("verus %s output contains disqualifying verification warning", target), nil
 		}
+	}
+	for _, m := range matches {
+		if eCount, eErr := strconv.Atoi(m[2]); eErr == nil && eCount > 0 {
+			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("verus %s reported %d error(s)", target, eCount), nil
+		}
+	}
+	if gap != nil {
+		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("verus %s %s", target, gapDetail), gap
 	}
 
 	totalVerified := 0
 	for _, m := range matches {
 		vCount, vErr := strconv.Atoi(m[1])
-		eCount, eErr := strconv.Atoi(m[2])
+		_, eErr := strconv.Atoi(m[2])
 		if vErr != nil || eErr != nil {
 			return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-				fmt.Sprintf("verus %s summary counts overflowed or failed to parse", target)
-		}
-		if eCount > 0 {
-			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("verus %s reported %d error(s)", target, eCount)
+				fmt.Sprintf("verus %s summary counts overflowed or failed to parse", target), nil
 		}
 		if vCount < 1 {
 			return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-				fmt.Sprintf("verus %s reported 0 verified items", target)
+				fmt.Sprintf("verus %s reported 0 verified items", target), nil
 		}
 		totalVerified += vCount
 	}
 	if totalVerified < 1 {
 		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			fmt.Sprintf("verus %s verified 0 items", target)
+			fmt.Sprintf("verus %s verified 0 items", target), nil
 	}
-	return totalVerified, model.OutcomeProven, model.ReasonNone, ""
+	return totalVerified, model.OutcomeProven, model.ReasonNone, "", nil
 }
 
-func evaluateKaniOutput(target, out string, runErr error) (verified int, outcome model.CheckOutcome, reason model.ReasonCode, msg string) {
+func evaluateKaniOutput(target, out string, runErr error) (verified int, outcome model.CheckOutcome, reason model.ReasonCode, msg string, unsupported []string) {
 	if kaniFailRe.MatchString(out) {
 		return 0, model.OutcomeDisproven, model.ReasonCounterexampleFound,
-			fmt.Sprintf("kani harness %s reported verification failure", target)
+			fmt.Sprintf("kani harness %s reported verification failure", target), nil
 	}
 	if kaniUnreachRe.MatchString(out) {
 		return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-			fmt.Sprintf("kani harness %s reported UNREACHABLE check", target)
+			fmt.Sprintf("kani harness %s reported UNREACHABLE check", target), nil
 	}
 	if kaniUndetRe.MatchString(out) {
 		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			fmt.Sprintf("kani harness %s reported UNDETERMINED verification result", target)
+			fmt.Sprintf("kani harness %s reported UNDETERMINED verification result", target), nil
 	}
-	if runErr != nil {
+	gap, gapDetail := captureGap(runErr)
+	if runErr != nil && gap == nil {
 		return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-			fmt.Sprintf("kani harness %s failed: %v", target, runErr)
+			fmt.Sprintf("kani harness %s failed: %v", target, runErr), nil
 	}
 
-	normalized := strings.ReplaceAll(out, "\r\n", "\n")
-	for _, line := range strings.Split(normalized, "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		scrubbed := kaniZeroAllowRe.ReplaceAllString(line, "")
 		if kaniBadWordRe.MatchString(scrubbed) {
 			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("kani harness %s output contains disqualifying status marker", target)
+				fmt.Sprintf("kani harness %s output contains disqualifying status marker", target), nil
 		}
 	}
-
-	successMatches := kaniSuccessRe.FindAllString(normalized, -1)
-	if len(successMatches) == 0 {
-		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			fmt.Sprintf("kani harness %s exited 0 without VERIFICATION:- SUCCESSFUL", target)
-	}
-
-	if sm := kaniSummaryRe.FindStringSubmatch(normalized); sm != nil {
+	totalVerified := 0
+	emptySummary := ""
+	summaryMatches := kaniSummaryRe.FindAllStringSubmatch(out, -1)
+	for _, sm := range summaryMatches {
 		vCount, vErr := strconv.Atoi(sm[1])
 		fCount, fErr := strconv.Atoi(sm[2])
 		tCount, tErr := strconv.Atoi(sm[3])
 		if vErr != nil || fErr != nil || tErr != nil || fCount > 0 || tCount != vCount {
 			return 0, model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("kani harness %s summary did not confirm clean verification (%s)", target, sm[0])
+				fmt.Sprintf("kani harness %s summary did not confirm clean verification (%s)", target, sm[0]), nil
 		}
 		if vCount < 1 {
-			return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
-				fmt.Sprintf("kani harness %s reported 0 verified harnesses (%s)", target, sm[0])
+			emptySummary = sm[0]
 		}
-		return vCount, model.OutcomeProven, model.ReasonNone, ""
+		totalVerified += vCount
 	}
-	return len(successMatches), model.OutcomeProven, model.ReasonNone, ""
+	if gap != nil {
+		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("kani harness %s %s", target, gapDetail), gap
+	}
+
+	successMatches := kaniSuccessRe.FindAllString(out, -1)
+	if len(successMatches) == 0 {
+		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("kani harness %s exited 0 without VERIFICATION:- SUCCESSFUL", target), nil
+	}
+
+	if emptySummary != "" {
+		return 0, model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("kani harness %s reported 0 verified harnesses (%s)", target, emptySummary), nil
+	}
+	if len(summaryMatches) == 0 {
+		totalVerified = len(successMatches)
+	}
+	return totalVerified, model.OutcomeProven, model.ReasonNone, "", nil
 }
 
 func newDriftCounterexample(drift []DriftViolation) *model.Counterexample {
@@ -1156,42 +1223,54 @@ func writeCrateSnapshot(crate loadedCrate) (string, error) {
 	return dir, nil
 }
 
+// captureBudget is the byte limit shared by one command's stdout and stderr.
+type captureBudget struct {
+	mu        sync.Mutex
+	remaining int
+	truncated bool
+}
+
 type cappedOutput struct {
-	mu   sync.Mutex
-	buf  bytes.Buffer
-	capN int
+	budget *captureBudget
+	buf    bytes.Buffer
 }
 
-func (c *cappedOutput) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if rem := c.capN - c.buf.Len(); rem > 0 {
-		chunk := p
-		if len(chunk) > rem {
-			chunk = chunk[:rem]
-		}
-		_, _ = c.buf.Write(chunk)
+func (b *cappedOutput) Write(p []byte) (int, error) {
+	b.budget.mu.Lock()
+	defer b.budget.mu.Unlock()
+	origLen := len(p)
+	if origLen > b.budget.remaining {
+		b.budget.truncated = true
+		p = p[:b.budget.remaining]
 	}
-	return len(p), nil
+	b.budget.remaining -= len(p)
+	_, _ = b.buf.Write(p)
+	return origLen, nil
 }
 
-func (c *cappedOutput) String() string {
+// join puts stderr on its own line so unterminated stdout cannot hide a
+// line-anchored diagnostic.
+func (c *captureBudget) join(stdout, stderr *cappedOutput) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.buf.String()
+	if stdout.buf.Len() == 0 || stderr.buf.Len() == 0 {
+		return stdout.buf.String() + stderr.buf.String(), c.truncated
+	}
+	return stdout.buf.String() + "\n" + stderr.buf.String(), c.truncated
 }
 
 func execBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = workDir
-	cmd.WaitDelay = execWaitDelay
 	setupProcessGroup(cmd)
-	out := &cappedOutput{capN: maxCapturedBytes}
-	cmd.Stdout = out
-	cmd.Stderr = out
-	err := cmd.Run()
-	killProcessGroup(cmd)
-	return out.String(), err
+	budget := &captureBudget{remaining: maxCapturedBytes}
+	stdout, stderr := &cappedOutput{budget: budget}, &cappedOutput{budget: budget}
+	err := supervisedRunner{}.run(ctx, cmd, stdout, stderr)
+	text, truncated := budget.join(stdout, stderr)
+	if truncated && (err == nil || errors.Is(err, exec.ErrWaitDelay)) {
+		return text, errOutputTruncated
+	}
+	return text, err
 }
 
 func digestCrate(mode Mode, crate loadedCrate, entries, harnesses []string) string {

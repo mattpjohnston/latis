@@ -25,17 +25,33 @@ import (
 
 const (
 	maxCapturedCmdBytes = 4 * 1024 * 1024
-	cmdWaitDelay        = 500 * time.Millisecond
+	// Solver JVMs can take over 500ms to release inherited pipes after quint exits.
+	cmdWaitDelay = 5 * time.Second
 )
 
 var (
 	errSpecIO             = errors.New("quint spec I/O error")
+	errOutputTruncated    = errors.New("quint output exceeded max capture size")
+	newlineNormalizer     = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+	benignViolationRe     = regexp.MustCompile(`(?i)\b(?:no|0)\s+(?:violations?(?:\s+found)?|counterexamples?)\b`)
+	benignDeadlockRe      = regexp.MustCompile(`(?i)\b(?:no|0)\s+deadlocks?\b`)
+	checkerErrorLineRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:\[error\]|(?:error(?:\[[^\]]+\])?|fatal):)`)
 	positiveViolationRe   = regexp.MustCompile(`(?i)\b[1-9]\d*\s+violations?\b`)
 	affirmativeSuccessRe  = regexp.MustCompile(`(?i)(?:(?:^|[^\w-])0\s+violations?\s+found\b|\bno\s+violations?\s+found\b|\binductive\s+invariant\s+holds\b|\bverified\s+successfully\b)`)
 	state0HeaderInlineRe  = regexp.MustCompile(`(?i)^\s*(?:\[)?state\s+0(?:\])?(?:\s*:\s*|\s+\{\s*)[A-Za-z_][A-Za-z0-9_]*\s*(?:=|:)\s*\S`)
 	state0HeaderBareRe    = regexp.MustCompile(`(?i)^\s*(?:\[)?state\s+0(?:\])?\s*:?\s*$`)
 	stateAssignmentLineRe = regexp.MustCompile(`^\s*(?:\{\s*)?[A-Za-z_][A-Za-z0-9_]*\s*(?:=|:)\s*\S`)
 )
+
+// ansiEscapeRe matches CSI, OSC and charset-selection sequences. OSC stops at a
+// line break so an unterminated one cannot swallow later diagnostics.
+var ansiEscapeRe = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b\r\n]*(?:\x07|\x1b\\\\)|[ -/]+[0-~])")
+
+// normalizeOutput strips terminal styling and turns every line break into "\n",
+// so neither can hide a marker from the output checks.
+func normalizeOutput(output string) string {
+	return newlineNormalizer.Replace(ansiEscapeRe.ReplaceAllString(output, ""))
+}
 
 type loadedSpecFile struct {
 	relPath string
@@ -346,8 +362,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Step 1: typecheck every .qnt file inside the isolated snapshot in sorted order.
 	for _, f := range headProj.files {
-		out, runErr := execCmd(runCtx, snapDir, quintPath, "typecheck", filepath.FromSlash(f.relPath))
-		appendOut(out)
+		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, "typecheck", filepath.FromSlash(f.relPath))
+		appendOut(rawOut)
+		out := normalizeOutput(rawOut)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return finalize(
 				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
@@ -369,6 +386,31 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"inconclusive_quint_output"}, "",
 			)
 		}
+		if hasCheckerErrorLine(out) {
+			summary := fmt.Sprintf("quint typecheck %s output reported an error", f.relPath)
+			if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) && !errors.Is(runErr, errOutputTruncated) {
+				summary = fmt.Sprintf("quint typecheck %s failed (%v): output reported an error", f.relPath, runErr)
+			}
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
+				summary,
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
+			)
+		}
+		if errors.Is(runErr, errOutputTruncated) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
+				fmt.Sprintf("quint typecheck %s output exceeded max capture size of %d bytes", f.relPath, maxCapturedCmdBytes),
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"truncated_checker_output"}, "",
+			)
+		}
+		if errors.Is(runErr, exec.ErrWaitDelay) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
+				fmt.Sprintf("quint typecheck %s exited 0 but output pipes remained open past wait delay", f.relPath),
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"incomplete_checker_output"}, "",
+			)
+		}
 		if runErr != nil {
 			return finalize(
 				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
@@ -380,8 +422,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Step 2: run quint verify with explicit --main (when inside a module) and explicit property flags.
 	for _, inv := range invocations {
-		out, runErr := execCmd(runCtx, snapDir, quintPath, inv.args...)
-		appendOut(out)
+		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, inv.args...)
+		appendOut(rawOut)
+		out := normalizeOutput(rawOut)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return finalize(
 				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
@@ -421,6 +464,31 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand,
 				fmt.Sprintf("quint verify found counterexample for %s", label),
 				len(headProj.files), len(headProj.decls), nil, nil, ce, combined.String(), false, nil, digest,
+			)
+		}
+		if hasCheckerErrorLine(out) {
+			summary := fmt.Sprintf("quint verify %s output reported an error", inv.relFile)
+			if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) && !errors.Is(runErr, errOutputTruncated) {
+				summary = fmt.Sprintf("quint verify %s failed (%v): output reported an error", inv.relFile, runErr)
+			}
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
+				summary,
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
+			)
+		}
+		if errors.Is(runErr, errOutputTruncated) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
+				fmt.Sprintf("quint verify %s output exceeded max capture size of %d bytes", inv.relFile, maxCapturedCmdBytes),
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"truncated_checker_output"}, "",
+			)
+		}
+		if errors.Is(runErr, exec.ErrWaitDelay) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
+				fmt.Sprintf("quint verify %s exited 0 but output pipes remained open past wait delay", inv.relFile),
+				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"incomplete_checker_output"}, "",
 			)
 		}
 		if runErr != nil {
@@ -722,7 +790,7 @@ func nonEmptyOr(s, fallback string) string {
 }
 
 func hasParsedStateTrace(output string) bool {
-	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	lines := strings.Split(output, "\n")
 	for i, line := range lines {
 		if state0HeaderInlineRe.MatchString(line) {
 			return true
@@ -743,16 +811,13 @@ func hasParsedStateTrace(output string) bool {
 }
 
 func hasDeadlockMarker(output string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(output, "\r\n", "\n"))
+	lower := strings.ToLower(output)
 	for _, line := range strings.Split(lower, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.Contains(trimmed, "no deadlock") || strings.Contains(trimmed, "0 deadlock") {
-			continue
-		}
-		if strings.Contains(trimmed, "reached a deadlock") ||
-			strings.Contains(trimmed, "deadlock reached") ||
-			strings.Contains(trimmed, "found a deadlock") ||
-			strings.Contains(trimmed, "[violation] deadlock") {
+		scrubbed := benignDeadlockRe.ReplaceAllString(line, "")
+		if strings.Contains(scrubbed, "reached a deadlock") ||
+			strings.Contains(scrubbed, "deadlock reached") ||
+			strings.Contains(scrubbed, "found a deadlock") ||
+			strings.Contains(scrubbed, "[violation] deadlock") {
 			return true
 		}
 	}
@@ -760,26 +825,23 @@ func hasDeadlockMarker(output string) bool {
 }
 
 func hasViolationTrace(output string) bool {
-	lower := strings.ToLower(strings.ReplaceAll(output, "\r\n", "\n"))
+	lower := strings.ToLower(output)
 	for _, line := range strings.Split(lower, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.Contains(trimmed, "no violation") ||
-			strings.Contains(trimmed, "no counterexample") ||
-			strings.Contains(trimmed, "0 counterexample") {
-			continue
-		}
-		if strings.Contains(trimmed, "[violation]") ||
-			strings.Contains(trimmed, "invariant violated") ||
-			strings.Contains(trimmed, "property violated") ||
-			strings.Contains(trimmed, "counterexample") ||
-			strings.Contains(trimmed, "an example execution:") {
+		// Strip only the benign phrase: a violation can share its line.
+		scrubbed := benignViolationRe.ReplaceAllString(line, "")
+		if strings.Contains(scrubbed, "[violation]") ||
+			strings.Contains(scrubbed, "invariant violated") ||
+			strings.Contains(scrubbed, "property violated") ||
+			strings.Contains(scrubbed, "counterexample") ||
+			strings.Contains(scrubbed, "an example execution:") {
 			return true
 		}
 	}
 	return false
+}
+
+func hasCheckerErrorLine(output string) bool {
+	return slices.ContainsFunc(strings.Split(output, "\n"), checkerErrorLineRe.MatchString)
 }
 
 func hasTimeoutMarker(output string) bool {
@@ -804,7 +866,7 @@ func hasAffirmativeSuccessMarker(output string) bool {
 	if positiveViolationRe.MatchString(output) {
 		return false
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+	for _, line := range strings.Split(output, "\n") {
 		if affirmativeSuccessRe.MatchString(line) {
 			return true
 		}
@@ -1019,45 +1081,54 @@ func loadSpecFileFromRoot(root *os.Root, name, rel string, expectedInfo os.FileI
 	return nil
 }
 
+// captureBudget is the byte limit shared by one command's stdout and stderr.
+type captureBudget struct {
+	mu        sync.Mutex
+	remaining int
+	truncated bool
+}
+
 type boundedBuffer struct {
-	mu    sync.Mutex
-	buf   bytes.Buffer
-	limit int
+	budget *captureBudget
+	buf    bytes.Buffer
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.budget.mu.Lock()
+	defer b.budget.mu.Unlock()
 	origLen := len(p)
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		return origLen, nil
+	if origLen > b.budget.remaining {
+		b.budget.truncated = true
+		p = p[:b.budget.remaining]
 	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		return origLen, nil
-	}
+	b.budget.remaining -= len(p)
 	_, _ = b.buf.Write(p)
 	return origLen, nil
 }
 
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+// join puts stderr on its own line so unterminated stdout cannot hide a
+// line-anchored diagnostic.
+func (c *captureBudget) join(stdout, stderr *boundedBuffer) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stdout.buf.Len() == 0 || stderr.buf.Len() == 0 {
+		return stdout.buf.String() + stderr.buf.String(), c.truncated
+	}
+	return stdout.buf.String() + "\n" + stderr.buf.String(), c.truncated
 }
 
 func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = workDir
-	cmd.WaitDelay = cmdWaitDelay
 	configureCmdProcessGroup(cmd)
-	out := &boundedBuffer{limit: maxCapturedCmdBytes}
-	cmd.Stdout = out
-	cmd.Stderr = out
-	err := cmd.Run()
-	reapCmdProcessGroup(cmd)
-	return out.String(), err
+	budget := &captureBudget{remaining: maxCapturedCmdBytes}
+	stdout, stderr := &boundedBuffer{budget: budget}, &boundedBuffer{budget: budget}
+	err := supervisedRunner{}.run(ctx, cmd, stdout, stderr)
+	text, truncated := budget.join(stdout, stderr)
+	if truncated && (err == nil || errors.Is(err, exec.ErrWaitDelay)) {
+		return text, errOutputTruncated
+	}
+	return text, err
 }
 
 func computeEvidenceDigest(proj loadedProject, invariants []string, maxSteps int, inductiveInv string) string {
