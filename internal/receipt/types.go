@@ -214,6 +214,13 @@ type Receipt struct {
 	AgentActions           *AgentActionsEntry    `json:"agent_actions,omitempty"`
 	Verdict                model.VerifyVerdict   `json:"verdict"`
 	Signature              *SignatureEntry       `json:"signature,omitempty"`
+
+	// Reserved evidence is digest-bound but cannot satisfy a check or obligation.
+	ModelChanges     json.RawMessage `json:"model_changes,omitempty"`
+	CheckBounds      json.RawMessage `json:"check_bounds,omitempty"`
+	TraceCoverage    json.RawMessage `json:"trace_coverage,omitempty"`
+	SemanticRelation json.RawMessage `json:"semantic_relation,omitempty"`
+	dsse             *attestation
 }
 
 // RequiredManifest declares repository-enforced required checks, obligations, and protected spec paths.
@@ -888,10 +895,21 @@ func classifyWrongKindReceiptJSON(data []byte) string {
 	return ""
 }
 
-// ParseReceipt strictly decodes a JSON receipt and validates its domain invariants.
+// ParseReceipt strictly decodes a receipt, optionally carried in DSSE or a
+// Sigstore bundle. VerifySignature establishes trust in the original bytes.
 func ParseReceipt(data []byte) (*Receipt, error) {
+	if len(data) > MaxReceiptBytes {
+		return nil, fmt.Errorf("parse receipt: input exceeds %d bytes", MaxReceiptBytes)
+	}
 	var r Receipt
 	if err := DecodeStrictJSON(data, &r); err != nil {
+		var header struct {
+			PayloadType string `json:"payloadType"`
+			MediaType   string `json:"mediaType"`
+		}
+		if json.Unmarshal(data, &header) == nil && (header.PayloadType != "" || header.MediaType != "") {
+			return parseAttestation(data, header.MediaType != "")
+		}
 		if hint := classifyWrongKindReceiptJSON(data); hint != "" {
 			return nil, fmt.Errorf("parse receipt: %s", hint)
 		}

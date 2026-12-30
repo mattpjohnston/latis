@@ -23,7 +23,7 @@ var topLevelCommands = []commandHelp{
 	{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
 	{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
 	{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
-	{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, map)"},
+	{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, export, map)"},
 	{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
 	{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 	{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
@@ -58,7 +58,8 @@ var (
 	receiptCommands = []commandHelp{
 		{"latis receipt keygen [flags]", "Generate an Ed25519 key pair"},
 		{"latis receipt sign [flags]", "Sign an intact receipt"},
-		{"latis receipt verify <path> [flags]", "Check integrity, signature, git binding, drift, and replay"},
+		{"latis receipt export [flags]", "Sign an in-toto statement as DSSE or a Sigstore bundle"},
+		{"latis receipt verify <path> [flags]", "Verify a receipt, DSSE envelope, or Sigstore bundle"},
 		{"latis receipt map [flags]", "Map evidence to framework controls with optional --required-manifest <path>"},
 	}
 )
@@ -104,7 +105,7 @@ var (
 		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "complete": true, "release": true},
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
-		"receipt":  {"keygen": true, "sign": true, "verify": true, "map": true},
+		"receipt":  {"keygen": true, "sign": true, "export": true, "verify": true, "map": true},
 		"proof":    {"lrat": true, "lean": true, "sshd-diff": true, "tofu-diff": true, "smt-cert": true, "quint": true, "verus": true, "kani": true, "policy-diff": true},
 	}
 )

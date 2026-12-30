@@ -113,11 +113,19 @@ func (res *VerifyResult) SignatureFailed() bool {
 	return res.SignatureStatus == SignatureRejected || res.SignatureStatus == SignatureRequired
 }
 
+// SigningKeyID identifies the trusted key that authenticated the receipt.
+func (res *VerifyResult) SigningKeyID() string {
+	return res.verifiedSignature.KeyID
+}
+
 // VerifyIntegrity validates receipt invariants and recomputes ChecksDigest and ReceiptID
 // over the unsigned canonical receipt (excluding ReceiptID and Signature).
 func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	if err := r.ValidateInvariants(); err != nil {
 		return IntegrityInvalid, []string{err.Error()}
+	}
+	if a := r.dsse; a != nil && (a.receiptID != r.ReceiptID || a.native != r.nativeSignature()) {
+		return IntegrityInvalid, []string{"receipt changed after decoding the DSSE payload"}
 	}
 
 	var reasons []string
@@ -635,10 +643,11 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if in.Integrity != IntegrityValid {
 		reject(fmt.Sprintf("receipt integrity is %q", in.Integrity))
 	}
-	if in.Receipt.Signature != nil {
+	sig := in.Receipt.producerSignature()
+	if sig != nil {
 		if in.TrustedProducer == ProducerVerified && in.Integrity == IntegrityValid {
 			res.SignatureStatus = SignatureVerified
-			res.verifiedSignature = *in.Receipt.Signature
+			res.verifiedSignature = *sig
 		} else {
 			res.SignatureStatus = SignatureRejected
 			reject("receipt signature could not be verified against a trusted public key")
@@ -647,7 +656,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if res.SignatureStatus != SignatureVerified {
 		res.TrustedProducer = ProducerNotEstablished
 		if in.RequireSignature {
-			if in.Receipt.Signature == nil {
+			if sig == nil {
 				res.SignatureStatus = SignatureRequired
 			}
 			reject("a verified receipt signature is required")

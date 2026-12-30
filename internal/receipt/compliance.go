@@ -202,7 +202,7 @@ func MapCompliance(r *Receipt, verify VerifyResult, audit *AuditControlInput, fr
 	}
 	slices.Sort(report.SkippedChecks)
 	integrity, integrityReasons := VerifyIntegrity(r)
-	signatureMatches := integrity == IntegrityValid && complianceSignatureMatches(r.Signature, verify)
+	signatureMatches := integrity == IntegrityValid && complianceSignatureMatches(r.producerSignature(), verify)
 	report.ChangeAccepted = signatureMatches && complianceReceiptAccepted(r, verify)
 	if !report.ChangeAccepted {
 		report.Reasons = dedupeTrimmedStrings(slices.Concat(verify.Reasons, integrityReasons))
