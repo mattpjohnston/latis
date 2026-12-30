@@ -893,11 +893,11 @@ func (e *flowEngine) call(n *flowNode) *flowVal {
 		}
 		e.checkSinks(n, ref, recv, args)
 	}
-	if out := e.result(n, ref, recv, args); out != nil {
+	if joined == nil {
+		joined = e.result(n, ref, recv, args)
 		if !isPathJoin(ref) {
-			return out
+			return joined
 		}
-		joined = out
 	}
 	if joined != nil && e.handler != nil {
 		joined.join = n
@@ -990,7 +990,8 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 		out = in.with(hazardAll&^hazardPath, 0, traitExact|traitContainer)
 	case recv != nil && len(recv.srcs) > 0:
 		out = e.methodResult(n, recv, in, args)
-	case flowTransparent[lower] || (!e.file.isGo && slices.ContainsFunc(args, func(a *flowNode) bool { return a.op == flowSplat })):
+	case e.helpers[n.kids[0].val] == nil && (flowTransparent[lower] ||
+		(!e.file.isGo && slices.ContainsFunc(args, func(a *flowNode) bool { return a.op == flowSplat }))):
 		out = e.transparentResult(ref, lower, in, first)
 	}
 	if strings.Contains(lower, "unmarshal") || strings.Contains(lower, "decode") || strings.Contains(lower, "bind") {

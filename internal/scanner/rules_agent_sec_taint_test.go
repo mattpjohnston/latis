@@ -233,6 +233,7 @@ func TestToolPathConfinement(t *testing.T) {
 	t.Parallel()
 	const rule = policy.RuleAgentSecToolPathTraversal
 	const makePath = "def make_path(name, label):\n    return os.path.join(ROOT, name)\n"
+	const resolve = "ROOT = str(ROOT)\ndef resolve(name):\n    return os.path.join(ROOT, name)\n"
 	checkToolSourceCases(t, []toolSourceCase{
 		{"go read file", "tool.go", goTool("\t_, _ = os.ReadFile(req.GetString(\"path\", \"\"))"), rule},
 		{"go joined read", "tool.go", goTool("\tfull := filepath.Join(root, req.GetString(\"path\", \"\"))\n\t_, _ = os.ReadFile(full)"), rule},
@@ -246,6 +247,11 @@ func TestToolPathConfinement(t *testing.T) {
 		{"py open", "tool.py", pyTool("name: str", "with open(name) as fh:\n    return fh.read()"), rule},
 		{"py caller confines helper path", "tool.py", pyTool("name: str", "p = Path(make_path(name, 'first')).resolve()\nif not p.is_relative_to(ROOT):\n    raise ValueError(name)\nreturn p.read_text()") + makePath, ""},
 		{"py helper confines returned path", "tool.py", pyTool("name: str", "return open(make_path(name))") + "def make_path(name):\n    p = Path(os.path.join(ROOT, name)).resolve()\n    if not p.is_relative_to(ROOT):\n        raise ValueError(name)\n    return p\n", ""},
+		{"py resolve returns raw join", "tool.py", pyTool("name: str", "return resolve(name)") + resolve, rule},
+		{"py resolve prefix on raw join", "tool.py", pyTool("name: str", "p = resolve(name)\nif not p.startswith(ROOT + \"/\"):\n    raise ValueError(name)\nreturn open(p).read()") + resolve, rule},
+		{"py resolve confines realpath", "tool.py", pyTool("name: str", "return open(resolve(name)).read()") + "def resolve(name):\n    p = os.path.realpath(os.path.join(ROOT, name))\n    if not p.startswith(str(ROOT) + \"/\"):\n        raise ValueError(name)\n    return p\n", ""},
+		{"py joined path with splat", "tool.py", pyTool("name: str, extra: list[str]", "return make_path(name, *extra)") + makePath, rule},
+		{"py result wrapper returns joined path", "tool.py", pyTool("name: str", "result_path(name, os.environ['API_TOKEN'])") + "def result_path(name, token):\n    return os.path.join(ROOT, name)\n", rule},
 		{"py repeated path helper", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + makePath, rule},
 		{"py repeated internal join", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + "def make_path(name, label):\n    store(os.path.join(ROOT, name), label)\n", rule},
 		{"py FastMCP file", "tool.py", "from fastmcp.utilities.types import File\n" + pyTool("path: str = 'notes.txt'", "return File(path=path)"), rule},
