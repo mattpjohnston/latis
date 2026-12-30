@@ -33,7 +33,12 @@ func initOriginRemote(t *testing.T, repoDir string) string {
 
 func buildLatisCLI(t *testing.T, outPath string, extraArgs ...string) {
 	t.Helper()
-	args := append([]string{"build"}, extraArgs...)
+	args := []string{
+		"build",
+		"-tags=grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl,nethttpomithttp2",
+		"-gcflags=github.com/mattpjohnston/latis/...=-l",
+	}
+	args = append(args, extraArgs...)
 	args = append(args, "-o", outPath, "../../cmd/latis")
 	cmd := exec.CommandContext(t.Context(), "go", args...)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")

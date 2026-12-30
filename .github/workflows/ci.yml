@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GRAMMAR_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+  BUILD_TAGS: "grammar_subset,grammar_subset_python,grammar_subset_java,grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl,nethttpomithttp2"
 
 jobs:
   verify:
@@ -58,14 +58,14 @@ jobs:
           go mod tidy -diff
           test -z "$(gofmt -l .)"
 
-      - name: Run golangci-lint (includes govet with grammar tags)
+      - name: Run golangci-lint (includes govet with build tags)
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.16.0
-          args: --build-tags="${{ env.GRAMMAR_TAGS }}"
+          args: --build-tags="${{ env.BUILD_TAGS }}"
 
       - name: Run govulncheck vulnerability scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags="$GRAMMAR_TAGS" ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags="$BUILD_TAGS" ./...
 
       - name: Run Z3 formal invariant proofs
         run: ./scripts/verify-formal
@@ -73,8 +73,8 @@ jobs:
       - name: Run full test suite and targeted race checks
         run: |
           set -euo pipefail
-          go test -tags="$GRAMMAR_TAGS" -count=1 ./...
-          go test -tags="$GRAMMAR_TAGS" -race -count=1 \
+          go test -tags="$BUILD_TAGS" -count=1 ./...
+          go test -tags="$BUILD_TAGS" -race -count=1 \
             ./internal/policy ./internal/fleet ./internal/migrate \
             ./internal/probe ./internal/mcp ./internal/verify \
             ./internal/diffgate ./internal/governance ./internal/gitutil
@@ -83,9 +83,11 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -f ./latis-1' EXIT
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -tags="$GRAMMAR_TAGS" -o ./latis-1 ./cmd/latis
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \
+            -tags="$BUILD_TAGS" -gcflags='github.com/mattpjohnston/latis/...=-l' -o ./latis-1 ./cmd/latis
+          SIZE_LIMIT=25500000
           SIZE=$(wc -c < ./latis-1)
-          echo "latis static binary size: ${SIZE} bytes (ceiling: 26800000)"
-          test "$SIZE" -le 26800000
+          echo "latis static binary size: ${SIZE} bytes (ceiling: $SIZE_LIMIT)"
+          test "$SIZE" -le "$SIZE_LIMIT"
           ./latis-1 verify --loopback
           ./latis-1 scan . --pack all --json=false --fail-on-error
