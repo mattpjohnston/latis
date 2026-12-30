@@ -2,6 +2,7 @@ package diffgate_test
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestDiffGateSupplyChainUnpinnedDependencies(t *testing.T) {
@@ -359,8 +361,9 @@ func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
 		const wf = ".github/workflows/ci.yml"
 		const lock = ".github/workflows/actions.lock"
 		workflow := "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
-		goodLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n"
-		badLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n"
+		goodLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"
+		badLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n    owner_id: 5430940\n    repo_id: 75286797\n"
+		missingOwnerIDLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n    repo_id: 75286797\n"
 
 		r := newGitTestRepo(t)
 		r.write(wf, workflow)
@@ -371,6 +374,30 @@ func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
 		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
 		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
 			t.Fatalf("expected 1 LATIS-SC-001 regression on tampered actions.lock, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+
+		// Lock-only PR removing owner_id violates v0.0.3 schema and must fail closed.
+		rID := newGitTestRepo(t)
+		rID.write(wf, workflow)
+		rID.write(lock, goodLock)
+		rID.commitAll("base locked workflow")
+		rID.write(lock, missingOwnerIDLock)
+		rID.commitAll("remove owner_id from actions.lock")
+		resID := evalAndValidate(t, rID.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if resID.GateStatus != model.GateFail || len(resID.Regressions) != 1 || !strings.Contains(resID.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) || resID.ParseErrors != 1 {
+			t.Fatalf("expected GateFail + parse error when owner_id removed, got status=%s parseErrors=%d regs=%+v", resID.GateStatus, resID.ParseErrors, resID.Regressions)
+		}
+
+		// Lock-only PR introducing an oversized actions.lock must preserve SizeSkipped reporting and fail closed.
+		rBig := newGitTestRepo(t)
+		rBig.write(wf, workflow)
+		rBig.write(lock, goodLock)
+		rBig.commitAll("base locked workflow")
+		rBig.write(lock, goodLock+"# "+strings.Repeat("x", scanner.MaxFileBytes)+"\n")
+		rBig.commitAll("oversize actions.lock")
+		resBig := evalAndValidate(t, rBig.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if resBig.GateStatus != model.GateFail || len(resBig.Regressions) != 1 || resBig.SizeSkipped != 1 || !slices.Contains(resBig.SizeSkippedFiles, lock) {
+			t.Fatalf("expected GateFail + SizeSkipped for oversized actions.lock, got status=%s sizeSkipped=%d files=%v regs=%+v", resBig.GateStatus, resBig.SizeSkipped, resBig.SizeSkippedFiles, resBig.Regressions)
 		}
 
 		// Non-enforced .github/actions.lock must never suppress a newly introduced unpinned action.

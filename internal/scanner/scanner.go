@@ -854,7 +854,7 @@ func scanFileBytesWithContext(relPath string, data []byte, pol policy.Policy, as
 	}
 	if runSupplyChain {
 		lock := actionsLock
-		if lock == nil && sshTree != nil && isCIWorkflowPath(relPath) && strings.HasPrefix(strings.ToLower(path.Clean(relPath)), ".github/") {
+		if lock == nil && sshTree != nil && ((isCIWorkflowPath(relPath) && strings.HasPrefix(strings.ToLower(path.Clean(relPath)), ".github/")) || IsActionsLockPath(relPath)) {
 			lock = loadActionsLockFromTree(sshTree)
 		}
 		scanSupplyChain(data, lines, &fp, lock)

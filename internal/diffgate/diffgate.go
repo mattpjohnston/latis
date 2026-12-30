@@ -96,7 +96,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		resultChanged = make([]string, 0, len(changed))
 		for _, p := range changed {
 			if renamedTo[p] != "" {
-				if _, existsInHead, isLink := readTreeFileOrSymlink(headTree, p); !existsInHead && !isLink {
+				if _, existsInHead, isLink, _ := readTreeFileBounded(headTree, p); !existsInHead && !isLink {
 					continue
 				}
 			}
@@ -130,14 +130,15 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		if rel == agentpolicy.MCPManifestPath {
 			continue // The bounded comparison below also covers unchanged manifests.
 		}
-		baseBytes, baseExists := readRegularTreeFile(baseTree, rel)
-		headBytes, headExists, headIsSymlink := readTreeFileOrSymlink(headTree, rel)
+		baseBytes, baseExists, _, baseTooLarge := readTreeFileBounded(baseTree, rel)
+		headBytes, headExists, headIsSymlink, headTooLarge := readTreeFileBounded(headTree, rel)
 
 		// If rel was renamed away and no longer exists in head, evaluate the rename
 		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting —
-		// unless newPath already existed in base or is handled separately as a manifest.
+		// unless newPath already existed in base (e.g. `git mv -f` overwrite) or is
+		// handled separately as a manifest, in which case rel must be evaluated as deleted.
 		if !headExists && !headIsSymlink && renamedTo[rel] != "" && renamedTo[rel] != agentpolicy.MCPManifestPath {
-			if _, destExistedInBase := readRegularTreeFile(baseTree, renamedTo[rel]); !destExistedInBase {
+			if _, destExistedInBase, _, _ := readTreeFileBounded(baseTree, renamedTo[rel]); !destExistedInBase {
 				continue
 			}
 		}
@@ -148,7 +149,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 			if srcPath, isRenamed := renamedFrom[rel]; isRenamed {
 				oldPath = srcPath
 				isRenamedDest = true
-				baseBytes, baseExists = readRegularTreeFile(baseTree, oldPath)
+				baseBytes, baseExists, _, baseTooLarge = readTreeFileBounded(baseTree, oldPath)
 			}
 		}
 
@@ -172,9 +173,9 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		baseTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(basePath)
 		headTestSuppressed := !pol.FlagTestFiles && scanner.IsTestPath(rel)
 
-		headOversized := headExists && !headIgnored && !headTestSuppressed && len(headBytes) > scanner.MaxFileBytes &&
+		headOversized := headExists && !headIgnored && !headTestSuppressed && (headTooLarge || len(headBytes) > scanner.MaxFileBytes) &&
 			isScannableDiffPath(rel, pol)
-		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed && len(baseBytes) > scanner.MaxFileBytes &&
+		baseOversized := baseExists && !baseIgnored && !baseTestSuppressed && (baseTooLarge || len(baseBytes) > scanner.MaxFileBytes) &&
 			isScannableDiffPath(basePath, pol)
 		if headOversized || baseOversized {
 			sizeSkippedPaths = append(sizeSkippedPaths, rel)
@@ -183,7 +184,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 
 		var baseAssets, headAssets []model.Asset
 		var baseP, basePForFPs, headP model.FilePosture
-		if baseExists && !baseIgnored && len(baseBytes) <= scanner.MaxFileBytes {
+		if baseExists && !baseIgnored && !baseTooLarge && len(baseBytes) <= scanner.MaxFileBytes {
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
 				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTreeForScan)
@@ -199,7 +200,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 				baseP.Hardening = model.HardeningState{}
 			}
 		}
-		if headExists && !headIgnored {
+		if headExists && !headIgnored && !headTooLarge {
 			if headTestSuppressed && !baseTestSuppressed {
 				// Moving a non-test file into a suppressed test path removes it from active
 				// production coverage under !pol.FlagTestFiles; treat head posture as empty.
@@ -523,6 +524,23 @@ func mergeRemovedPillars(a, b hardeningRemovedPillars) hardeningRemovedPillars {
 		access:    a.access || b.access,
 		apiSchema: a.apiSchema || b.apiSchema,
 	}
+}
+
+func readTreeFileBounded(tree *gitutil.SSHTree, rel string) (data []byte, exists, isSymlink, tooLarge bool) {
+	if tree == nil {
+		return nil, false, false, false
+	}
+	data, isSymlink, _, err := tree.ReadEntryBounded(rel, scanner.MaxFileBytes)
+	if errors.Is(err, gitutil.ErrTooLarge) {
+		return nil, true, false, true
+	}
+	if err != nil {
+		return nil, false, false, false
+	}
+	if isSymlink {
+		return nil, false, true, false
+	}
+	return data, true, false, false
 }
 
 func readTreeFileOrSymlink(tree *gitutil.SSHTree, rel string) ([]byte, bool, bool) {

@@ -12,10 +12,7 @@ import (
 
 var (
 	reAgentCLICommand    = regexp.MustCompile(`(?i)(?:^|[\s;&|()])(?:claude|codex|copilot|opencode|agy|gemini|aider)(?:[\s]|$)`)
-	reAgentSecretRefExpr = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
 	reAgentCISecretName  = regexp.MustCompile(`(?i)(?:ANTHROPIC|OPENAI|CLAUDE|CODEX|GEMINI|OPENROUTER|COPILOT)`)
-	reGHAPRCheckoutRef   = regexp.MustCompile(`(?i)(?:github\.(?:event\.pull_request\.head\.(?:sha|ref)|head_ref)|refs/pull/)`)
-	reGHAPRHeadRepo      = regexp.MustCompile(`(?i)github\.event\.pull_request\.head\.repo`)
 	reGHAPRShellCheckout = regexp.MustCompile(`(?i)(?:\bgh\s+pr\s+checkout\b|\bgit\s+fetch\b[^\n]*(?:refs/pull/|pull/[^\s]+/head))`)
 )
 
@@ -107,13 +104,50 @@ func mergeCIEnvMap(parent map[string]*yaml.Node, envNode *yaml.Node) map[string]
 	return out
 }
 
+func extractGHASecretRefs(text string) []string {
+	if !strings.Contains(text, "${{") {
+		return nil
+	}
+	var refs []string
+	for _, span := range extractGHAExpressions(text) {
+		toks, _ := tokenizeGHAExpr(span.inner)
+		for i := 0; i < len(toks); i++ {
+			if toks[i].kind != ghaTokIdent || !strings.EqualFold(toks[i].val, "secrets") {
+				continue
+			}
+			p, end := readGHAContextPath(toks, i)
+			if name, ok := strings.CutPrefix(p, "secrets."); ok && name != "" {
+				refs = append(refs, name)
+			} else if p == "secrets" {
+				refs = append(refs, "*")
+			}
+			i = end - 1
+		}
+	}
+	return refs
+}
+
+func secretBindingIsAI(key string, refs []string) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	if reAgentCISecretName.MatchString(key) {
+		return true
+	}
+	for _, r := range refs {
+		if reAgentCISecretName.MatchString(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func inspectCIEnvSecrets(env map[string]*yaml.Node) (hasCustom, hasAI bool, aiLine int) {
 	for k, v := range env {
 		if nodeContainsCustomSecretRef(v, 0) {
 			hasCustom = true
 		}
-		if v != nil && v.Kind == yaml.ScalarNode && reAgentSecretRefExpr.MatchString(v.Value) &&
-			(reAgentCISecretName.MatchString(k) || reAgentCISecretName.MatchString(v.Value)) {
+		if v != nil && v.Kind == yaml.ScalarNode && secretBindingIsAI(k, extractGHASecretRefs(v.Value)) {
 			hasAI = true
 			if aiLine == 0 || (v.Line > 0 && v.Line < aiLine) {
 				aiLine = v.Line
@@ -204,7 +238,7 @@ func (e *agentSecEmitter) scanGitHubActionsWorkflow(root *yaml.Node) {
 					}
 				}
 				if !jobUsesUntrustedData {
-					if hits := findUntrustedGHAExprs(yamlMappingValue(step, "run"), e.exempts.lines); len(hits) > 0 {
+					if hits := findUntrustedGHARunExprs(step, e.exempts.lines); len(hits) > 0 {
 						jobUsesUntrustedData, untrustedDataLine = true, hits[0].line
 					}
 				}
@@ -304,22 +338,43 @@ func stepInvokesCodingAgent(step *yaml.Node, envAI bool, envAILine int) (isAgent
 	}
 	for _, p := range agentMappingEntries(yamlMappingValue(step, "with")) {
 		if p[0] != nil && p[1] != nil && p[1].Kind == yaml.ScalarNode &&
-			reAgentSecretRefExpr.MatchString(p[1].Value) &&
-			(reAgentCISecretName.MatchString(p[0].Value) || reAgentCISecretName.MatchString(p[1].Value)) {
+			secretBindingIsAI(p[0].Value, extractGHASecretRefs(p[1].Value)) {
 			return true, true, p[1].Line
 		}
 	}
 	return false, false, 0
 }
 
+func ghaExprsMatchPath(text string, match func(string) bool) bool {
+	if !strings.Contains(text, "${{") {
+		return false
+	}
+	for _, span := range extractGHAExpressions(text) {
+		toks, _ := tokenizeGHAExpr(span.inner)
+		if matchingGHAContextPathTokens(toks, match) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func stepChecksOutPRHead(step *yaml.Node) (bool, int) {
 	if uses := yamlMappingValue(step, "uses"); uses != nil && uses.Kind == yaml.ScalarNode && isCheckoutActionRef(uses.Value) {
 		with := yamlMappingValue(step, "with")
-		if refNode := yamlMappingValue(with, "ref"); refNode != nil && reGHAPRCheckoutRef.MatchString(yamlScalarText(refNode)) {
-			return true, refNode.Line
+		if refNode := yamlMappingValue(with, "ref"); refNode != nil {
+			refText := yamlScalarText(refNode)
+			if strings.Contains(strings.ToLower(refText), "refs/pull/") || ghaExprsMatchPath(refText, func(p string) bool {
+				return p == "github.event.pull_request.head.sha" || p == "github.event.pull_request.head.ref" || p == "github.head_ref"
+			}) {
+				return true, refNode.Line
+			}
 		}
-		if repoNode := yamlMappingValue(with, "repository"); repoNode != nil && reGHAPRHeadRepo.MatchString(yamlScalarText(repoNode)) {
-			return true, repoNode.Line
+		if repoNode := yamlMappingValue(with, "repository"); repoNode != nil {
+			if ghaExprsMatchPath(yamlScalarText(repoNode), func(p string) bool {
+				return p == "github.event.pull_request.head.repo" || strings.HasPrefix(p, "github.event.pull_request.head.repo.")
+			}) {
+				return true, repoNode.Line
+			}
 		}
 	}
 	if runNode := yamlMappingValue(step, "run"); runNode != nil && runNode.Kind == yaml.ScalarNode && reGHAPRShellCheckout.MatchString(runNode.Value) {
@@ -334,8 +389,8 @@ func nodeContainsCustomSecretRef(n *yaml.Node, depth int) bool {
 	}
 	switch n.Kind {
 	case yaml.ScalarNode:
-		for _, m := range reAgentSecretRefExpr.FindAllStringSubmatch(n.Value, -1) {
-			if !strings.EqualFold(m[1], "GITHUB_TOKEN") {
+		for _, name := range extractGHASecretRefs(n.Value) {
+			if name != "github_token" {
 				return true
 			}
 		}

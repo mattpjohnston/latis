@@ -57,6 +57,16 @@ func TestActionsLockVerification(t *testing.T) {
 			wantRules: nil,
 		},
 		{
+			name: "optional_hostname_and_uses_fields_accepted",
+			files: map[string][]byte{
+				wfPath: []byte(wfBody),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    hostname: 'octocorp.ghe.com'\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n    uses:\n      - 'actions/helper@v1'\n"),
+			},
+			wantRules: nil,
+		},
+		{
 			name: "dot_github_actions_lock_never_silences_workflows",
 			files: map[string][]byte{
 				wfPath:                 []byte(wfBody),
@@ -82,13 +92,97 @@ func TestActionsLockVerification(t *testing.T) {
 			wantParse: 1,
 		},
 		{
-			name: "missing_workflows_membership_map_fails_closed",
+			name: "unknown_top_level_key_fails_closed",
 			files: map[string][]byte{
 				wfPath:                           []byte(wfBody),
-				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n"),
+				".github/workflows/actions.lock": []byte(validWorkflowsLock + "extra: true\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 			wantParse: 1,
+		},
+		{
+			name: "missing_workflows_membership_map_fails_closed",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "missing_owner_id_fails_closed",
+			files: map[string][]byte{
+				wfPath: []byte(wfBody),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    repo_id: 75286797\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "missing_repo_id_fails_closed",
+			files: map[string][]byte{
+				wfPath: []byte(wfBody),
+				".github/workflows/actions.lock": []byte(
+					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "string_owner_id_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "owner_id: 5430940", "owner_id: '5430940'", 1)),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "bool_owner_id_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "owner_id: 5430940", "owner_id: true", 1)),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "zero_owner_id_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "owner_id: 5430940", "owner_id: 0", 1)),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "negative_repo_id_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "repo_id: 75286797", "repo_id: -7", 1)),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "disallowed_extra_dependency_property_sha_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(validWorkflowsLock + "    sha: '" + scTestSHA1 + "'\n"),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
+		},
+		{
+			name: "bare_commit_without_sha1_prefix_rejected",
+			files: map[string][]byte{
+				wfPath:                           []byte(wfBody),
+				".github/workflows/actions.lock": []byte(strings.Replace(validWorkflowsLock, "sha1-"+scTestSHA1, scTestSHA1, 1)),
+			},
+			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 		},
 		{
 			name: "conflicting_case_variant_dependency_entries_rejected",
@@ -96,21 +190,11 @@ func TestActionsLockVerification(t *testing.T) {
 				wfPath: []byte(wfBody),
 				".github/workflows/actions.lock": []byte(
 					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
-						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n" +
-						"  'Actions/Checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA2 + "'\n"),
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'Actions/Checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA2 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 			wantParse: 1,
-		},
-		{
-			name: "conflicting_commit_and_sha_fields_rejected",
-			files: map[string][]byte{
-				wfPath: []byte(wfBody),
-				".github/workflows/actions.lock": []byte(
-					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
-						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    sha: '" + scTestSHA2 + "'\n"),
-			},
-			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 		},
 		{
 			name: "empty_lockfile_never_silences_unpinned_action",
@@ -124,7 +208,7 @@ func TestActionsLockVerification(t *testing.T) {
 			name: "mismatched_version_still_emits_sc001",
 			files: map[string][]byte{
 				wfPath:                           []byte(wfBody),
-				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v3'\ndependencies:\n  'actions/checkout@v3':\n    ref: 'v3'\n    commit: 'sha1-" + scTestSHA1 + "'\n"),
+				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v3'\ndependencies:\n  'actions/checkout@v3':\n    ref: 'v3'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 		},
@@ -132,7 +216,7 @@ func TestActionsLockVerification(t *testing.T) {
 			name: "mismatched_internal_ref_field_rejected",
 			files: map[string][]byte{
 				wfPath:                           []byte(wfBody),
-				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v3'\n    commit: 'sha1-" + scTestSHA1 + "'\n"),
+				".github/workflows/actions.lock": []byte("version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v3'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 		},
@@ -142,8 +226,8 @@ func TestActionsLockVerification(t *testing.T) {
 				wfPath: []byte("on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - uses: actions/setup-go@v5\n"),
 				".github/workflows/actions.lock": []byte(
 					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\n    - 'actions/setup-go@v5'\ndependencies:\n" +
-						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + strings.ToUpper(scTestSHA1) + "'\n" +
-						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: 'sha1-0123456'\n"),
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + strings.ToUpper(scTestSHA1) + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'actions/setup-go@v5':\n    ref: 'v5'\n    commit: 'sha1-0123456'\n    owner_id: 5430940\n    repo_id: 75286798\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction, policy.RuleSupplyChainUnpinnedAction},
 		},
@@ -170,8 +254,8 @@ func TestActionsLockVerification(t *testing.T) {
 				wfPath: []byte(wfBody),
 				".github/workflows/actions.lock": []byte(
 					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n" +
-						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n" +
-						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA2 + "'\n"),
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n" +
+						"  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA2 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
 			wantParse: 1,
@@ -182,9 +266,10 @@ func TestActionsLockVerification(t *testing.T) {
 				wfPath: []byte("on: push\npermissions: {contents: read}\njobs:\n  call:\n    uses: org/repo/.github/workflows/reusable.yml@v1\n"),
 				".github/workflows/actions.lock": []byte(
 					"version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'org/repo/.github/workflows/reusable.yml@v1'\ndependencies:\n" +
-						"  'org/repo/.github/workflows/reusable.yml@v1':\n    ref: 'v1'\n    commit: 'sha1-" + scTestSHA1 + "'\n"),
+						"  'org/repo/.github/workflows/reusable.yml@v1':\n    ref: 'v1'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n"),
 			},
 			wantRules: []model.RuleID{policy.RuleSupplyChainUnpinnedAction},
+			wantParse: 1,
 		},
 		{
 			name: "gh_aw_actions_lock_json_does_not_silence_workflows",
@@ -291,22 +376,30 @@ func TestActionsLockVerification(t *testing.T) {
 			t.Fatalf("oversized disk actions.lock must not pin workflow: got %v", got)
 		}
 
-		// Cached tree reads actions.lock at most once across multiple workflows for valid, invalid, and absent states.
+		// Cached tree reads actions.lock at most once across workflows, lockfile scan, and remediation checks.
 		for _, state := range []struct {
-			name     string
-			files    map[string][]byte
-			wantRule bool
+			name          string
+			files         map[string][]byte
+			wantRule      bool
+			wantLockError bool
 		}{
-			{name: "absent", files: map[string][]byte{}, wantRule: true},
-			{name: "invalid", files: map[string][]byte{".github/workflows/actions.lock": []byte("version: 'v0.0.1'\n")}, wantRule: true},
-			{name: "oversized", files: map[string][]byte{".github/workflows/actions.lock": oversized}, wantRule: true},
-			{name: "valid", files: map[string][]byte{".github/workflows/actions.lock": []byte(validWorkflowsLock)}, wantRule: false},
+			{name: "absent", files: map[string][]byte{}, wantRule: true, wantLockError: false},
+			{name: "invalid", files: map[string][]byte{".github/workflows/actions.lock": []byte("version: 'v0.0.1'\n")}, wantRule: true, wantLockError: true},
+			{name: "oversized", files: map[string][]byte{".github/workflows/actions.lock": oversized}, wantRule: true, wantLockError: false},
+			{name: "valid", files: map[string][]byte{".github/workflows/actions.lock": []byte(validWorkflowsLock)}, wantRule: false, wantLockError: false},
 		} {
 			t.Run(state.name, func(t *testing.T) {
 				t.Parallel()
 				ct := &countingBoundedTree{MapSSHTree: NewMapSSHTree(state.files)}
 				cached := WrapTreeWithActionsLockCache(ct)
 				pol := policy.Policy{Pack: model.PackSupplyChain}
+				if rawLock, hasLock := state.files[actionsLockPath]; hasLock && len(rawLock) <= MaxFileBytes {
+					var a []model.Asset
+					lockFP, _ := ScanFileBytesWithTree(actionsLockPath, rawLock, pol, &a, cached)
+					if lockFP.HasParseError != state.wantLockError {
+						t.Fatalf("%s: lockFP.HasParseError=%t, want %t", state.name, lockFP.HasParseError, state.wantLockError)
+					}
+				}
 				for _, rel := range []string{wfPath, ".github/workflows/second.yml", ".github/workflows/third.yml"} {
 					var a []model.Asset
 					gotFP, _ := ScanFileBytesWithTree(rel, []byte(wfBody), pol, &a, cached)
@@ -316,6 +409,7 @@ func TestActionsLockVerification(t *testing.T) {
 							t.Fatalf("%s: hasFinding=%t, want %t (%+v)", state.name, has, state.wantRule, gotFP.Findings)
 						}
 					}
+					_ = VerifyFileRemediationWithTrees(rel, []byte(wfBody), []byte(wfBody), []model.RuleID{policy.RuleSupplyChainUnpinnedAction}, pol, cached, cached)
 				}
 				if ct.boundedReads != 1 || ct.unboundedReads != 0 {
 					t.Fatalf("%s: boundedReads=%d unboundedReads=%d, want 1 and 0", state.name, ct.boundedReads, ct.unboundedReads)
@@ -435,6 +529,15 @@ func TestNpxGitHubRemoteExec(t *testing.T) {
 		{"single_quoted_printf_example_ignored", `printf '%s\n' 'bunx github:owner/tool'`, 0},
 		{"inline_comment_after_command_ignored", `echo ok # npx github:owner/tool`, 0},
 		{"quoted_hash_before_real_runner_command", `echo "note # keep" && pnpx github:owner/tool`, 1},
+		{"path_qualified_npx_unpinned", `/usr/local/bin/npx github:owner/tool`, 1},
+		{"path_qualified_env_and_npx_unpinned", `/usr/bin/env FOO=1 /usr/local/bin/npx -y github:owner/tool`, 1},
+		{"path_qualified_sudo_and_pnpx_unpinned", `/usr/bin/sudo -E /opt/bin/pnpx github:owner/tool#main`, 1},
+		{"path_qualified_pnpm_dlx_unpinned", `/usr/local/bin/pnpm dlx github:owner/tool`, 1},
+		{"path_qualified_bun_x_unpinned", `/usr/local/bin/bun x github:owner/tool`, 1},
+		{"path_qualified_npm_install_unpinned", `/usr/local/bin/npm install github:owner/tool`, 1},
+		{"path_qualified_npx_pinned_sha", `/usr/local/bin/npx -y github:owner/tool#` + scTestSHA1, 0},
+		{"path_qualified_quoted_echo_ignored", `echo "/usr/local/bin/npx github:owner/tool"`, 0},
+		{"path_qualified_inline_comment_ignored", `echo ok # /usr/local/bin/npx github:owner/tool`, 0},
 	}
 
 	for _, tc := range cases {
@@ -499,10 +602,17 @@ func TestGitHubTemplateInjection(t *testing.T) {
 			"          echo \"${{ github.event.commits[0]['message'] }}\"\n" +
 			"          echo \"${{ github.event.issue.title != '' && github.event.issue.title }}\"\n" +
 			"          echo \"${{ !github.event.issue.title || github.event.issue.body }}\"\n" +
+			"          echo \"${{ format('a}} {0}', github.event.issue.title) }}\"\n" +
+			"          echo \"${{ format('a''}} {0}', github.event.pull_request.body) }}\"\n" +
+			"          echo \"${{ format('{0} {1}', github.event.pull_request.title == 'release', github.event.comment.body) }}\"\n" +
 			"      - run: >-\n" +
 			"          echo first &&\n" +
 			"          printf '%s\\n'\n" +
-			"          \"${{ github.event.pull_request.title }}\"\n"
+			"          \"${{ github.event.pull_request.title }}\"\n" +
+			"      - run: >-2\n" +
+			"            echo more_indented &&\n" +
+			"          echo \"${{ github.event.issue.title }}\"\n" +
+			"          echo \"${{ github.head_ref }}\"\n"
 		res := evalPackRules(t, model.PackSupplyChain, map[string][]byte{".github/workflows/idx.yml": []byte(wf)})
 		var gotLines []int
 		for _, f := range res.ActiveFindings {
@@ -511,9 +621,44 @@ func TestGitHubTemplateInjection(t *testing.T) {
 			}
 			gotLines = append(gotLines, f.Line)
 		}
-		wantLines := []int{8, 9, 10, 11, 12, 13, 17}
+		wantLines := []int{8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 23, 24}
 		if !slices.Equal(gotLines, wantLines) {
 			t.Fatalf("got lines %v, want %v (findings=%+v)", gotLines, wantLines, res.ActiveFindings)
+		}
+	})
+
+	t.Run("folded_scalar_crlf_blank_lines_and_explicit_indent", func(t *testing.T) {
+		t.Parallel()
+		wf := strings.Join([]string{
+			"on: pull_request",
+			"permissions: {contents: read}",
+			"jobs:",
+			"  check:",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: >-",
+			"          echo before",
+			"",
+			"          echo \"${{ github.event.pull_request.title }}\"",
+			"      - name: explicit-indent-crlf",
+			"        run: >2-",
+			"            echo indented",
+			"",
+			"          echo \"${{ github.event.issue.body }}\"",
+			"          echo \"${{ github.head_ref }}\"",
+			"",
+		}, "\r\n")
+		res := evalPackRules(t, model.PackSupplyChain, map[string][]byte{".github/workflows/crlf.yml": []byte(wf)})
+		var gotLines []int
+		for _, f := range res.ActiveFindings {
+			if f.RuleID != policy.RuleSupplyChainTemplateInjection {
+				t.Fatalf("unexpected rule %s", f.RuleID)
+			}
+			gotLines = append(gotLines, f.Line)
+		}
+		wantLines := []int{10, 15, 16}
+		if !slices.Equal(gotLines, wantLines) {
+			t.Fatalf("CRLF folded lines = %v, want %v (findings=%+v)", gotLines, wantLines, res.ActiveFindings)
 		}
 	})
 
@@ -534,7 +679,11 @@ jobs:
           printf '%s\n' "$PR_TITLE" "$HEAD_REF"
           echo "${{ github.sha }} ${{ github.repository }} ${{ github.event.pull_request.number }}"
           echo "${{ 'github.event.issue.title' }}"
+          echo "${{ 'a}} github.event.issue.title' }}"
           echo "${{ format('field github.head_ref') }}"
+          echo "${{ format('release={0}', github.event.pull_request.title == 'release') }}"
+          echo "${{ format('{0}', contains(github.event.issue.body, 'ready')) }}"
+          echo "${{ toJSON(github.head_ref != 'main') }}"
           echo "${{ github.event.pull_request.title == 'release' }}"
           echo "${{ github.head_ref != 'main' && github.event.issue.body != '' }}"
           echo "${{ !github.event.issue.title }}"
@@ -830,6 +979,77 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo "${{ github.event.pull_request.title == 'release' }}"
+      - run: echo "${{ format('release={0}', github.event.pull_request.title == 'release') }}"
+`,
+			want: 0,
+		},
+		{
+			name: "pull_request_target_bracket_index_checkout_and_secrets_flagged",
+			wf: `on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  checkout_sha:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@` + scTestSHA1 + `
+        with:
+          ref: ${{ github['event']['pull_request']['head']['sha'] }}
+          persist-credentials: false
+  checkout_repo:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@` + scTestSHA1 + `
+        with:
+          repository: ${{ github['event']['pull_request']['head']['repo']['full_name'] }}
+          persist-credentials: false
+  bracket_secret_data:
+    env:
+      DEPLOY_TOKEN: ${{ secrets['DEPLOY_TOKEN'] }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ format('x}} {0}', github.event.pull_request.title) }}"
+  bracket_ai_secret:
+    env:
+      AI_KEY: ${{ secrets['ANTHROPIC_API_KEY'] }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo run
+  compound_secret_expr:
+    env:
+      TOKEN: ${{ secrets.DEPLOY_TOKEN || github.token }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.pull_request.title }}"
+`,
+			want: 5,
+		},
+		{
+			name: "pull_request_target_quoted_literal_checkout_and_secret_strings_clean",
+			wf: `on: pull_request_target
+permissions:
+  contents: read
+env:
+  DEPLOY_TOKEN: ${{ 'secrets.DEPLOY_TOKEN' }}
+jobs:
+  safe_checkout:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@` + scTestSHA1 + `
+        with:
+          ref: ${{ 'github.event.pull_request.head.sha' }}
+          repository: ${{ 'github.event.pull_request.head.repo.full_name' }}
+          persist-credentials: false
+  safe_literal_secret:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.pull_request.title }}"
 `,
 			want: 0,
 		},
@@ -1042,7 +1262,7 @@ jobs:
 			t.Fatalf("mcp-go before: got %v, want %v", got, wantBefore)
 		}
 		wfHardened := strings.Replace(wf, "- uses: actions/checkout@v4\n", "- uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n", 1)
-		lock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\n    - 'golangci/golangci-lint-action@v6'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n  'golangci/golangci-lint-action@v6':\n    ref: 'v6'\n    commit: 'sha1-" + scTestSHA2 + "'\n"
+		lock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\n    - 'golangci/golangci-lint-action@v6'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + scTestSHA1 + "'\n    owner_id: 5430940\n    repo_id: 75286797\n  'golangci/golangci-lint-action@v6':\n    ref: 'v6'\n    commit: 'sha1-" + scTestSHA2 + "'\n    owner_id: 56522460\n    repo_id: 215609172\n"
 		after := evalPackRules(t, model.PackSupplyChain, map[string][]byte{
 			".github/workflows/ci.yml":       []byte(wfHardened),
 			".github/workflows/actions.lock": []byte(lock),

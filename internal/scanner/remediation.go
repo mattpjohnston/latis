@@ -110,7 +110,8 @@ func VerifyFileRemediationWithTrees(
 	}
 
 	var baseLock, headLock *actionsLockIndex
-	if scanPol.IncludesPack(model.PackSupplyChain) && isCIWorkflowPath(rel) {
+	if scanPol.IncludesPack(model.PackSupplyChain) &&
+		((isCIWorkflowPath(rel) && strings.HasPrefix(strings.ToLower(path.Clean(rel)), ".github/")) || IsActionsLockPath(rel)) {
 		baseLock = loadActionsLockFromTree(baseTree)
 		headLock = loadActionsLockFromTree(headTree)
 	}
