@@ -212,10 +212,11 @@ func ExtractDeclarations(relPath string, src []byte) (ParsedFile, error) {
 	}
 	forbiddenMeta = append(forbiddenMeta, scanForbiddenTokens(relPath, tokens, lines)...)
 
-	decls, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
+	decls, imports, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
 	if declErr != nil {
 		return parsed, fmt.Errorf("parse lean declarations in %q: %w", relPath, declErr)
 	}
+	parsed.Imports = imports
 	parsed.Declarations = decls
 	forbiddenMeta = append(forbiddenMeta, topLevelForbidden...)
 	parsed.ForbiddenConstructs = forbiddenMeta
@@ -900,12 +901,28 @@ func isTopLevelCommandStart(tokens []lexToken, idx int) bool {
 	return false
 }
 
-func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []ForbiddenConstruct, error) {
+func isHeaderImportModifier(tokens []lexToken, idx int) bool {
+	for j := idx; j < len(tokens); j++ {
+		t := tokens[j]
+		if t.kind != tokIdent || t.isGuillemet {
+			return false
+		}
+		if t.text == "public" || t.text == "meta" {
+			continue
+		}
+		return t.text == "import"
+	}
+	return false
+}
+
+func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, error) {
 	var decls []Declaration
+	var imports []string
 	var forbidden []ForbiddenConstruct
 	var scopes []scopeFrame
 	parenDepth := 0
 	pendingPrivate := false
+	inHeader := true
 
 	lineSnippet := func(lineNo int) string {
 		if lineNo >= 1 && lineNo <= len(lines) {
@@ -935,11 +952,44 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			continue
 		}
 
+		// Collect Lean 4 module header imports strictly before any non-header command
+		// so trailing `import` tokens inside expressions/bodies can never spoof coverage.
+		if inHeader {
+			if tok.kind == tokIdent && !tok.isGuillemet {
+				if tok.text == "module" {
+					i++
+					continue
+				}
+				if (tok.text == "public" || tok.text == "meta") && isHeaderImportModifier(tokens, i) {
+					i++
+					continue
+				}
+				if tok.text == "import" {
+					importLine := tok.line
+					i++
+					if i < len(tokens) && tokens[i].kind == tokIdent && !tokens[i].isGuillemet && tokens[i].text == "all" {
+						i++
+					}
+					if i >= len(tokens) || tokens[i].kind != tokIdent {
+						return nil, nil, nil, fmt.Errorf("expected module name after import at line %d", importLine)
+					}
+					modName := tokens[i].text
+					if !isSafeLeanQualifiedName(modName) {
+						return nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", modName, tokens[i].line)
+					}
+					imports = append(imports, modName)
+					i++
+					continue
+				}
+			}
+			inHeader = false
+		}
+
 		// Attributes: @[ ... ] (balanced brackets).
 		if tok.kind == tokPunct && tok.text == "@" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
 			nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			for _, ft := range attrForbidden {
 				recordForbidden(ft.line, "@["+ft.text+"]")
@@ -961,7 +1011,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				pendingPrivate = false
 				nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				for _, ft := range attrForbidden {
 					recordForbidden(ft.line, "attribute["+ft.text+"]")
@@ -1029,7 +1079,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				pendingPrivate = false
 				i++
 				if i >= len(tokens) || tokens[i].kind != tokIdent {
-					return nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
+					return nil, nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
 				}
 				rawName := tokens[i].text
 				i++
@@ -1037,7 +1087,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
 				if sigErr != nil {
-					return nil, nil, sigErr
+					return nil, nil, nil, sigErr
 				}
 				decls = append(decls, Declaration{
 					File:                relPath,
@@ -1057,16 +1107,18 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		if isOpenDelim(tok) {
 			parenDepth++
 		} else if isCloseDelim(tok) {
-			return nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+			return nil, nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
 		}
 		i++
 	}
 
 	if parenDepth != 0 {
-		return nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+		return nil, nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
 	}
 
-	return decls, forbidden, nil
+	sort.Strings(imports)
+	imports = slices.Compact(imports)
+	return decls, imports, forbidden, nil
 }
 
 func isForbiddenLeanAttribute(ident string) bool {

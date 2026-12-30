@@ -191,6 +191,62 @@ func TestCLIProofLean(t *testing.T) {
 		driftParsed.Counterexample == nil {
 		t.Fatalf("expected disproven/spec_weakened with counterexample, got %+v", driftParsed)
 	}
+
+	// Full-tree import completeness: unimported Scratch.lean fails closed even under --no-exec.
+	unimportedDir := filepath.Join(tmp, "unimported-lean")
+	writeTestFile(t, unimportedDir, "lakefile.lean", "import Lake\nopen Lake DSL\npackage demo\nlean_lib Root\n")
+	writeTestFile(t, unimportedDir, "Root.lean", "import Mid\ntheorem root_ok : True := trivial\n")
+	writeTestFile(t, unimportedDir, "Mid.lean", "theorem mid_ok : True := trivial\n")
+	writeTestFile(t, unimportedDir, "Scratch.lean", "theorem orphan_ok : True := trivial\n")
+
+	unimpRes := runLatis(t, tmp, "proof", "lean", unimportedDir, "--no-exec", "--json")
+	assertExitCode(t, unimpRes, 1)
+	var unimpParsed lean4.Result
+	if err := json.Unmarshal([]byte(unimpRes.stdout), &unimpParsed); err != nil {
+		t.Fatalf("unmarshal unimported lean JSON: %v\n%s", err, unimpRes.stdout)
+	}
+	if unimpParsed.Outcome != model.OutcomeFailed || unimpParsed.ReasonCode != model.ReasonCertificateInvalid || len(unimpParsed.UnimportedModules) != 1 || unimpParsed.UnimportedModules[0].File != "Scratch.lean" {
+		t.Fatalf("expected failed/certificate_invalid with Scratch.lean unimported, got %+v", unimpParsed)
+	}
+
+	// Invalid --roots exits 2.
+	assertExitCode(t, runLatis(t, tmp, "proof", "lean", standaloneDir, "--roots", "bad-module", "--no-exec"), 2)
+
+	// --require-witnesses fails closed when missing or premised, and passes static checks when unconditional witness exists.
+	noWitnessRes := runLatis(t, tmp, "proof", "lean", standaloneDir, "--require-witnesses", "--no-exec", "--json")
+	assertExitCode(t, noWitnessRes, 1)
+	var noWitnessParsed lean4.Result
+	if err := json.Unmarshal([]byte(noWitnessRes.stdout), &noWitnessParsed); err != nil {
+		t.Fatalf("unmarshal missing witness JSON: %v\n%s", err, noWitnessRes.stdout)
+	}
+	if noWitnessParsed.Outcome != model.OutcomeFailed || noWitnessParsed.ReasonCode != model.ReasonCertificateInvalid {
+		t.Fatalf("expected failed/certificate_invalid for missing witness, got %+v", noWitnessParsed)
+	}
+
+	premisedDir := filepath.Join(tmp, "premised-witness-lean")
+	writeTestFile(t, premisedDir, "Demo.lean", "theorem witness_premised (h : True) : 1 + 1 = 2 := rfl\n")
+	premisedRes := runLatis(t, tmp, "proof", "lean", premisedDir, "--require-witnesses", "--no-exec", "--json")
+	assertExitCode(t, premisedRes, 1)
+	var premisedParsed lean4.Result
+	if err := json.Unmarshal([]byte(premisedRes.stdout), &premisedParsed); err != nil {
+		t.Fatalf("unmarshal premised witness JSON: %v\n%s", err, premisedRes.stdout)
+	}
+	if premisedParsed.Outcome != model.OutcomeFailed || premisedParsed.ReasonCode != model.ReasonCertificateInvalid {
+		t.Fatalf("expected failed/certificate_invalid for premised witness, got %+v", premisedParsed)
+	}
+
+	witnessDir := filepath.Join(tmp, "good-witness-lean")
+	writeTestFile(t, witnessDir, "Root.lean", "import Leaf\ntheorem witness_sep : ∃ x : Nat, x > 0 ∧ x ≠ 1 := ⟨2, by omega, by omega⟩\n")
+	writeTestFile(t, witnessDir, "Leaf.lean", "theorem leaf_ok (n : Nat) : n + 0 = n := Nat.add_zero n\n")
+	witnessRes := runLatis(t, tmp, "proof", "lean", witnessDir, "--roots", "Root", "--require-witnesses", "--no-exec", "--json")
+	assertExitCode(t, witnessRes, 1)
+	var witnessParsed lean4.Result
+	if err := json.Unmarshal([]byte(witnessRes.stdout), &witnessParsed); err != nil {
+		t.Fatalf("unmarshal valid witness no-exec JSON: %v\n%s", err, witnessRes.stdout)
+	}
+	if witnessParsed.Outcome != model.OutcomeUnknown || witnessParsed.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("expected unknown/exec_disabled when unconditional witness and imports pass under --no-exec, got %+v", witnessParsed)
+	}
 }
 
 func TestCLIProofQuint(t *testing.T) {

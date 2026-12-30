@@ -31,7 +31,7 @@ func printProofUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, `Usage:
   latis proof lrat --cnf <file> --proof <file> [--obligation-id <id>] [--max-steps <n>] [--receipt-obligation <out.json>] [--json]
   latis proof smt-cert --problem <file> --proof <file> [--format auto|alethe|cpc] [--base <ref>] [--head <ref>] [--repo <dir>] [--obligation-id <id>] [--no-exec] [--receipt-obligation <out.json>] [--json]
-  latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]
+  latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--roots <csv>] [--require-witnesses] [--obligation-id <id>] [--no-exec] [--json]
   latis proof quint [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--invariants <csv>] [--max-steps <n>] [--inductive-invariant <name>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof verus [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--entries <csv>] [--obligation-id <id>] [--no-exec] [--json]
   latis proof kani [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--harnesses <csv>] [--obligation-id <id>] [--no-exec] [--json]
@@ -676,13 +676,15 @@ func gitCheckoutMatchesCommit(ctx context.Context, repoRoot, commitSHA string) b
 }
 
 func runProofLean(ctx context.Context, args []string) (int, error) {
-	fs := newFlagSet("proof lean", "latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--obligation-id <id>] [--no-exec] [--json]")
+	fs := newFlagSet("proof lean", "latis proof lean [path] [--base <ref>] [--head <ref>] [--repo <dir>] [--axioms <csv>] [--roots <csv>] [--require-witnesses] [--obligation-id <id>] [--no-exec] [--json]")
 	baseRef := fs.String("base", "", "optional base git ref for theorem-signature anti-drift")
 	headRef := fs.String("head", "", "optional head git ref for theorem-signature anti-drift (default: HEAD when git anti-drift is enabled)")
 	repoDir := fs.String("repo", "", "optional git repository root for theorem-signature anti-drift")
 	axiomsCSV := fs.String("axioms", "", "optional comma-separated approved Lean 4 axioms")
+	rootsCSV := fs.String("roots", "", "optional comma-separated root Lean module names for full-tree import completeness")
+	requireWitnesses := fs.Bool("require-witnesses", false, "require at least one unconditional separating-example witness theorem verified clean of sorry and unapproved axioms")
 	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+lean4.DefaultObligationID+")")
-	noExec := fs.Bool("no-exec", false, "skip lake build and #print axioms (still runs static anti-drift and sorry/admit scan)")
+	noExec := fs.Bool("no-exec", false, "skip lake build and #print axioms (still runs static anti-drift, import completeness, witness, and sorry/admit checks)")
 	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")
 
 	pos, posExplicit, err := parseSingleOptionalPositional(fs, args, "lean")
@@ -703,9 +705,13 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 	}
 
 	axiomsExplicit := false
+	rootsExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "axioms" {
+		switch f.Name {
+		case "axioms":
 			axiomsExplicit = true
+		case "roots":
+			rootsExplicit = true
 		}
 	})
 	var axioms []string
@@ -716,12 +722,27 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 			return 2, axErr
 		}
 	}
+	var roots []string
+	if rootsExplicit {
+		var rootErr error
+		roots, rootErr = parseCommaListStrict("--roots", *rootsCSV)
+		if rootErr != nil {
+			return 2, rootErr
+		}
+		for _, r := range roots {
+			if nameErr := lean4.ValidateModuleName(r); nameErr != nil {
+				return 2, fmt.Errorf("invalid --roots: %w", nameErr)
+			}
+		}
+	}
 
 	opts := lean4.Options{
-		ApprovedAxioms: axioms,
-		NoExec:         *noExec,
-		ObligationID:   strings.TrimSpace(*obligationID),
-		LatisVersion:   version,
+		ApprovedAxioms:   axioms,
+		RootModules:      roots,
+		RequireWitnesses: *requireWitnesses,
+		NoExec:           *noExec,
+		ObligationID:     strings.TrimSpace(*obligationID),
+		LatisVersion:     version,
 	}
 
 	gitMode := *baseRef != "" || *headRef != "" || *repoDir != ""
