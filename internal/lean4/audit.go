@@ -42,16 +42,23 @@ func ValidateModuleName(name string) error {
 	return nil
 }
 
-// activeLakeConfig enforces Lake's own configuration precedence: lakefile.lean
-// takes precedence when both lakefile.lean and lakefile.toml are present.
-func activeLakeConfig(proj loadedProject) lakeProjectConfig {
+func resolveActiveLakeConfig(proj *loadedProject) error {
 	if proj.hasLakefileLean {
-		return proj.lakeLeanConfig
+		cfg, err := parseLakefileLeanConfig("lakefile.lean", proj.rootLakeLeanBytes)
+		if err != nil {
+			return err
+		}
+		proj.lakeConfig = cfg
+		return nil
 	}
 	if proj.hasLakefileTOML {
-		return proj.lakeTOMLConfig
+		cfg, err := parseLakefileTOMLConfigFromStripped("lakefile.toml", proj.rootLakeTOMLStripped)
+		if err != nil {
+			return err
+		}
+		proj.lakeConfig = cfg
 	}
-	return lakeProjectConfig{}
+	return nil
 }
 
 var lakeTopLevelKeywords = map[string]bool{
@@ -261,15 +268,24 @@ func parseLakeLeanClauseFields(relPath string, clause []lexToken, kind string) (
 			}
 			continue
 		}
-		// Match `field := ...` at top level of `where` (depth 0) or inside `{ ... }` (depth 1).
-		if depth > 1 || t.kind != tokIdent || t.isGuillemet {
+		// Match `field := ...` at top level of `where` (depth 0) or inside `{ ... }` (depth 1),
+		// canonicalizing guillemet-quoted field identifiers such as `«roots»`, `«root»`, `«srcDir»`.
+		if depth > 1 || t.kind != tokIdent {
 			continue
 		}
 		if i+1 >= len(clause) || clause[i+1].kind != tokPunct || clause[i+1].text != ":=" {
 			continue
 		}
+		fieldName := t.text
+		if t.isGuillemet {
+			canon, ok := canonicalizeLeanModuleName(t.text)
+			if !ok || strings.ContainsRune(canon, '.') {
+				return "", nil, fmt.Errorf("unsupported guillemet-quoted field %q in %s at line %d", t.text, relPath, t.line)
+			}
+			fieldName = canon
+		}
 		valStart := i + 2
-		switch t.text {
+		switch fieldName {
 		case "srcDir":
 			if valStart >= len(clause) || clause[valStart].kind != tokString || !isLakeLeanFieldBoundary(clause, valStart+1) {
 				return "", nil, fmt.Errorf("unsupported dynamic srcDir expression in %s at line %d", relPath, t.line)
@@ -755,7 +771,7 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 		fileModules: make(map[string]string),
 		moduleFiles: make(map[string]string),
 	}
-	cfg := activeLakeConfig(proj)
+	cfg := proj.lakeConfig
 
 	// Compose effective srcDir = path.Join(pkg.srcDir, target.srcDir) per target.
 	type resolvedTarget struct {
@@ -1077,69 +1093,100 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 
 const (
 	leanWitnessHelpers = `
-private def latisUnwrapExpr : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Expr
-  | 0, e => e
-  | n + 1, .mdata _ inner => latisUnwrapExpr n inner
-  | n + 1, .letE _ _ val body _ => latisUnwrapExpr n (body.instantiate1 val)
-  | _, e => e
-
-private def latisIsVacuousExpr : _root_.Nat → _root_.Lean.Expr → _root_.Bool
-  | 0, _ => true
-  | n + 1, e =>
-    let e := latisUnwrapExpr (n + 1) e
-    if e.isConstOf ` + "`True" + ` || e.isConstOf ` + "`Unit" + ` || e.isConstOf ` + "`PUnit" + ` || e.isForall then
-      true
+private def latisIsVacuousExpr : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Meta.MetaM _root_.Bool
+  | 0, _ => _root_.Pure.pure true
+  | n + 1, e => do
+    let e ← _root_.Lean.Meta.whnf e
+    if e.isConstOf ` + "`True" + ` || e.isConstOf ` + "`Unit" + ` || e.isConstOf ` + "`PUnit" + ` then
+      _root_.Pure.pure true
+    else if e.isForall then
+      match e with
+      | .forallE _ dom body _ =>
+        if !body.hasLooseBVars then
+          let body' ← _root_.Lean.Meta.whnf body
+          if body'.isConstOf ` + "`False" + ` then
+            let dom' ← _root_.Lean.Meta.whnf dom
+            _root_.Pure.pure (dom'.isConstOf ` + "`False" + ` || dom'.isConstOf ` + "`Empty" + ` || dom'.isConstOf ` + "`PEmpty" + `)
+          else
+            _root_.Pure.pure true
+        else
+          _root_.Pure.pure true
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`Eq" + ` 3 then
       match e.getAppArgs.toList with
-      | [_, lhs, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
-      | _ => true
+      | [_, lhs, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`HEq" + ` 4 then
       match e.getAppArgs.toList with
-      | [_, lhs, _, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
-      | _ => true
+      | [_, lhs, _, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`Iff" + ` 2 then
       match e.getAppArgs.toList with
-      | [lhs, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
-      | _ => true
+      | [lhs, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`Or" + ` 2 then
       match e.getAppArgs.toList with
-      | [lhs, rhs] => latisIsVacuousExpr n lhs || latisIsVacuousExpr n rhs
-      | _ => true
+      | [lhs, rhs] => do
+        if (← latisIsVacuousExpr n lhs) then
+          _root_.Pure.pure true
+        else
+          latisIsVacuousExpr n rhs
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`And" + ` 2 then
       match e.getAppArgs.toList with
-      | [lhs, rhs] => latisIsVacuousExpr n lhs || latisIsVacuousExpr n rhs
-      | _ => true
-    else
-      false
-
-private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root_.Bool
-  | 0, _ => false
-  | n + 1, e =>
-    let e := latisUnwrapExpr (n + 1) e
-    if e.isForall then
-      false
-    else if e.isAppOfArity ` + "`And" + ` 2 then
-      match e.getAppArgs.toList with
-      | [lhs, rhs] => !latisIsVacuousExpr n lhs && !latisIsVacuousExpr n rhs
-      | _ => false
+      | [lhs, rhs] => do
+        if (← latisIsVacuousExpr n lhs) then
+          _root_.Pure.pure true
+        else
+          latisIsVacuousExpr n rhs
+      | _ => _root_.Pure.pure true
     else if e.isAppOfArity ` + "`Exists" + ` 2 then
       match e.getAppArgs.toList with
-      | [_, pred] =>
-        match latisUnwrapExpr n pred with
-        | .lam _ _ body _ =>
-          let body := latisUnwrapExpr n body
-          if body.isAppOfArity ` + "`Exists" + ` 2 then
-            latisIsSeparatingWitness n body
+      | [_, pred] => do
+        let pred ← _root_.Lean.Meta.whnf pred
+        _root_.Lean.Meta.lambdaTelescope pred fun xs body => do
+          if xs.isEmpty then
+            _root_.Pure.pure true
           else
-            !body.isForall && !latisIsVacuousExpr n body
-        | _ => false
-      | _ => false
+            latisIsVacuousExpr n body
+      | _ => _root_.Pure.pure true
     else
-      false
+      _root_.Pure.pure false
+
+private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Meta.MetaM _root_.Bool
+  | 0, _ => _root_.Pure.pure false
+  | n + 1, e => do
+    let e ← _root_.Lean.Meta.whnf e
+    if e.isForall then
+      _root_.Pure.pure false
+    else if e.isAppOfArity ` + "`And" + ` 2 then
+      match e.getAppArgs.toList with
+      | [lhs, rhs] => do
+        if (← latisIsVacuousExpr n lhs) then
+          _root_.Pure.pure false
+        else
+          _root_.Pure.pure !(← latisIsVacuousExpr n rhs)
+      | _ => _root_.Pure.pure false
+    else if e.isAppOfArity ` + "`Exists" + ` 2 then
+      match e.getAppArgs.toList with
+      | [_, pred] => do
+        let pred ← _root_.Lean.Meta.whnf pred
+        _root_.Lean.Meta.lambdaTelescope pred fun xs body => do
+          if xs.isEmpty then
+            _root_.Pure.pure false
+          else
+            let body' ← _root_.Lean.Meta.whnf body
+            if body'.isAppOfArity ` + "`Exists" + ` 2 then
+              latisIsSeparatingWitness n body'
+            else
+              _root_.Pure.pure !(← latisIsVacuousExpr n body')
+      | _ => _root_.Pure.pure false
+    else
+      _root_.Pure.pure false
 `
 	leanAuditEvalHeader = `
-#eval show _root_.Lean.CoreM _root_.Unit from do
-  let env ← _root_.Lean.getEnv
+#eval show _root_.Lean.Core.CoreM _root_.Unit from do
+  let env ← _root_.Lean.MonadEnv.getEnv
   let targetMods : _root_.List _root_.Lean.Name := [%s]
   let approved : _root_.List _root_.Lean.Name := [%s]
   let mut foundMods : _root_.List _root_.Lean.Name := []
@@ -1168,15 +1215,16 @@ private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root
               if axioms.isEmpty then
                 _root_.IO.println s!"'{constName}' does not depend on any axioms"
               else
-                let axList := _root_.String.intercalate ", " (axioms.toList.map _root_.toString)
+                let axList := _root_.String.intercalate ", " (axioms.toList.map _root_.ToString.toString)
                 _root_.IO.println s!"'{constName}' depends on axioms: [{axList}]"
 `
 	leanAuditWitnessCollect = `            if !hasUnapproved && !_root_.Lean.isPrivateName constName && !constName.isInternal then
               match info? with
               | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo val) =>
-                if val.levelParams.isEmpty && latisIsSeparatingWitness 32 val.type then
-                  witnesses := constName :: witnesses
-              | _ => pure ()
+                if val.levelParams.isEmpty then
+                  if (← _root_.Lean.Meta.MetaM.run' (latisIsSeparatingWitness 32 val.type)) then
+                    witnesses := constName :: witnesses
+              | _ => _root_.Pure.pure ()
 `
 	leanAuditCheckMods = `  for modName in targetMods do
     if !foundMods.contains modName then

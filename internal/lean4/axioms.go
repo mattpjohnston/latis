@@ -101,42 +101,40 @@ func parseAllDeclAuditOutput(output string) (map[string][]string, auditSummaryMe
 	return parseAxiomLines(output, true)
 }
 
-func parseAuditCompleteLine(body string) (auditSummaryMeta, error) {
+func parseAuditCompleteLine(body string) (modules, declarations int, err error) {
 	rest := strings.TrimSpace(strings.TrimPrefix(body, auditCompleteLineStart))
 	fields := strings.Fields(rest)
-	var meta auditSummaryMeta
 	var gotMods, gotDecls bool
 	for _, field := range fields {
 		k, v, ok := strings.Cut(field, "=")
 		if !ok {
-			return auditSummaryMeta{}, fmt.Errorf("malformed %s field %q", auditCompleteLineStart, field)
+			return 0, 0, fmt.Errorf("malformed %s field %q", auditCompleteLineStart, field)
 		}
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return auditSummaryMeta{}, fmt.Errorf("invalid %s value %q for %q", auditCompleteLineStart, v, k)
+		n, convErr := strconv.Atoi(v)
+		if convErr != nil || n < 0 {
+			return 0, 0, fmt.Errorf("invalid %s value %q for %q", auditCompleteLineStart, v, k)
 		}
 		switch k {
 		case "modules":
 			if gotMods {
-				return auditSummaryMeta{}, fmt.Errorf("duplicate modules field in %s", auditCompleteLineStart)
+				return 0, 0, fmt.Errorf("duplicate modules field in %s", auditCompleteLineStart)
 			}
-			meta.modules = n
+			modules = n
 			gotMods = true
 		case "declarations":
 			if gotDecls {
-				return auditSummaryMeta{}, fmt.Errorf("duplicate declarations field in %s", auditCompleteLineStart)
+				return 0, 0, fmt.Errorf("duplicate declarations field in %s", auditCompleteLineStart)
 			}
-			meta.declarations = n
+			declarations = n
 			gotDecls = true
 		default:
-			return auditSummaryMeta{}, fmt.Errorf("unknown field %q in %s", k, auditCompleteLineStart)
+			return 0, 0, fmt.Errorf("unknown field %q in %s", k, auditCompleteLineStart)
 		}
 	}
 	if !gotMods || !gotDecls {
-		return auditSummaryMeta{}, fmt.Errorf("incomplete %s summary line %q", auditCompleteLineStart, body)
+		return 0, 0, fmt.Errorf("incomplete %s summary line %q", auditCompleteLineStart, body)
 	}
-	meta.hasSummary = true
-	return meta, nil
+	return modules, declarations, nil
 }
 
 func parseAuditWitnessLine(body string) (string, error) {
@@ -194,13 +192,13 @@ func parseAxiomLines(output string, allowAuditMeta bool) (map[string][]string, a
 			continue
 		}
 		if allowAuditMeta && strings.HasPrefix(body, auditCompleteLineStart) {
-			parsedMeta, metaErr := parseAuditCompleteLine(body)
+			mods, decls, metaErr := parseAuditCompleteLine(body)
 			if metaErr != nil {
 				return nil, auditSummaryMeta{}, fmt.Errorf("line %d: %w", i+1, metaErr)
 			}
 			meta.hasSummary = true
-			meta.modules = parsedMeta.modules
-			meta.declarations = parsedMeta.declarations
+			meta.modules = mods
+			meta.declarations = decls
 			continue
 		}
 		if !strings.HasPrefix(body, "'") {
@@ -280,7 +278,7 @@ func parseAxiomLines(output string, allowAuditMeta bool) (map[string][]string, a
 		axioms := make([]string, 0, len(parts))
 		for _, part := range parts {
 			ax := strings.TrimSpace(part)
-			if !isSafeLeanQualifiedName(ax) {
+			if !isSafeLeanAuditDeclName(ax) {
 				return nil, auditSummaryMeta{}, fmt.Errorf("invalid axiom name %q for %q at line %d", ax, thmName, startLine)
 			}
 			axioms = append(axioms, ax)
@@ -687,7 +685,7 @@ func capturedAxiomViolations(stdout string, approved []string) []AxiomViolation 
 		}
 		var axioms []string
 		for _, part := range parts {
-			if ax := strings.TrimSpace(part); isSafeLeanQualifiedName(ax) {
+			if ax := strings.TrimSpace(part); isSafeLeanAuditDeclName(ax) {
 				axioms = append(axioms, ax)
 			}
 		}

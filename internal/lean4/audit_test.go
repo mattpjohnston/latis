@@ -86,7 +86,7 @@ exit 2
 		if err != nil {
 			t.Fatalf("read captured audit script: %v", err)
 		}
-		for _, want := range []string{"import Lean", "import Leaf", "import Mid", "import Root", "_root_.Lean.collectAxioms", "env.header.moduleData"} {
+		for _, want := range []string{"import Lean", "import Leaf", "import Mid", "import Root", "_root_.Lean.Core.CoreM", "_root_.Lean.MonadEnv.getEnv", "_root_.ToString.toString", "_root_.Lean.collectAxioms", "env.header.moduleData"} {
 			if !strings.Contains(string(auditScript), want) {
 				t.Errorf("audit script missing %q:\n%s", want, string(auditScript))
 			}
@@ -343,6 +343,54 @@ fi
 		}
 		if !slices.Equal(quotedRes.RootModules, []string{"Actual"}) {
 			t.Errorf("quoted TOML RootModules = %v, want [Actual]", quotedRes.RootModules)
+		}
+
+		// Guillemet-quoted Lake DSL fields (`«roots»`, `«root»`, `«srcDir»`) are canonicalized and enforced.
+		guilDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.lean": strings.Join([]string{
+				"import Lake",
+				"open Lake DSL",
+				"package demo where",
+				"  «srcDir» := \"src\"",
+				"lean_lib Demo where",
+				"  «roots» := #[`Actual]",
+				"lean_exe cli where",
+				"  «root» := `Main",
+			}, "\n") + "\n",
+			"src/Actual.lean": "theorem actual_ok : True := trivial\n",
+			"src/Main.lean":   "import Actual\ntheorem main_ok : True := actual_ok\n",
+		})
+		guilRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: guilDir, NoExec: true})
+		if guilRes.Outcome != model.OutcomeUnknown || guilRes.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("guillemet Lake fields: got (%q, %q, %q), want (unknown, exec_disabled)", guilRes.Outcome, guilRes.ReasonCode, guilRes.Summary)
+		}
+		if !slices.Equal(guilRes.RootModules, []string{"Actual", "Main"}) {
+			t.Errorf("guillemet Lake fields RootModules = %v, want [Actual Main]", guilRes.RootModules)
+		}
+
+		// Inactive lakefile.toml with `roots = []` must NOT break a valid lakefile.lean project,
+		// while forbidden constructs in inactive lakefile.toml remain rejected.
+		inactiveInvalidTOML := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Alpha\n",
+			"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Beta\"\nroots = []\n",
+			"Alpha.lean":    "theorem alpha_ok : True := trivial\n",
+		})
+		inactiveRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: inactiveInvalidTOML, NoExec: true})
+		if inactiveRes.Outcome != model.OutcomeUnknown || inactiveRes.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("inactive lakefile.toml roots=[]: got (%q, %q, %q), want (unknown, exec_disabled)", inactiveRes.Outcome, inactiveRes.ReasonCode, inactiveRes.Summary)
+		}
+		if !slices.Equal(inactiveRes.RootModules, []string{"Alpha"}) {
+			t.Errorf("inactive lakefile.toml RootModules = %v, want [Alpha]", inactiveRes.RootModules)
+		}
+
+		inactiveMaliciousTOML := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Alpha\n",
+			"lakefile.toml": "name = \"demo\"\nmoreLeanArgs = [\"-Ddebug.skipKernelTC=true\"]\n",
+			"Alpha.lean":    "theorem alpha_ok : True := trivial\n",
+		})
+		malRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: inactiveMaliciousTOML, NoExec: true})
+		if malRes.Outcome != model.OutcomeFailed || malRes.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("inactive malicious lakefile.toml: got (%q, %q, %q), want (failed, certificate_invalid)", malRes.Outcome, malRes.ReasonCode, malRes.Summary)
 		}
 	})
 
@@ -750,6 +798,123 @@ echo "'root_ok' does not depend on any axioms"
 			t.Errorf("expected conflicting_axiom_report, got %+v", confRes.AxiomViolations)
 		}
 	})
+
+	t.Run("Lean 4.37 generated private native_decide axiom populates structured AxiomViolations and cannot be allowlisted", func(t *testing.T) {
+		t.Parallel()
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": "private theorem hidden_native : 1 + 1 = 2 := by native_decide\ntheorem pub_ok : True := trivial\n",
+		})
+		genAx := "_private.Demo.0._aux_Demo_native_decide_1"
+		lakeBin := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'_private.Demo.0.hidden_native' depends on axioms: [`+genAx+`, Lean.ofReduceBool]"
+  echo "'pub_ok' does not depend on any axioms"
+  echo "latis-audit-complete: modules=1 declarations=3"
+  exit 0
+fi
+echo "'pub_ok' does not depend on any axioms"
+`)
+		res := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: projDir,
+			LookPath:   func(string) (string, error) { return lakeBin, nil },
+		})
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("generated private axiom: got (%q, %q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		foundGen := false
+		for _, v := range res.AxiomViolations {
+			if v.Axiom == genAx && v.Kind == "unapproved_axiom" {
+				foundGen = true
+			}
+		}
+		if !foundGen {
+			t.Errorf("expected structured unapproved_axiom for %q, got %+v", genAx, res.AxiomViolations)
+		}
+
+		// Caller-supplied ApprovedAxioms must still reject internal numeric-segment axiom names.
+		allowRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:     projDir,
+			ApprovedAxioms: []string{"propext", genAx},
+			NoExec:         true,
+		})
+		if allowRes.Outcome != model.OutcomeFailed || allowRes.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("allowlisting generated private axiom: got (%q, %q, %q), want (failed, certificate_invalid)", allowRes.Outcome, allowRes.ReasonCode, allowRes.Summary)
+		}
+	})
+
+	t.Run("Lean 4 module files track default-private visibility and public section scopes", func(t *testing.T) {
+		t.Parallel()
+
+		// Case 1: module file with default-private helper + public witness + public section + explicit private inside public section.
+		mixedDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": strings.Join([]string{
+				"module",
+				"theorem hidden_helper : True := trivial",
+				"public theorem witness_sep : ∃ x : Nat, x ≠ 0 ∧ x < 2 := ⟨1, by decide, by decide⟩",
+				"public section PubSec",
+				"  theorem sec_pub : True := trivial",
+				"  private theorem sec_priv : True := trivial",
+				"end PubSec",
+				"theorem after_sec_priv : True := trivial",
+			}, "\n") + "\n",
+		})
+		pubScriptCapture := filepath.Join(t.TempDir(), "public.lean")
+		mixedLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'_private.Demo.0.hidden_helper' does not depend on any axioms"
+  echo "'_private.Demo.0.sec_priv' does not depend on any axioms"
+  echo "'_private.Demo.0.after_sec_priv' does not depend on any axioms"
+  echo "'witness_sep' does not depend on any axioms"
+  echo "'sec_pub' does not depend on any axioms"
+  echo "latis-audit-witness: 'witness_sep'"
+  echo "latis-audit-complete: modules=1 declarations=5"
+  exit 0
+fi
+printf "%s\n" "$stdin_data" > "`+pubScriptCapture+`"
+echo "'witness_sep' does not depend on any axioms"
+echo "'sec_pub' does not depend on any axioms"
+`)
+		mixedRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:       mixedDir,
+			RequireWitnesses: true,
+			LookPath:         func(string) (string, error) { return mixedLake, nil },
+		})
+		if mixedRes.Outcome != model.OutcomeProven || mixedRes.TheoremsChecked != 5 || !slices.Equal(mixedRes.WitnessesVerified, []string{"witness_sep"}) {
+			t.Fatalf("module mixed visibility: got (%q, %q, theorems=%d, witnesses=%v, %q), want proven with 5 theorems and [witness_sep]",
+				mixedRes.Outcome, mixedRes.ReasonCode, mixedRes.TheoremsChecked, mixedRes.WitnessesVerified, mixedRes.Summary)
+		}
+		pubStdin, err := os.ReadFile(pubScriptCapture)
+		if err != nil {
+			t.Fatalf("read public stdin: %v", err)
+		}
+		wantPub := "import Demo\n#print axioms sec_pub\n#print axioms witness_sep\n"
+		if string(pubStdin) != wantPub {
+			t.Errorf("#print axioms script = %q, want %q (default-private theorems must not be queried via #print axioms)", string(pubStdin), wantPub)
+		}
+
+		// Case 2: module file with ONLY default-private declarations fails closed as unknown/no_public_theorems.
+		privOnlyDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": "module\ntheorem default_priv : True := trivial\n",
+		})
+		privOnlyLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+cat >/dev/null
+echo "'_private.Demo.0.default_priv' does not depend on any axioms"
+echo "latis-audit-complete: modules=1 declarations=1"
+`)
+		privOnlyRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: privOnlyDir,
+			LookPath:   func(string) (string, error) { return privOnlyLake, nil },
+		})
+		if privOnlyRes.Outcome != model.OutcomeUnknown || privOnlyRes.ReasonCode != model.ReasonIncompleteInputs {
+			t.Fatalf("module default-private-only: got (%q, %q, %q), want (unknown, incomplete_inputs)",
+				privOnlyRes.Outcome, privOnlyRes.ReasonCode, privOnlyRes.Summary)
+		}
+	})
 }
 
 func TestRequireWitnessesFlag(t *testing.T) {
@@ -788,16 +953,20 @@ echo "'witness_sep' does not depend on any axioms"
 		if !slices.Contains(res.Obligation.Assumptions, "lean-require-witnesses:true") {
 			t.Errorf("missing lean-require-witnesses:true assumption in %v", res.Obligation.Assumptions)
 		}
-		// Verify the generated Lean audit script checks elaborated Expr/ConstantInfo for
-		// forallE, letE, Eq reflexivity, Or True, And, Exists, and public visibility.
+		// Verify the generated Lean audit script checks elaborated MetaM/Expr/ConstantInfo for
+		// whnf, isDefEq, lambdaTelescope, forallE, Eq/HEq/Iff, Or/And/Exists, and public visibility.
 		script, err := os.ReadFile(auditCapture)
 		if err != nil {
 			t.Fatalf("read audit script: %v", err)
 		}
 		for _, want := range []string{
-			"latisUnwrapExpr",
-			".letE",
-			"e.isForall",
+			"_root_.Lean.Core.CoreM",
+			"_root_.Lean.MonadEnv.getEnv",
+			"_root_.ToString.toString",
+			"_root_.Lean.Meta.MetaM.run'",
+			"_root_.Lean.Meta.whnf",
+			"_root_.Lean.Meta.isDefEq",
+			"_root_.Lean.Meta.lambdaTelescope",
 			"latisIsVacuousExpr",
 			"isAppOfArity `Eq 3",
 			"isAppOfArity `Or 2",
@@ -811,6 +980,52 @@ echo "'witness_sep' does not depend on any axioms"
 			if !strings.Contains(string(script), want) {
 				t.Errorf("witness audit script missing %q:\n%s", want, string(script))
 			}
+		}
+	})
+
+	t.Run("injected undeclared theorem and witness in fake output fail closed", func(t *testing.T) {
+		t.Parallel()
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": "theorem pub : 1 = 1 := rfl\n",
+		})
+		// Case 1: Both #print axioms and audit inject undeclared 'other' + latis-audit-witness: 'other'.
+		injectBoth := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'pub' does not depend on any axioms"
+echo "'other' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-witness: 'other'"
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
+`)
+		res1 := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:       projDir,
+			RequireWitnesses: true,
+			LookPath:         func(string) (string, error) { return injectBoth, nil },
+		})
+		if res1.Outcome != model.OutcomeFailed || res1.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("injected undeclared #print axioms + witness: got (%q, %q, %q), want (failed, certificate_invalid)", res1.Outcome, res1.ReasonCode, res1.Summary)
+		}
+
+		// Case 2: Only audit sweep injects 'other' + latis-audit-witness: 'other'.
+		injectAuditOnly := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'pub' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'other' does not depend on any axioms"
+  echo "latis-audit-witness: 'other'"
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
+`)
+		res2 := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:       projDir,
+			RequireWitnesses: true,
+			LookPath:         func(string) (string, error) { return injectAuditOnly, nil },
+		})
+		if res2.Outcome != model.OutcomeFailed || res2.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("injected audit-only witness: got (%q, %q, %q), want (failed, certificate_invalid)", res2.Outcome, res2.ReasonCode, res2.Summary)
 		}
 	})
 

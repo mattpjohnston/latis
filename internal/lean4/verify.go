@@ -42,16 +42,17 @@ type loadedFileDigest struct {
 }
 
 type loadedProject struct {
-	files           []loadedLeanFile
-	lakefiles       []loadedFileDigest
-	hasLakefileLean bool
-	lakeLeanConfig  lakeProjectConfig
-	hasLakefileTOML bool
-	lakeTOMLConfig  lakeProjectConfig
-	decls           []Declaration
-	sorries         []SorryMatch
-	forbiddenMeta   []ForbiddenConstruct
-	toolchain       string
+	files                []loadedLeanFile
+	lakefiles            []loadedFileDigest
+	hasLakefileLean      bool
+	rootLakeLeanBytes    []byte
+	hasLakefileTOML      bool
+	rootLakeTOMLStripped string
+	lakeConfig           lakeProjectConfig
+	decls                []Declaration
+	sorries              []SorryMatch
+	forbiddenMeta        []ForbiddenConstruct
+	toolchain            string
 }
 
 // VerifyProject runs the Lean 4 theorem-signature anti-drift gate, static sorry/admit
@@ -524,13 +525,18 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 
 	// Step G2: Verify `#print axioms` for every declared public theorem/lemma via `lake env lean --stdin`.
-	script, publicCount, scriptErr := buildAxiomCheckScript(headProj.decls, modAudit.fileModules)
+	script, publicTheorems, scriptErr := buildAxiomCheckScript(headProj.decls, modAudit.fileModules)
 	if scriptErr != nil {
 		return finalize(
 			model.OutcomeFailed, model.ReasonCertificateInvalid,
 			fmt.Sprintf("build #print axioms script: %v", scriptErr),
 			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
 		)
+	}
+	publicCount := len(publicTheorems)
+	declaredPublicSet := make(map[string]bool, publicCount)
+	for _, name := range publicTheorems {
+		declaredPublicSet[name] = true
 	}
 
 	parsedAxioms := map[string][]string{}
@@ -545,6 +551,20 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			return finalize(
 				model.OutcomeFailed, model.ReasonCertificateInvalid,
 				fmt.Sprintf("parse #print axioms output: %v", parseErr),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		unexpected := make([]string, 0)
+		for name := range parsedAxioms {
+			if !declaredPublicSet[name] {
+				unexpected = append(unexpected, name)
+			}
+		}
+		if len(unexpected) > 0 {
+			sort.Strings(unexpected)
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("#print axioms output reported unexpected undeclared theorem(s): %s", strings.Join(unexpected, ", ")),
 				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
 			)
 		}
@@ -574,6 +594,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	if opts.RequireWitnesses {
 		for _, w := range auditMeta.witnesses {
+			if !declaredPublicSet[w] {
+				continue
+			}
 			if _, inPub := parsedAxioms[w]; !inPub {
 				continue
 			}
@@ -757,8 +780,7 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			if isSym {
 				return loadedProject{}, fmt.Errorf("lakefile %q must not be a symlink", localRel)
 			}
-			isRootTOML := path.Clean(localRel) == "lakefile.toml"
-			lakeForbidden, cfg, lakeErr := inspectLakefileTOML(localRel, data, isRootTOML)
+			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(localRel, data)
 			if lakeErr != nil {
 				return loadedProject{}, lakeErr
 			}
@@ -767,9 +789,9 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 				digest:  receipt.SHA256Digest(data),
 			})
 			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if isRootTOML {
+			if path.Clean(localRel) == "lakefile.toml" {
 				proj.hasLakefileTOML = true
-				proj.lakeTOMLConfig = cfg
+				proj.rootLakeTOMLStripped = strippedTOML
 			}
 			continue
 		}
@@ -805,16 +827,17 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			}
 			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
 			if path.Clean(localRel) == "lakefile.lean" {
-				cfg, cfgErr := parseLakefileLeanConfig(localRel, data)
-				if cfgErr != nil {
-					return loadedProject{}, cfgErr
-				}
 				proj.hasLakefileLean = true
-				proj.lakeLeanConfig = cfg
+				proj.rootLakeLeanBytes = data
 			}
 		}
 	}
 
+	if readToolchain {
+		if cfgErr := resolveActiveLakeConfig(&proj); cfgErr != nil {
+			return loadedProject{}, cfgErr
+		}
+	}
 	return proj, nil
 }
 
@@ -866,6 +889,9 @@ func loadProjectFromDir(projectDir string) (loadedProject, error) {
 
 	if walkErr := walkConfinedLeanRoot(root, "", &proj); walkErr != nil {
 		return loadedProject{}, walkErr
+	}
+	if cfgErr := resolveActiveLakeConfig(&proj); cfgErr != nil {
+		return loadedProject{}, cfgErr
 	}
 	return proj, nil
 }
@@ -919,8 +945,7 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			if readErr != nil {
 				return fmt.Errorf("read %q: %w", rel, readErr)
 			}
-			isRootTOML := path.Clean(rel) == "lakefile.toml"
-			lakeForbidden, cfg, lakeErr := inspectLakefileTOML(rel, data, isRootTOML)
+			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(rel, data)
 			if lakeErr != nil {
 				return lakeErr
 			}
@@ -929,9 +954,9 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 				digest:  receipt.SHA256Digest(data),
 			})
 			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if isRootTOML {
+			if path.Clean(rel) == "lakefile.toml" {
 				proj.hasLakefileTOML = true
-				proj.lakeTOMLConfig = cfg
+				proj.rootLakeTOMLStripped = strippedTOML
 			}
 			continue
 		}
@@ -964,12 +989,8 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			}
 			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
 			if path.Clean(rel) == "lakefile.lean" {
-				cfg, cfgErr := parseLakefileLeanConfig(rel, data)
-				if cfgErr != nil {
-					return cfgErr
-				}
 				proj.hasLakefileLean = true
-				proj.lakeLeanConfig = cfg
+				proj.rootLakeLeanBytes = data
 			}
 		}
 	}
@@ -1037,7 +1058,7 @@ func parseToolchainBytes(data []byte) (string, error) {
 	return trimmed, nil
 }
 
-func buildAxiomCheckScript(decls []Declaration, fileModules map[string]string) (script string, publicCount int, err error) {
+func buildAxiomCheckScript(decls []Declaration, fileModules map[string]string) (script string, publicTheorems []string, err error) {
 	var modules []string
 	var theorems []string
 	seenMod := make(map[string]bool)
@@ -1051,14 +1072,14 @@ func buildAxiomCheckScript(decls []Declaration, fileModules map[string]string) (
 			continue
 		}
 		if !isSafeLeanQualifiedName(d.FullName) {
-			return "", 0, fmt.Errorf("unsafe theorem name %q for #print axioms", d.FullName)
+			return "", nil, fmt.Errorf("unsafe theorem name %q for #print axioms", d.FullName)
 		}
 		modName := fileModules[d.File]
 		if modName == "" {
 			var modErr error
 			modName, modErr = moduleNameFromRelPath(d.File)
 			if modErr != nil {
-				return "", 0, fmt.Errorf("derive module name for %q: %w", d.File, modErr)
+				return "", nil, fmt.Errorf("derive module name for %q: %w", d.File, modErr)
 			}
 		}
 		if !seenMod[modName] {
@@ -1081,7 +1102,7 @@ func buildAxiomCheckScript(decls []Declaration, fileModules map[string]string) (
 	for _, thm := range theorems {
 		fmt.Fprintf(&b, "#print axioms %s\n", thm)
 	}
-	return b.String(), len(theorems), nil
+	return b.String(), theorems, nil
 }
 
 func moduleNameFromRelPath(relPath string) (string, error) {
