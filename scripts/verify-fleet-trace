@@ -22,7 +22,7 @@ trap 'rm -rf "$work"' EXIT
 trace="$work/trace.ndjson"
 LATIS_FLEET_TRACE_QUINT="$quint_replay" LATIS_FLEET_TRACE_IN="$input" LATIS_FLEET_TRACE_OUT="$trace" \
   go test -tags="${BUILD_TAGS:-}" -count=1 -v -run '^TestFleetConcurrencyTrace$' ./internal/fleet
-steps=$(wc -l < "$trace")
+steps=$(wc -l < "$trace" | tr -d '[:space:]')
 if [[ $quint_replay == false ]]; then
   exit 0
 fi

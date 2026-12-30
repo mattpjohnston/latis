@@ -42,26 +42,32 @@ func (s traceState) quintFields() map[string]string {
 // actions themselves. Check choice membership even for rejected requests.
 func (r traceRequest) quintAction() (choice, action string) {
 	c := r.Cost
+	task := fmt.Sprintf("%q.in(TASKS)", r.Task)
+	taskAndOwner := task + fmt.Sprintf(" and %q.in(WORKERS)", r.Owner)
 	cost := fmt.Sprintf("{repos:%d,steps:%d,prs:%d}.in(costs)", c.Repos, c.Steps, c.PRs)
 	ttl := fmt.Sprintf("%d == DEFAULT_TTL", r.TTL)
 	token := fmt.Sprintf("%d.in(tokenChoices)", r.Token)
 	switch r.Action {
 	case "claim":
-		return ttl + " and " + cost, fmt.Sprintf("claim(%q,%q,%d,%d,%d,%d)", r.Task, r.Owner, r.TTL, c.Repos, c.Steps, c.PRs)
+		return taskAndOwner + " and " + ttl + " and " + cost,
+			fmt.Sprintf("claim(%q,%q,%d,%d,%d,%d)", r.Task, r.Owner, r.TTL, c.Repos, c.Steps, c.PRs)
 	case "renew":
-		return token + " and " + ttl, fmt.Sprintf("renew(%q,%q,%d,%d)", r.Task, r.Owner, r.Token, r.TTL)
+		return taskAndOwner + " and " + token + " and " + ttl,
+			fmt.Sprintf("renew(%q,%q,%d,%d)", r.Task, r.Owner, r.Token, r.TTL)
 	case "release":
-		return token, fmt.Sprintf("release(%q,%q,%d)", r.Task, r.Owner, r.Token)
+		return taskAndOwner + " and " + token, fmt.Sprintf("release(%q,%q,%d)", r.Task, r.Owner, r.Token)
 	case "reconcile":
-		return token + " and " + cost, fmt.Sprintf("reconcile(%q,%q,%d,%d,%d,%d)", r.Task, r.Owner, r.Token, c.Repos, c.Steps, c.PRs)
+		return taskAndOwner + " and " + token + " and " + cost,
+			fmt.Sprintf("reconcile(%q,%q,%d,%d,%d,%d)", r.Task, r.Owner, r.Token, c.Repos, c.Steps, c.PRs)
 	case "crash_recover":
-		return fmt.Sprintf("%q.in(TASKS)", r.Task), fmt.Sprintf("crashAndRecover(%q)", r.Task)
+		return task, fmt.Sprintf("crashAndRecover(%q)", r.Task)
 	case "reap":
-		return fmt.Sprintf("%q.in(TASKS)", r.Task), fmt.Sprintf("reap(%q)", r.Task)
+		return task, fmt.Sprintf("reap(%q)", r.Task)
 	case "advance_clock":
 		return "true", "tick"
 	case "observe_rollout":
-		return fmt.Sprintf("%d.in(0.to(clock + 1))", r.ObsTime), fmt.Sprintf("observeDeployment(%q,%d)", r.Task, r.ObsTime)
+		return task + fmt.Sprintf(" and %d.in(0.to(clock + 1))", r.ObsTime),
+			fmt.Sprintf("observeDeployment(%q,%d)", r.Task, r.ObsTime)
 	default:
 		panic("invalid trace action")
 	}
