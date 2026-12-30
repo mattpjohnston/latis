@@ -381,6 +381,11 @@ func TestAgentSecRule002_SecretInConfig(t *testing.T) {
 			content: `{"mcpServers":{"ai":{"url":"https://mcp.example.com","headers":{"Authorization":"Bearer ${MCP_TOKEN}"},"env":{"OPENAI_API_KEY":"${OPENAI_API_KEY}","GITHUB_TOKEN":"$GITHUB_TOKEN","SLACK_TOKEN":"{{secrets.SLACK}}","VAULT_SECRET":"op://dev/mcp/token"}}}}`,
 		},
 		{
+			name:    "generic_password",
+			path:    ".claude/settings.json",
+			content: `{"env":{"DB_PASSWORD":"PASSWORD"}}`,
+		},
+		{
 			name:    "placeholders_and_empty",
 			path:    ".mcp.json",
 			content: `{"mcpServers":{"demo":{"command":"node","env":{"API_KEY":"REPLACE_ME","AUTH_TOKEN":"your-key-here","SECRET_KEY":"example","EMPTY_TOKEN":""}}}}`,
@@ -629,6 +634,11 @@ jobs:
 		path    string
 		content string
 	}{
+		{
+			name:    "nested_prompt_data",
+			path:    ".github/workflows/scripts/prompts.yaml",
+			content: "on: pull_request\npermissions: write-all\njobs: {bot: {steps: [{run: 'claude -p summarize'}]}}",
+		},
 		{
 			name: "safe_pull_request_ci",
 			path: ".github/workflows/ci.yml",
