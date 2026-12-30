@@ -16,80 +16,86 @@ import (
 )
 
 var (
-	scCommit        = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	scDigest        = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
-	scGHAExpr       = regexp.MustCompile(`(?s)\$\{\{(.*?)\}\}`)
-	scUntrustedExpr = regexp.MustCompile(`(?i)\bgithub\.(?:head_ref|event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|head_commit\.message|commits(?:\[[^\]]*\]|\.\*)\.message|discussion\.(?:title|body)))\b`)
-	scNpxRun        = regexp.MustCompile(`\b(?:npx|pnpx|bunx|pnpm\s+dlx|bun\s+x)\s+([^;&|\n]+)`)
-	scGitHubRef     = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s#'"]+)?(?:#[^\s'"]*)?$`)
-	scGitHubPin     = regexp.MustCompile(`#[0-9a-f]{40}$`)
+	scCommit    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	scDigest    = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
+	scGHAExpr   = regexp.MustCompile(`(?s)\$\{\{(.*?)\}\}`)
+	scGitHubRef = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s#'"]+)?(?:#[^\s'"]*)?$`)
+	scGitHubPin = regexp.MustCompile(`#[0-9a-f]{40}$`)
 )
 
-var actionsLockPaths = [...]string{
-	".github/workflows/actions.lock",
-	".github/actions.lock",
-	"actions.lock",
-}
+const (
+	actionsLockPath          = ".github/workflows/actions.lock"
+	actionsLockSchemaVersion = "v0.0.3"
+)
 
-// IsActionsLockPath reports whether rel is a canonical GitHub Actions workflow lockfile path.
+// IsActionsLockPath reports whether rel is GitHub's enforced workflow lockfile path.
 func IsActionsLockPath(rel string) bool {
-	norm := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
-	for _, p := range actionsLockPaths {
-		if norm == p {
-			return true
-		}
-	}
-	return false
+	return path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./")) == actionsLockPath
 }
 
 type actionsLockIndex struct {
-	hasWorkflows bool
-	workflows    map[string]map[string]bool
-	pins         map[string]string
+	workflows  map[string]map[string]bool
+	pins       map[string]string
+	conflicted map[string]bool
 }
 
 func (a *actionsLockIndex) isPinned(workflowPath, actionRef string) bool {
-	if a == nil || a.pins[actionRef] == "" {
+	if a == nil || len(a.pins) == 0 || len(a.workflows) == 0 {
 		return false
 	}
-	if a.hasWorkflows {
-		normWF := path.Clean(strings.TrimPrefix(filepath.ToSlash(workflowPath), "./"))
-		return a.workflows[normWF][actionRef]
+	repo, ver, ok := strings.Cut(actionRef, "@")
+	if !ok {
+		return false
 	}
-	return true
+	if a.conflicted[strings.ToLower(repo)+"@"+ver] || a.pins[actionRef] == "" {
+		return false
+	}
+	normWF := path.Clean(strings.TrimPrefix(filepath.ToSlash(workflowPath), "./"))
+	return a.workflows[normWF][actionRef]
 }
 
 func loadActionsLockFromFiles(files map[string][]byte) *actionsLockIndex {
-	for _, p := range actionsLockPaths {
-		if data, ok := files[p]; ok {
-			idx, _ := parseActionsLock(data)
-			return idx
-		}
-		if data, ok := files["./"+p]; ok {
-			idx, _ := parseActionsLock(data)
+	data, ok := files[actionsLockPath]
+	if !ok {
+		data, ok = files["./"+actionsLockPath]
+	}
+	if ok {
+		if idx, valid := parseActionsLock(data); valid {
 			return idx
 		}
 	}
-	return nil
+	return &actionsLockIndex{}
 }
 
 func loadActionsLockFromTree(tree SSHFileTree) *actionsLockIndex {
 	if tree == nil {
-		return nil
+		return &actionsLockIndex{}
 	}
-	for _, p := range actionsLockPaths {
-		if data, isSymlink, _, err := tree.ReadEntry(p); err == nil {
-			if isSymlink || len(data) > MaxFileBytes {
-				return nil
-			}
-			idx, _ := parseActionsLock(data)
+	if cached, ok := tree.(*cachedActionsLockTree); ok {
+		return cached.cachedActionsLock()
+	}
+	var (
+		data      []byte
+		isSymlink bool
+		err       error
+	)
+	if bounded, ok := tree.(boundedSSHFileTree); ok {
+		data, isSymlink, _, err = bounded.ReadEntryBounded(actionsLockPath, MaxFileBytes)
+	} else {
+		data, isSymlink, _, err = tree.ReadEntry(actionsLockPath)
+	}
+	if err == nil && !isSymlink && len(data) <= MaxFileBytes {
+		if idx, valid := parseActionsLock(data); valid {
 			return idx
 		}
 	}
-	return nil
+	return &actionsLockIndex{}
 }
 
 func parseActionsLock(data []byte) (*actionsLockIndex, bool) {
+	if len(data) > MaxFileBytes {
+		return nil, false
+	}
 	docs, err := parseHardeningStructuredDocs("actions.lock", stripUTF8BOM(data))
 	if err != nil || len(docs) != 1 {
 		return nil, false
@@ -102,95 +108,82 @@ func parseActionsLock(data []byte) (*actionsLockIndex, bool) {
 	if !budget.accepts(root, 0) || yamlNodeHasDuplicateKeys(root) {
 		return nil, false
 	}
+	if strings.TrimSpace(yamlScalarText(yamlMappingValue(root, "version"))) != actionsLockSchemaVersion {
+		return nil, false
+	}
+	wfNode := yamlMappingValue(root, "workflows")
+	depsNode := yamlMappingValue(root, "dependencies")
+	if wfNode == nil || wfNode.Kind != yaml.MappingNode || depsNode == nil || depsNode.Kind != yaml.MappingNode {
+		return nil, false
+	}
 
-	idx := &actionsLockIndex{pins: make(map[string]string)}
-	if wfNode := yamlMappingValue(root, "workflows"); wfNode != nil {
-		idx.hasWorkflows = true
-		idx.workflows = make(map[string]map[string]bool)
-		for _, pair := range agentMappingEntries(wfNode) {
-			if pair[1] == nil || pair[1].Kind != yaml.SequenceNode {
-				continue
+	idx := &actionsLockIndex{
+		workflows:  make(map[string]map[string]bool),
+		pins:       make(map[string]string),
+		conflicted: make(map[string]bool),
+	}
+	for _, pair := range agentMappingEntries(wfNode) {
+		if pair[1] == nil || pair[1].Kind != yaml.SequenceNode {
+			continue
+		}
+		wfPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pair[0].Value)), "./"))
+		refs := make(map[string]bool, len(pair[1].Content))
+		for _, item := range pair[1].Content {
+			if r := strings.TrimSpace(yamlScalarText(resolveYAMLAlias(item))); r != "" {
+				refs[r] = true
 			}
-			wfPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pair[0].Value)), "./"))
-			refs := make(map[string]bool, len(pair[1].Content))
-			for _, item := range pair[1].Content {
-				if r := strings.TrimSpace(yamlScalarText(resolveYAMLAlias(item))); r != "" {
-					refs[r] = true
+		}
+		idx.workflows[wfPath] = refs
+	}
+
+	seenCanon := make(map[string]bool)
+	for _, pair := range agentMappingEntries(depsNode) {
+		key, val := strings.TrimSpace(pair[0].Value), pair[1]
+		repo, ver, ok := strings.Cut(key, "@")
+		if !ok || repo == "" || ver == "" || !strings.Contains(repo, "/") || val == nil || val.Kind != yaml.MappingNode ||
+			strings.HasPrefix(repo, "./") || strings.HasPrefix(repo, "$/") || strings.HasPrefix(repo, "docker://") {
+			continue
+		}
+		canon := strings.ToLower(repo) + "@" + ver
+		if seenCanon[canon] {
+			idx.conflicted[canon] = true
+			delete(idx.pins, key)
+			continue
+		}
+		seenCanon[canon] = true
+
+		refNode := yamlMappingValue(val, "ref")
+		if refNode == nil || strings.TrimSpace(yamlScalarText(refNode)) != ver {
+			continue
+		}
+		badID := false
+		for _, k := range []string{"owner_id", "repo_id"} {
+			if n := yamlMappingValue(val, k); n != nil {
+				if v, parseErr := strconv.ParseInt(strings.TrimSpace(yamlScalarText(n)), 10, 64); parseErr != nil || v <= 0 {
+					badID = true
+					break
 				}
 			}
-			idx.workflows[wfPath] = refs
 		}
-	}
-
-	for _, pair := range agentMappingEntries(yamlMappingValue(root, "dependencies")) {
-		idx.addEntry(strings.TrimSpace(pair[0].Value), pair[1])
-	}
-	for _, pair := range agentMappingEntries(yamlMappingValue(root, "actions")) {
-		key := strings.TrimSpace(pair[0].Value)
-		if strings.Contains(key, "@") {
-			idx.addEntry(key, pair[1])
+		if badID {
 			continue
 		}
-		if !strings.Contains(key, "/") || pair[1] == nil || pair[1].Kind != yaml.SequenceNode {
+		commitNode := yamlMappingValue(val, "commit")
+		if commitNode == nil {
 			continue
 		}
-		for _, item := range pair[1].Content {
-			m := resolveYAMLAlias(item)
-			if m == nil || m.Kind != yaml.MappingNode {
+		resolved := strings.TrimPrefix(strings.TrimSpace(yamlScalarText(commitNode)), "sha1-")
+		if !scCommit.MatchString(resolved) {
+			continue
+		}
+		if shaNode := yamlMappingValue(val, "sha"); shaNode != nil {
+			if alt := strings.TrimPrefix(strings.TrimSpace(yamlScalarText(shaNode)), "sha1-"); alt != resolved {
 				continue
 			}
-			ver := strings.TrimSpace(yamlScalarText(yamlMappingValue(m, "version")))
-			if ver == "" {
-				ver = strings.TrimSpace(yamlScalarText(yamlMappingValue(m, "ref")))
-			}
-			if ver != "" {
-				idx.addEntry(key+"@"+ver, m)
-			}
 		}
+		idx.pins[key] = resolved
 	}
 	return idx, true
-}
-
-func (a *actionsLockIndex) addEntry(key string, val *yaml.Node) {
-	repo, ver, ok := strings.Cut(key, "@")
-	if !ok || repo == "" || ver == "" || !strings.Contains(repo, "/") || val == nil ||
-		strings.HasPrefix(repo, "./") || strings.HasPrefix(repo, "$/") || strings.HasPrefix(repo, "docker://") {
-		return
-	}
-	if val.Kind == yaml.ScalarNode {
-		if s := strings.TrimPrefix(strings.TrimSpace(val.Value), "sha1-"); scCommit.MatchString(s) {
-			a.pins[key] = s
-		}
-		return
-	}
-	if val.Kind != yaml.MappingNode {
-		return
-	}
-	for _, k := range []string{"ref", "version"} {
-		if n := yamlMappingValue(val, k); n != nil && strings.TrimSpace(yamlScalarText(n)) != ver {
-			return
-		}
-	}
-	for _, k := range []string{"owner_id", "repo_id"} {
-		if n := yamlMappingValue(val, k); n != nil {
-			if v, err := strconv.ParseInt(strings.TrimSpace(yamlScalarText(n)), 10, 64); err != nil || v <= 0 {
-				return
-			}
-		}
-	}
-	var resolved string
-	for _, k := range []string{"commit", "sha"} {
-		if n := yamlMappingValue(val, k); n != nil {
-			s := strings.TrimPrefix(strings.TrimSpace(yamlScalarText(n)), "sha1-")
-			if !scCommit.MatchString(s) || (resolved != "" && resolved != s) {
-				return
-			}
-			resolved = s
-		}
-	}
-	if resolved != "" {
-		a.pins[key] = resolved
-	}
 }
 
 type remoteExecLocation struct {
@@ -228,10 +221,6 @@ func isRegistryConfig(base string) bool {
 	return base == ".npmrc" || base == ".pypirc" || base == "pypirc"
 }
 
-func isPreCommitConfig(base string) bool {
-	return base == ".pre-commit-config.yaml" || base == ".pre-commit-config.yml"
-}
-
 func isSupplyDockerfile(base string) bool {
 	return strings.HasPrefix(base, "dockerfile") || strings.HasSuffix(base, ".dockerfile")
 }
@@ -260,7 +249,7 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture, lock *a
 		return
 	}
 	ci := isCIWorkflowPath(file)
-	preCommit := isPreCommitConfig(base)
+	preCommit := base == ".pre-commit-config.yaml" || base == ".pre-commit-config.yml"
 	if !ci && !preCommit && !bytes.Contains(data, []byte("image")) && !bytes.Contains(data, []byte("services")) && !bytes.Contains(data, []byte("kind:")) && !strings.Contains(base, "compose") {
 		return
 	}
@@ -478,8 +467,17 @@ func (s supplyChainScan) github(root *yaml.Node) {
 		jobHasExternalStep := false
 		if steps != nil {
 			for _, rawStep := range steps.Content {
-				step := resolveYAMLAlias(rawStep)
-				if isExternalThirdPartyStep(yamlScalarText(yamlMappingValue(step, "uses"))) {
+				r := strings.TrimSpace(yamlScalarText(yamlMappingValue(resolveYAMLAlias(rawStep), "uses")))
+				if r == "" || strings.HasPrefix(r, "./") || strings.HasPrefix(r, "$/") {
+					continue
+				}
+				if strings.HasPrefix(r, "docker://") {
+					jobHasExternalStep = true
+					break
+				}
+				repo, _, _ := strings.Cut(strings.ToLower(r), "@")
+				owner, _, hasSlash := strings.Cut(repo, "/")
+				if repo == "actions/upload-artifact" || (repo != "actions/checkout" && hasSlash && owner != "actions" && owner != "github") {
 					jobHasExternalStep = true
 					break
 				}
@@ -503,11 +501,22 @@ func (s supplyChainScan) github(root *yaml.Node) {
 				pinned := !self && (scCommit.MatchString(rev) || (!isReusableWorkflow && s.actionsLock.isPinned(s.fp.File, ref)))
 				s.action(key, ref, n.Line, pinned)
 			}
-			if !isReusableWorkflow && isCheckoutActionRef(ref) && !checkoutDisablesPersistCreds(step) &&
-				(jobHasWrite || jobHasExternalStep || yamlScalarText(yamlMappingValue(yamlMappingValue(step, "with"), "token")) != "") {
-				s.emitSeverity(policy.RuleSupplyChainPersistedCredentials, model.SeverityWarning, n.Line, key+":persist-credentials",
-					"actions/checkout persists workflow Git credentials without persist-credentials: false.",
-					"Set with.persist-credentials: false on actions/checkout unless a later step must push commits.")
+			if !isReusableWorkflow && isCheckoutActionRef(ref) {
+				with := yamlMappingValue(step, "with")
+				pc := yamlMappingValue(with, "persist-credentials")
+				disablesPersist := false
+				if pc != nil {
+					if b, ok := yamlPlainBoolScalar(pc); ok {
+						disablesPersist = !b
+					} else {
+						disablesPersist = strings.EqualFold(strings.TrimSpace(yamlScalarText(pc)), "false")
+					}
+				}
+				if !disablesPersist && (jobHasWrite || jobHasExternalStep || yamlScalarText(yamlMappingValue(with, "token")) != "") {
+					s.emitSeverity(policy.RuleSupplyChainPersistedCredentials, model.SeverityWarning, n.Line, key+":persist-credentials",
+						"actions/checkout persists workflow Git credentials without persist-credentials: false.",
+						"Set with.persist-credentials: false on actions/checkout unless a later step must push commits.")
+				}
 			}
 			if !explicit && !restricted && !jobScope.UnscopedAction {
 				s.emit(policy.RuleSupplyChainExcessiveTokenScope, n.Line, id+":implicit", "External CI code runs with unspecified token permissions.", "Declare permissions at workflow or job scope, for example permissions: { contents: read }.")
@@ -522,7 +531,11 @@ func (s supplyChainScan) github(root *yaml.Node) {
 				checkUse(step, false)
 				if runNode := yamlMappingValue(step, "run"); runNode != nil && runNode.Kind == yaml.ScalarNode {
 					key := id + ":" + yamlScalarText(yamlMappingValue(step, "id"))
-					s.templateInjection(key, runNode)
+					for _, hit := range findUntrustedGHAExprs(runNode, s.exempts.lines) {
+						s.emit(policy.RuleSupplyChainTemplateInjection, hit.line, key+":tmpl:"+hit.expr,
+							"Untrusted GitHub Actions expression ("+hit.expr+") is interpolated directly in a run script.",
+							"Bind the expression in a step env: variable and reference the quoted environment variable in run:.")
+					}
 				}
 			}
 		}
@@ -534,112 +547,272 @@ func isCheckoutActionRef(ref string) bool {
 	return repo == "actions/checkout"
 }
 
-func isExternalThirdPartyStep(ref string) bool {
-	r := strings.TrimSpace(ref)
-	if r == "" || strings.HasPrefix(r, "./") || strings.HasPrefix(r, "$/") {
-		return false
-	}
-	if strings.HasPrefix(r, "docker://") {
-		return true
-	}
-	repo, _, _ := strings.Cut(strings.ToLower(r), "@")
-	if repo == "actions/checkout" {
-		return false
-	}
-	if repo == "actions/upload-artifact" {
-		return true
-	}
-	owner, _, ok := strings.Cut(repo, "/")
-	return ok && owner != "actions" && owner != "github"
-}
-
-func checkoutDisablesPersistCreds(step *yaml.Node) bool {
-	with := yamlMappingValue(step, "with")
-	pc := yamlMappingValue(with, "persist-credentials")
-	if pc == nil {
-		return false
-	}
-	if b, ok := yamlPlainBoolScalar(pc); ok {
-		return !b
-	}
-	return strings.EqualFold(strings.TrimSpace(yamlScalarText(pc)), "false")
-}
-
 type untrustedGHAHit struct {
 	line int
 	expr string
 }
 
-func findUntrustedGHAExprs(n *yaml.Node) []untrustedGHAHit {
+type ghaExprTokKind uint8
+
+const (
+	ghaTokIdent ghaExprTokKind = iota
+	ghaTokStr
+	ghaTokNum
+	ghaTokOp
+	ghaTokPunct
+)
+
+type ghaExprTok struct {
+	kind ghaExprTokKind
+	val  string
+}
+
+func findUntrustedGHAExprs(n *yaml.Node, srcLines []string) []untrustedGHAHit {
 	if n == nil || n.Kind != yaml.ScalarNode || !strings.Contains(n.Value, "${{") {
 		return nil
 	}
-	startLine := n.Line
-	if n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+	text, startLine := n.Value, n.Line
+	if n.Style&yaml.LiteralStyle != 0 {
 		startLine++
+	} else if n.Style&yaml.FoldedStyle != 0 {
+		startLine++
+		if n.Line >= 1 && n.Line < len(srcLines) {
+			blockIndent, end := -1, n.Line
+			for i := n.Line; i < len(srcLines); i++ {
+				trimmed := strings.TrimLeft(srcLines[i], " ")
+				if trimmed == "" {
+					end = i + 1
+					continue
+				}
+				indent := len(srcLines[i]) - len(trimmed)
+				if blockIndent < 0 {
+					if indent == 0 {
+						break
+					}
+					blockIndent = indent
+				} else if indent < blockIndent {
+					break
+				}
+				end = i + 1
+			}
+			if blockIndent > 0 && end > n.Line {
+				text = strings.Join(srcLines[n.Line:end], "\n")
+			}
+		}
 	}
 	var hits []untrustedGHAHit
-	for _, m := range scGHAExpr.FindAllStringSubmatchIndex(n.Value, -1) {
-		expr := n.Value[m[2]:m[3]]
-		if isBooleanOnlyGHAExpr(expr) {
-			continue
-		}
-		if untrusted := scUntrustedExpr.FindString(expr); untrusted != "" {
+	for _, m := range scGHAExpr.FindAllStringSubmatchIndex(text, -1) {
+		toks, _ := tokenizeGHAExpr(text[m[2]:m[3]])
+		if norm := untrustedGHAExprPathTokens(toks); norm != "" {
 			hits = append(hits, untrustedGHAHit{
-				line: startLine + strings.Count(n.Value[:m[0]], "\n"),
-				expr: strings.ToLower(untrusted),
+				line: startLine + strings.Count(text[:m[0]], "\n"),
+				expr: norm,
 			})
 		}
 	}
 	return hits
 }
 
-func (s supplyChainScan) templateInjection(key string, n *yaml.Node) {
-	for _, hit := range findUntrustedGHAExprs(n) {
-		s.emit(policy.RuleSupplyChainTemplateInjection, hit.line, key+":tmpl:"+hit.expr,
-			"Untrusted GitHub Actions expression ("+hit.expr+") is interpolated directly in a run script.",
-			"Bind the expression in a step env: variable and reference the quoted environment variable in run:.")
-	}
-}
-
-func isBooleanOnlyGHAExpr(expr string) bool {
-	t := strings.TrimSpace(expr)
-	for strings.HasPrefix(t, "!") {
-		t = strings.TrimSpace(t[1:])
-	}
-	lower := strings.ToLower(t)
-	for _, fn := range []string{"contains(", "startswith(", "endswith("} {
-		if strings.HasPrefix(lower, fn) && strings.HasSuffix(lower, ")") && ghaCallSpansAll(t, len(fn)-1) {
-			return true
+func tokenizeGHAExpr(expr string) ([]ghaExprTok, bool) {
+	var toks []ghaExprTok
+	for i := 0; i < len(expr); {
+		ch := expr[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
 		}
+		if ch == '\'' {
+			i++
+			start := i
+			hasEsc := false
+			closed := false
+			for i < len(expr) {
+				if expr[i] == '\'' {
+					if i+1 < len(expr) && expr[i+1] == '\'' {
+						hasEsc = true
+						i += 2
+						continue
+					}
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return toks, false
+			}
+			val := expr[start:i]
+			if hasEsc {
+				val = strings.ReplaceAll(val, "''", "'")
+			}
+			i++
+			toks = append(toks, ghaExprTok{kind: ghaTokStr, val: val})
+			continue
+		}
+		if i+1 < len(expr) && ((ch == '&' && expr[i+1] == '&') || (ch == '|' && expr[i+1] == '|') ||
+			(expr[i+1] == '=' && strings.IndexByte("=!<>", ch) >= 0)) {
+			toks = append(toks, ghaExprTok{kind: ghaTokOp, val: expr[i : i+2]})
+			i += 2
+			continue
+		}
+		if strings.IndexByte("!<>", ch) >= 0 {
+			toks = append(toks, ghaExprTok{kind: ghaTokOp, val: expr[i : i+1]})
+			i++
+			continue
+		}
+		if strings.IndexByte(".[](),*", ch) >= 0 {
+			toks = append(toks, ghaExprTok{kind: ghaTokPunct, val: expr[i : i+1]})
+			i++
+			continue
+		}
+		if ch >= '0' && ch <= '9' {
+			start := i
+			for i < len(expr) && expr[i] >= '0' && expr[i] <= '9' {
+				i++
+			}
+			toks = append(toks, ghaExprTok{kind: ghaTokNum, val: expr[start:i]})
+			continue
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+			start := i
+			for i < len(expr) && ((expr[i] >= 'a' && expr[i] <= 'z') || (expr[i] >= 'A' && expr[i] <= 'Z') ||
+				(expr[i] >= '0' && expr[i] <= '9') || expr[i] == '_' || expr[i] == '-') {
+				i++
+			}
+			toks = append(toks, ghaExprTok{kind: ghaTokIdent, val: expr[start:i]})
+			continue
+		}
+		return toks, false
 	}
-	return false
+	return toks, true
 }
 
-func ghaCallSpansAll(s string, openIdx int) bool {
-	depth, inSingle := 0, false
-	for i := openIdx; i < len(s); i++ {
-		switch s[i] {
-		case '\'':
-			if inSingle && i+1 < len(s) && s[i+1] == '\'' {
-				i++
-				continue
+func readGHAContextPath(toks []ghaExprTok, start int) (string, int) {
+	if start >= len(toks) || toks[start].kind != ghaTokIdent {
+		return "", start
+	}
+	var sb strings.Builder
+	sb.WriteString(strings.ToLower(toks[start].val))
+	j := start + 1
+	for j < len(toks) {
+		if toks[j].kind == ghaTokPunct && toks[j].val == "." && j+1 < len(toks) && (toks[j+1].kind == ghaTokIdent || (toks[j+1].kind == ghaTokPunct && toks[j+1].val == "*")) {
+			sb.WriteByte('.')
+			sb.WriteString(strings.ToLower(toks[j+1].val))
+			j += 2
+			continue
+		}
+		if toks[j].kind == ghaTokPunct && toks[j].val == "[" && j+2 < len(toks) && toks[j+2].kind == ghaTokPunct && toks[j+2].val == "]" {
+			switch toks[j+1].kind {
+			case ghaTokStr:
+				sb.WriteByte('.')
+				sb.WriteString(strings.ToLower(toks[j+1].val))
+			case ghaTokNum:
+				sb.WriteString(".*")
+			case ghaTokPunct:
+				if toks[j+1].val != "*" {
+					return sb.String(), j
+				}
+				sb.WriteString(".*")
+			default:
+				return sb.String(), j
 			}
-			inSingle = !inSingle
-		case '(':
-			if !inSingle {
+			j += 3
+			continue
+		}
+		break
+	}
+	return sb.String(), j
+}
+
+func findGHATokDepth0(toks []ghaExprTok, opA, opB string) (int, bool) {
+	depth := 0
+	for i, t := range toks {
+		if t.kind == ghaTokPunct {
+			switch t.val {
+			case "(", "[":
 				depth++
-			}
-		case ')':
-			if !inSingle {
+			case ")", "]":
 				depth--
-				if depth == 0 {
-					return i == len(s)-1
+				if depth < 0 {
+					return -1, false
 				}
 			}
+			continue
+		}
+		if depth == 0 && t.kind == ghaTokOp && (t.val == opA || (opB != "" && t.val == opB)) {
+			return i, true
+		}
+	}
+	return -1, depth == 0
+}
+
+func ghaTokGroupSpansAll(toks []ghaExprTok, openIdx int) bool {
+	depth := 0
+	for i := openIdx; i < len(toks); i++ {
+		if toks[i].kind != ghaTokPunct {
+			continue
+		}
+		switch toks[i].val {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				return i == len(toks)-1
+			}
 		}
 	}
 	return false
+}
+
+func untrustedGHAExprPathTokens(toks []ghaExprTok) string {
+	for len(toks) >= 2 && toks[0].kind == ghaTokPunct && toks[0].val == "(" && ghaTokGroupSpansAll(toks, 0) {
+		toks = toks[1 : len(toks)-1]
+	}
+	if len(toks) == 0 {
+		return ""
+	}
+	// Short-circuit logical operators return one of their operands in GitHub Actions,
+	// so each side must be checked independently before checking unary `!` or comparisons.
+	if idx, ok := findGHATokDepth0(toks, "||", "&&"); ok && idx >= 0 {
+		if p := untrustedGHAExprPathTokens(toks[:idx]); p != "" {
+			return p
+		}
+		return untrustedGHAExprPathTokens(toks[idx+1:])
+	}
+	if toks[0].kind == ghaTokOp && toks[0].val == "!" {
+		return ""
+	}
+	for _, pair := range [3][2]string{{"==", "!="}, {"<", "<="}, {">", ">="}} {
+		if idx, ok := findGHATokDepth0(toks, pair[0], pair[1]); ok && idx >= 0 {
+			return ""
+		}
+	}
+	if len(toks) >= 3 && toks[0].kind == ghaTokIdent && toks[1].kind == ghaTokPunct && toks[1].val == "(" && ghaTokGroupSpansAll(toks, 1) {
+		switch strings.ToLower(toks[0].val) {
+		case "contains", "startswith", "endswith", "success", "always", "failure", "cancelled":
+			return ""
+		}
+	}
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != ghaTokIdent || !strings.EqualFold(toks[i].val, "github") {
+			continue
+		}
+		norm, end := readGHAContextPath(toks, i)
+		switch norm {
+		case "github.head_ref",
+			"github.event.issue.title", "github.event.issue.body",
+			"github.event.pull_request.title", "github.event.pull_request.body",
+			"github.event.pull_request.head.ref", "github.event.pull_request.head.label",
+			"github.event.comment.body",
+			"github.event.review.body", "github.event.review_comment.body",
+			"github.event.head_commit.message", "github.event.commits.*.message",
+			"github.event.discussion.title", "github.event.discussion.body":
+			return norm
+		}
+		i = end - 1
+	}
+	return ""
 }
 
 func (s supplyChainScan) gitlab(root *yaml.Node) {
@@ -822,11 +995,45 @@ func (s supplyChainScan) commands(text string, line int) {
 	}
 }
 
+func stripShellExecPrefixes(words []string) []string {
+	for len(words) > 0 {
+		w := words[0]
+		if strings.IndexByte(w, '=') > 0 && w[0] != '-' {
+			words = words[1:]
+			continue
+		}
+		if w == "command" || w == "exec" || w == "nohup" || w == "time" || w == "then" || w == "do" || w == "else" || w == "!" {
+			words = words[1:]
+			continue
+		}
+		if w != "sudo" && w != "env" {
+			return words
+		}
+		words = words[1:]
+		for len(words) > 0 && (strings.HasPrefix(words[0], "-") || (w == "env" && strings.IndexByte(words[0], '=') > 0)) {
+			if words[0] == "--" {
+				words = words[1:]
+				break
+			}
+			if (words[0] == "-u" || words[0] == "-g" || words[0] == "-C" || words[0] == "-S") && len(words) > 1 {
+				words = words[2:]
+				continue
+			}
+			words = words[1:]
+		}
+	}
+	return words
+}
+
 func (s supplyChainScan) command(cmd string, line int) {
 	if strings.HasPrefix(strings.TrimSpace(cmd), "#") {
 		return
 	}
-	s.credentials(cmd, line, false)
+	cleanCmd := stripShellInlineComment(cmd)
+	if cleanCmd == "" {
+		return
+	}
+	s.credentials(cleanCmd, line, false)
 	const remedy = "Download the artifact separately and verify its digest before execution, or pin the dependency to a full commit SHA."
 	emit := func(key, message string) {
 		// Pip can install several packages from one mutable Git revision.
@@ -841,13 +1048,13 @@ func (s supplyChainScan) command(cmd string, line int) {
 			s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, key, message, remedy)
 		}
 	}
-	for _, pipe := range scPipe.FindAllString(cmd, -1) {
+	for _, pipe := range scPipe.FindAllString(cleanCmd, -1) {
 		emit(pipe, "A downloaded script is piped directly to a shell.")
 	}
-	for _, sub := range scShellSub.FindAllString(cmd, -1) {
+	for _, sub := range scShellSub.FindAllString(cleanCmd, -1) {
 		emit(sub, "A shell executes a downloaded script directly.")
 	}
-	for _, install := range scInstall.FindAllStringSubmatch(cmd, -1) {
+	for _, install := range scInstall.FindAllStringSubmatch(cleanCmd, -1) {
 		npm := strings.HasPrefix(install[0], "npm")
 		skipValue := false
 		for arg := range strings.FieldsSeq(install[1]) {
@@ -872,14 +1079,34 @@ func (s supplyChainScan) command(cmd string, line int) {
 			trimmedArg := strings.Trim(arg, `"'`)
 			if url := scRemote.FindString(trimmedArg); url != "" && !scURLPin.MatchString(url) {
 				emit(url, "Remote package install lacks a commit or hash pin.")
-			} else if npm && scGitHubRef.MatchString(trimmedArg) && !scGitHubPin.MatchString(trimmedArg) {
-				emit(trimmedArg, "Remote GitHub package install lacks a commit pin.")
 			}
 		}
 	}
-	for _, run := range scNpxRun.FindAllStringSubmatch(cmd, -1) {
+	for _, seg := range splitShellSegments(cleanCmd) {
+		words := stripShellExecPrefixes(tokenizeShellWords(strings.Trim(seg.text, "() \t")))
+		if len(words) < 2 {
+			continue
+		}
+		var runnerArgs []string
+		isNpmInstall := false
+		switch words[0] {
+		case "npx", "pnpx", "bunx":
+			runnerArgs = words[1:]
+		case "pnpm":
+			if words[1] == "dlx" {
+				runnerArgs = words[2:]
+			}
+		case "bun":
+			if words[1] == "x" {
+				runnerArgs = words[2:]
+			}
+		case "npm":
+			if words[1] == "install" || words[1] == "i" {
+				isNpmInstall, runnerArgs = true, words[2:]
+			}
+		}
 		var expectPkg, skipNext, endFlags bool
-		for _, tok := range tokenizeShellWords(run[1]) {
+		for _, tok := range runnerArgs {
 			if skipNext {
 				skipNext = false
 				continue
@@ -893,20 +1120,27 @@ func (s supplyChainScan) command(cmd string, line int) {
 				case "--":
 					endFlags = true
 				case "-p", "--package":
-					expectPkg = true
+					expectPkg = !isNpmInstall
 				case "-c", "--call":
-					spec = "\x00"
-				case "--registry", "--cache", "--userconfig", "--shell", "--prefix":
+					if !isNpmInstall {
+						spec = "\x00"
+					}
+				case "--registry", "--cache", "--userconfig", "--shell", "--prefix", "--proxy":
 					skipNext = true
 				default:
-					if v, ok := strings.CutPrefix(tok, "--package="); ok {
-						spec = v
-					} else if v, ok := strings.CutPrefix(tok, "-p="); ok {
-						spec = v
+					if !isNpmInstall {
+						if v, ok := strings.CutPrefix(tok, "--package="); ok {
+							spec = v
+						} else if v, ok := strings.CutPrefix(tok, "-p="); ok {
+							spec = v
+						}
 					}
 				}
 			default:
-				spec, endFlags = tok, true
+				spec = tok
+				if !isNpmInstall {
+					endFlags = true
+				}
 			}
 			if spec == "\x00" {
 				break

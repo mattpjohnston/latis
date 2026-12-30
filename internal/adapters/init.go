@@ -401,7 +401,6 @@ var workflowReplacers = map[string]*strings.Replacer{
 // Pin workflow dependencies for the packs that enforce immutable references.
 var supplyChainWorkflowPins = strings.NewReplacer(
 	"actions/checkout@v7", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
-	"        with:\n          fetch-depth: 0\n", "        with:\n          fetch-depth: 0\n          persist-credentials: false\n",
 	"actions/github-script@v7", "actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0",
 	"github/codeql-action/upload-sarif@v4", "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4",
 	"image: alpine:3.22", "image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",

@@ -357,10 +357,10 @@ func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
 	t.Run("actions_lock_tampering_blocks_unchanged_workflow", func(t *testing.T) {
 		t.Parallel()
 		const wf = ".github/workflows/ci.yml"
-		const lock = ".github/actions.lock"
+		const lock = ".github/workflows/actions.lock"
 		workflow := "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
-		goodLock := "version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n"
-		badLock := "version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n"
+		goodLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n"
+		badLock := "version: 'v0.0.3'\nworkflows:\n  '.github/workflows/ci.yml':\n    - 'actions/checkout@v4'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n"
 
 		r := newGitTestRepo(t)
 		r.write(wf, workflow)
@@ -371,6 +371,18 @@ func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
 		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
 		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
 			t.Fatalf("expected 1 LATIS-SC-001 regression on tampered actions.lock, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+
+		// Non-enforced .github/actions.lock must never suppress a newly introduced unpinned action.
+		r2 := newGitTestRepo(t)
+		r2.write(".github/actions.lock", goodLock)
+		r2.write("README.md", "# demo\n")
+		r2.commitAll("base with non-enforced lockfile")
+		r2.write(wf, workflow)
+		r2.commitAll("add unpinned workflow")
+		res2 := evalAndValidate(t, r2.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res2.GateStatus != model.GateFail || len(res2.Regressions) != 1 || !strings.Contains(res2.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
+			t.Fatalf("expected .github/actions.lock not to silence LATIS-SC-001, got %s: %+v", res2.GateStatus, res2.Regressions)
 		}
 	})
 

@@ -320,7 +320,7 @@ var canonicalRules = []model.RuleMeta{
 		Pack:             model.PackSupplyChain,
 		Name:             "CheckoutPersistedCredentials",
 		ShortDescription: "actions/checkout persists workflow Git credentials without persist-credentials: false",
-		FullDescription:  "actions/checkout writes the workflow token to .git/config by default. Set with.persist-credentials: false on workflows with write permissions or external steps unless a later step must push commits.",
+		FullDescription:  "actions/checkout persists the workflow token for subsequent Git commands in the job by default. Set with.persist-credentials: false on workflows with write permissions or external steps unless a later step must authenticate to Git.",
 		DefaultSeverity:  model.SeverityWarning,
 	},
 	{

@@ -108,6 +108,30 @@ func TestSupplyChainCLIGeneratedGitHubGatePassesScan(t *testing.T) {
 	if scan.FilesScanned != 1 || scan.ParseErrors != 0 || len(scan.ActiveFindings) != 0 {
 		t.Fatalf("generated workflow did not scan cleanly: %+v", scan)
 	}
+
+	// Generated GitHub gate workflows for every pack must disable persisted checkout credentials.
+	for _, pack := range []string{"pqc", "hardening", "agent-sec", "supply-chain", "all"} {
+		t.Run("no_persisted_creds_"+pack, func(t *testing.T) {
+			t.Parallel()
+			packRepo := t.TempDir()
+			initRes := runLatis(t, packRepo, "init", "--target", "github-actions", "--pack", pack)
+			assertExitCode(t, initRes, 0)
+			scanRes := runLatis(t, packRepo, "scan", ".", "--pack", "supply-chain")
+			assertExitCode(t, scanRes, 0)
+			var packScan model.ScanResult
+			if err := json.Unmarshal([]byte(scanRes.stdout), &packScan); err != nil {
+				t.Fatalf("parse scan JSON for pack %s: %v", pack, err)
+			}
+			for _, f := range packScan.ActiveFindings {
+				if f.RuleID == policy.RuleSupplyChainPersistedCredentials {
+					t.Fatalf("pack %s generated workflow triggered LATIS-SC-007: %+v", pack, f)
+				}
+			}
+			if (pack == "supply-chain" || pack == "all") && len(packScan.ActiveFindings) != 0 {
+				t.Fatalf("pack %s generated workflow had supply-chain findings: %+v", pack, packScan.ActiveFindings)
+			}
+		})
+	}
 }
 
 func TestSupplyChainCLIPlanDryRunAndVerifyStep(t *testing.T) {

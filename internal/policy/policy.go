@@ -194,7 +194,7 @@ func (p Policy) CanonicalDigest() string {
 
 // AuditScopeKey identifies clean audit records for a policy and its active packs.
 // Default PQC scans keep the bare profile name for backwards compatibility.
-// PackAll uses "+all-v3" to invalidate scans that predate supply-chain rules.
+// Versioned pack labels invalidate clean audit records from earlier rule sets.
 // Extra packs append sorted scope segments. Threshold overrides for hardening
 // append a config digest to scope clean records to the selected thresholds.
 func (p Policy) AuditScopeKey() string {
@@ -218,9 +218,11 @@ func (p Policy) AuditScopeKey() string {
 func auditPackLabel(pack model.PackID) string {
 	switch pack {
 	case model.PackAll:
-		return "all-v3"
+		return "all-v4"
 	case model.PackSupplyChain:
-		return "supply-chain-v1"
+		return "supply-chain-v2"
+	case model.PackAgentSec:
+		return "agent-sec-v2"
 	default:
 		return string(pack)
 	}

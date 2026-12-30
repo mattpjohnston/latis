@@ -81,12 +81,14 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	if _, listErr := headTree.ListPaths(); listErr != nil {
 		return nil, fmt.Errorf("list head git tree %s: %w", headRef, listErr)
 	}
-	var baseTreeForRenamedFPs scanner.SSHFileTree = baseTree
+	baseTreeForScan := scanner.WrapTreeWithActionsLockCache(baseTree)
+	headTreeForScan := scanner.WrapTreeWithActionsLockCache(headTree)
+	baseTreeForRenamedFPs := baseTreeForScan
 	if len(renamedTo) > 0 {
-		baseTreeForRenamedFPs = &renamedBaseSSHTree{
+		baseTreeForRenamedFPs = scanner.WrapTreeWithActionsLockCache(&renamedBaseSSHTree{
 			base:      baseTree,
 			renamedTo: renamedTo,
-		}
+		})
 	}
 
 	resultChanged := changed
@@ -184,13 +186,13 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		if baseExists && !baseIgnored && len(baseBytes) <= scanner.MaxFileBytes {
 			if isRenamedDest {
 				// Scan at oldPath for true base posture and at rel so finding fingerprints match 1:1.
-				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTree)
+				baseP, _ = scanner.ScanFileBytesWithTree(oldPath, baseBytes, pol, &baseAssets, baseTreeForScan)
 				if headExists && !headIgnored {
 					var mappedAssets []model.Asset
 					basePForFPs, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &mappedAssets, baseTreeForRenamedFPs)
 				}
 			} else {
-				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTree)
+				baseP, _ = scanner.ScanFileBytesWithTree(rel, baseBytes, pol, &baseAssets, baseTreeForScan)
 				basePForFPs = baseP
 			}
 			if baseTestSuppressed {
@@ -203,7 +205,7 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 				// production coverage under !pol.FlagTestFiles; treat head posture as empty.
 				headP = model.FilePosture{}
 			} else {
-				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTree)
+				headP, _ = scanner.ScanFileBytesWithTree(rel, headBytes, pol, &headAssets, headTreeForScan)
 				if headTestSuppressed {
 					headP.Hardening = model.HardeningState{}
 				} else if headP.HasParseError {
@@ -546,7 +548,7 @@ func readRegularTreeFile(tree *gitutil.SSHTree, rel string) ([]byte, bool) {
 // head locations while preserving base contents, so ScanFileBytesWithTree produces
 // 1:1 head-path fingerprints for pre-existing findings in co-renamed SSH drop-ins.
 type renamedBaseSSHTree struct {
-	base      scanner.SSHFileTree
+	base      *gitutil.SSHTree
 	renamedTo map[string]string
 	loaded    bool
 	paths     []string
@@ -600,6 +602,18 @@ func (r *renamedBaseSSHTree) ReadEntry(rel string) ([]byte, bool, string, error)
 		return nil, false, "", fmt.Errorf("file %s does not exist in remapped base tree", norm)
 	}
 	return r.base.ReadEntry(src)
+}
+
+func (r *renamedBaseSSHTree) ReadEntryBounded(rel string, maxBytes int64) ([]byte, bool, string, error) {
+	if err := r.load(); err != nil {
+		return nil, false, "", err
+	}
+	norm := strings.TrimPrefix(filepath.ToSlash(rel), "./")
+	src, ok := r.destToSrc[norm]
+	if !ok {
+		return nil, false, "", fmt.Errorf("file %s does not exist in remapped base tree", norm)
+	}
+	return r.base.ReadEntryBounded(src, maxBytes)
 }
 
 func loadBaseRefFeedbackLedger(baseTree *gitutil.SSHTree, baseRef string) (*policy.FeedbackLedger, error) {

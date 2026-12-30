@@ -49,17 +49,17 @@ func TestSupplyChainPolicyScope(t *testing.T) {
 		if !pol.IncludesPack(pack) || pol.IncludesPack(model.PackPQC) {
 			t.Fatalf("policy selected incorrect packs for %q", raw)
 		}
-		if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+supply-chain-v1" {
+		if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+supply-chain-v2" {
 			t.Errorf("supply-chain scope = %q", got)
 		}
 	}
 	pol.Pack = model.PackAgentSec
 	pol.ExtraPacks = []model.PackID{"supply-chain"}
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec+supply-chain-v1" {
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+agent-sec-v2+supply-chain-v2" {
 		t.Errorf("combined scope = %q", got)
 	}
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v3" {
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v4" {
 		t.Errorf("all scope = %q", got)
 	}
 }

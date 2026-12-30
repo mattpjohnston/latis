@@ -118,6 +118,9 @@ func TestInitForPackWorkflowDiffFlags(t *testing.T) {
 				if tc.forbidFlags != "" && strings.Contains(body, tc.forbidFlags) {
 					t.Fatalf("%s unexpectedly contained %q:\n%s", rel, tc.forbidFlags, body)
 				}
+				if strings.HasPrefix(rel, ".github/workflows/") && !strings.Contains(body, "persist-credentials: false") {
+					t.Fatalf("%s missing persist-credentials: false:\n%s", rel, body)
+				}
 			}
 		})
 	}
