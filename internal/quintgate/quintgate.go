@@ -63,6 +63,23 @@ type ParsedFile struct {
 	RelPath      string        `json:"rel_path"`
 	Declarations []Declaration `json:"declarations,omitempty"`
 	Imports      []string      `json:"imports,omitempty"`
+	rawImports   []string
+}
+
+// ModelChange describes a base-vs-head change to a non-requirement Quint declaration
+// (such as init, step, an action, helper def, val, or module instantiation) transitively
+// reachable from the verified roots.
+type ModelChange struct {
+	Kind          string          `json:"kind"`
+	QualifiedName string          `json:"qualified_name"`
+	DeclKind      DeclarationKind `json:"decl_kind,omitempty"`
+	BaseFile      string          `json:"base_file,omitempty"`
+	HeadFile      string          `json:"head_file,omitempty"`
+	BaseDigest    string          `json:"base_digest,omitempty"`
+	HeadDigest    string          `json:"head_digest,omitempty"`
+	BaseSummary   string          `json:"base_summary,omitempty"`
+	HeadSummary   string          `json:"head_summary,omitempty"`
+	Detail        string          `json:"detail"`
 }
 
 // DriftViolation describes a base-vs-head deletion or expression change in a tracked Quint declaration.
@@ -125,6 +142,7 @@ type Result struct {
 	DeclarationsChecked int                     `json:"declarations_checked"`
 	DriftViolations     []DriftViolation        `json:"drift_violations,omitempty"`
 	VacuityViolations   []VacuityViolation      `json:"vacuity_violations,omitempty"`
+	ModelChanges        []ModelChange           `json:"model_changes,omitempty"`
 	Counterexample      *model.Counterexample   `json:"counterexample,omitempty"`
 	BuildOutput         string                  `json:"build_output,omitempty"`
 	ElapsedMS           float64                 `json:"elapsed_ms"`
@@ -155,7 +173,14 @@ func RenderText(res Result) string {
 	if len(res.VacuityViolations) > 0 {
 		headlineParts = append(headlineParts, model.FormatCount(len(res.VacuityViolations), "vacuity violation", "vacuity violations"))
 	}
+	if len(res.ModelChanges) > 0 {
+		headlineParts = append(headlineParts, model.FormatCount(len(res.ModelChanges), "model change", "model changes"))
+	}
 	fmt.Fprintf(&b, "Quint Gate: %s (%s)\n", decision, strings.Join(headlineParts, ", "))
+
+	if len(res.ModelChanges) > 0 {
+		b.WriteString("WARNING: Model changed since base (result covers head model only; owner review required)\n")
+	}
 
 	if res.Summary != "" {
 		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
@@ -184,20 +209,25 @@ func RenderText(res Result) string {
 	}
 	fmt.Fprintf(&b, "Elapsed: %.1f ms\n", res.ElapsedMS)
 
+	writeDiffEntry := func(kind, name, declKind, detail, baseFile, baseSig, headFile, headSig string) {
+		if declKind != "" {
+			fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", model.SanitizeDisplayText(kind), model.SanitizeDisplayText(name), model.SanitizeDisplayText(declKind), model.SanitizeDisplayText(detail))
+		} else {
+			fmt.Fprintf(&b, "- [%s] %s: %s\n", model.SanitizeDisplayText(kind), model.SanitizeDisplayText(name), model.SanitizeDisplayText(detail))
+		}
+		if baseSig != "" {
+			fmt.Fprintf(&b, "  base (%s): %s\n", model.SanitizeDisplayText(baseFile), model.SanitizeDisplayText(baseSig))
+		}
+		if headSig != "" {
+			fmt.Fprintf(&b, "  head (%s): %s\n", model.SanitizeDisplayText(headFile), model.SanitizeDisplayText(headSig))
+		}
+	}
+
 	if len(res.DriftViolations) > 0 {
 		b.WriteString("\nDrift violations:\n")
-		for _, v := range res.DriftViolations {
-			fmt.Fprintf(&b, "- [%s] %s (%s): %s\n",
-				model.SanitizeDisplayText(v.Kind),
-				model.SanitizeDisplayText(v.Name),
-				model.SanitizeDisplayText(string(v.DeclKind)),
-				model.SanitizeDisplayText(v.Detail))
-			if v.BaseSignature != "" {
-				fmt.Fprintf(&b, "  base (%s): %s\n", model.SanitizeDisplayText(v.BaseFile), model.SanitizeDisplayText(v.BaseSignature))
-			}
-			if v.HeadSignature != "" {
-				fmt.Fprintf(&b, "  head (%s): %s\n", model.SanitizeDisplayText(v.HeadFile), model.SanitizeDisplayText(v.HeadSignature))
-			}
+		for i := range res.DriftViolations {
+			v := &res.DriftViolations[i]
+			writeDiffEntry(v.Kind, v.Name, string(v.DeclKind), v.Detail, v.BaseFile, v.BaseSignature, v.HeadFile, v.HeadSignature)
 		}
 	}
 
@@ -217,6 +247,14 @@ func RenderText(res Result) string {
 					model.SanitizeDisplayText(v.Name),
 					model.SanitizeDisplayText(v.Detail))
 			}
+		}
+	}
+
+	if len(res.ModelChanges) > 0 {
+		b.WriteString("\nModel changes:\n")
+		for i := range res.ModelChanges {
+			mc := &res.ModelChanges[i]
+			writeDiffEntry(mc.Kind, mc.QualifiedName, string(mc.DeclKind), mc.Detail, mc.BaseFile, mc.BaseSummary, mc.HeadFile, mc.HeadSummary)
 		}
 	}
 

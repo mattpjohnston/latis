@@ -32,7 +32,9 @@ type ReceiptVerifyOptions struct {
 	RequireSignature     bool
 	Replay               bool
 	AllowExec            bool
+	ApproveModelChanges  bool
 	Now                  func() time.Time
+	LookPath             func(string) (string, error)
 }
 
 type canonicalStepDigestInput struct {
@@ -479,6 +481,26 @@ func compareReplayObligations(want, got []receipt.ObligationEntry) (bool, string
 	return true, ""
 }
 
+func canonicalModelChanges(raw json.RawMessage, checks []CheckResult) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		for i := range checks {
+			if b := bytes.TrimSpace(checks[i].modelChanges); len(b) > 0 {
+				if len(trimmed) == 0 {
+					trimmed = b
+				} else {
+					trimmed = append(append(bytes.TrimSuffix(trimmed, []byte("]")), ','), bytes.TrimPrefix(b, []byte("["))...)
+				}
+			}
+		}
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) {
+		return nil, nil
+	}
+	canon, err := receipt.CanonicalJSON(json.RawMessage(trimmed))
+	return json.RawMessage(canon), err
+}
+
 // BuildReceiptFromVerifyStep constructs, normalizes, and seals a canonical v1 receipt
 // from a VerifyStepReport and its governing policy and evaluation timestamp.
 func BuildReceiptFromVerifyStep(
@@ -623,6 +645,11 @@ func BuildReceiptFromVerifyStep(
 		execAssumptions = append(execAssumptions, "external_smt_files")
 	}
 
+	modelChanges, mcErr := canonicalModelChanges(rep.ModelChanges, rep.Checks)
+	if mcErr != nil {
+		return nil, fmt.Errorf("canonicalize model_changes: %w", mcErr)
+	}
+
 	r := &receipt.Receipt{
 		Schema:                 receipt.SchemaVersion,
 		ProvenanceClass:        model.ProvenanceIndependentlyVerified,
@@ -662,6 +689,7 @@ func BuildReceiptFromVerifyStep(
 		Challenger:   chalEntry,
 		AgentActions: agentActionsEntry,
 		Verdict:      verdict,
+		ModelChanges: modelChanges,
 	}
 
 	if sealErr := receipt.NormalizeAndSeal(r); sealErr != nil {
@@ -905,7 +933,9 @@ func replayReceiptChecks(
 	r *receipt.Receipt,
 	explicitManifest *receipt.RequiredManifest,
 	allowExec bool,
+	approveModelChanges bool,
 	now time.Time,
+	lookPath func(string) (string, error),
 ) (replayStatus receipt.ReplayStatus, detMatched bool, freshnessWarning string, skippedChecks, reasons []string, err error) {
 	pol, polErr := policy.Default(r.Policy)
 	if polErr != nil {
@@ -1034,11 +1064,13 @@ func replayReceiptChecks(
 	}
 
 	replayedChecks, replayedChanged, _ := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
-		noExec:           !allowExec,
-		evalNow:          evalTS,
-		requiredManifest: explicitManifest,
-		proofConfig:      cloneProofConfig(r.ProofConfig),
-		latisVersion:     r.LatisVersion,
+		noExec:              !allowExec,
+		approveModelChanges: approveModelChanges,
+		evalNow:             evalTS,
+		requiredManifest:    explicitManifest,
+		proofConfig:         cloneProofConfig(r.ProofConfig),
+		latisVersion:        r.LatisVersion,
+		lookPath:            lookPath,
 	})
 
 	wantChanged := sortedUniqueStrings(r.ChangedFiles)
@@ -1122,10 +1154,23 @@ func replayReceiptChecks(
 		}
 	}
 
+	wantMC, wantMCErr := canonicalModelChanges(r.ModelChanges, nil)
+	gotMC, gotMCErr := canonicalModelChanges(nil, replayedChecks)
+	modelChangesMatched := wantMCErr == nil && gotMCErr == nil && bytes.Equal(wantMC, gotMC)
+	switch {
+	case wantMCErr != nil:
+		reasons = append(reasons, fmt.Sprintf("canonicalize receipt model_changes: %v", wantMCErr))
+	case gotMCErr != nil:
+		reasons = append(reasons, fmt.Sprintf("collect replay model_changes: %v", gotMCErr))
+	case !modelChangesMatched:
+		reasons = append(reasons, "replay model_changes did not match receipt model_changes")
+	}
+
 	detOK := changedMatched &&
 		detChecksEqual &&
 		!passiveEnvRefuted &&
 		detObligationsEqual &&
+		modelChangesMatched &&
 		(receiptChecksEnv == r.ExecutionContext.HasEnvironmentalChecks) &&
 		(!receiptObsEnv || r.ExecutionContext.HasEnvironmentalChecks) &&
 		(!replayChecksEnv || r.ExecutionContext.HasEnvironmentalChecks)
@@ -1324,7 +1369,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		status := receipt.ScopeComplete
 		var scopeReasons []string
 		checkOne := func(label string, m *receipt.RequiredManifest) {
-			st, rs := receipt.EvaluateScopeCompleteness(r, m)
+			st, rs := receipt.EvaluateScopeCompletenessWithApproval(r, m, opts.ApproveModelChanges)
 			status = worstScopeStatus(status, st)
 			for _, reason := range rs {
 				if label != "" {
@@ -1395,7 +1440,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 			if opts.Replay {
 				var replayReasons []string
 				var replayErr error
-				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now)
+				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, opts.ApproveModelChanges, now, opts.LookPath)
 				if replayErr != nil {
 					return nil, replayErr
 				}
@@ -1426,6 +1471,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 		TrustedProducer:            producer,
 		RequireSignature:           opts.RequireSignature,
 		AllowEnvironmentalSkip:     allowEnvSkip,
+		ApproveModelChanges:        opts.ApproveModelChanges,
 		CurrentHeadSHA:             currentHeadSHA,
 		SkippedChecks:              skippedChecks,
 		SpecDrift:                  specDrift,

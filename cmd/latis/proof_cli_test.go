@@ -1,10 +1,14 @@
 package main_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -886,5 +890,97 @@ func TestCLIProofPolicyDiffAndVerifyStep(t *testing.T) {
 	assertExitCode(t, txtRes, 0)
 	if !strings.Contains(txtRes.stdout, "PROVEN") {
 		t.Fatalf("expected PROVEN in text output:\n%s", txtRes.stdout)
+	}
+}
+
+func TestCLIProofQuintModelChangesDisclosureAndGating(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake quint requires POSIX sh")
+	}
+
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	fakeQuint := filepath.Join(binDir, "quint")
+	fakeScript := "#!/bin/sh\nif [ \"$1\" = \"typecheck\" ]; then\n  echo \"typecheck ok\"\n  exit 0\nfi\nif [ \"$1\" = \"verify\" ]; then\n  echo \"[ok] No violation found\"\n  exit 0\nfi\nexit 2\n"
+	if err := os.WriteFile(fakeQuint, []byte(fakeScript), 0o700); err != nil {
+		t.Fatalf("write fake quint: %v", err)
+	}
+
+	runWithFakeQuint := func(args ...string) cliResult {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), latisBin, args...)
+		cmd.Dir = tmp
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("exec latis %v failed unexpectedly: %v", args, err)
+			}
+			code = exitErr.ExitCode()
+		}
+		return cliResult{exitCode: code, stdout: stdout.String(), stderr: stderr.String()}
+	}
+
+	repo := filepath.Join(tmp, "quint-mc-repo")
+	mustGit := initTestGitRepo(t, repo)
+	baseSpec := "module Spec {\n  var count: int\n  action init = count' = 0\n  action claim = count' = count + 1\n  action tick = count' = count\n  action step = any { claim, tick }\n  val safetyInv = count >= 0\n}\n"
+	guttedSpec := strings.Replace(baseSpec, "action step = any { claim, tick }", "action step = tick", 1)
+	writeTestFile(t, repo, "specs/Spec.qnt", baseSpec)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline spec")
+	mustGit("checkout", "-b", "gutted")
+	writeTestFile(t, repo, "specs/Spec.qnt", guttedSpec)
+	mustGit("add", ".")
+	mustGit("commit", "-m", "gut step")
+	mustGit("checkout", "main")
+
+	// Standalone `latis proof quint` preserves PROVEN exit 0, prints prominent warning banner, and emits model_changes[] + assumption in JSON.
+	txtRes := runWithFakeQuint("proof", "quint", "specs", "--repo", repo, "--base", "main", "--head", "gutted", "--invariants", "safetyInv")
+	assertExitCode(t, txtRes, 0)
+	if !strings.Contains(txtRes.stdout, "Model changed since base (result covers head model only; owner review required)") {
+		t.Fatalf("expected prominent model-changed banner in standalone text output:\n%s", txtRes.stdout)
+	}
+	jsonRes := runWithFakeQuint("proof", "quint", "specs", "--repo", repo, "--base", "main", "--head", "gutted", "--invariants", "safetyInv", "--json")
+	assertExitCode(t, jsonRes, 0)
+	var parsed quintgate.Result
+	if err := json.Unmarshal([]byte(jsonRes.stdout), &parsed); err != nil {
+		t.Fatalf("unmarshal standalone quint JSON: %v\n%s", err, jsonRes.stdout)
+	}
+	if parsed.Outcome != model.OutcomeProven || len(parsed.ModelChanges) == 0 || !slices.Contains(parsed.Obligation.Assumptions, receipt.ModelChangedAssumption) {
+		t.Fatalf("unexpected standalone quint JSON result: %+v", parsed)
+	}
+
+	// `latis verify-step` fails closed (exit 1, verdict review_required) on gutted model without --approve-model-changes.
+	rcptUnapproved := filepath.Join(tmp, "unapproved.receipt.json")
+	vsFail := runWithFakeQuint("verify-step", repo, "--base", "main", "--head", "gutted", "--quint-dir", "specs", "--quint-invariants", "safetyInv", "--receipt", rcptUnapproved)
+	assertExitCode(t, vsFail, 1)
+	if !strings.Contains(vsFail.stdout, `"review_required"`) || !strings.Contains(vsFail.stdout, `"model_changes"`) {
+		t.Fatalf("expected review_required and model_changes in verify-step output:\n%s", vsFail.stdout)
+	}
+
+	// `latis verify-step --approve-model-changes` passes (exit 0), but `latis receipt verify --require-verified` still fails closed without its own --approve-model-changes.
+	rcptApproved := filepath.Join(tmp, "approved.receipt.json")
+	vsApproved := runWithFakeQuint("verify-step", repo, "--base", "main", "--head", "gutted", "--quint-dir", "specs", "--quint-invariants", "safetyInv", "--approve-model-changes", "--receipt", rcptApproved)
+	assertExitCode(t, vsApproved, 0)
+
+	rvReject := runWithFakeQuint("receipt", "verify", rcptApproved, "--repo", repo, "--replay", "--allow-exec", "--require-verified", "--json")
+	assertExitCode(t, rvReject, 1)
+	if !strings.Contains(rvReject.stdout, `"change_accepted": false`) {
+		t.Fatalf("expected change_accepted=false without --approve-model-changes:\n%s", rvReject.stdout)
+	}
+
+	rvAccept := runWithFakeQuint("receipt", "verify", rcptApproved, "--repo", repo, "--replay", "--allow-exec", "--approve-model-changes", "--require-verified", "--json")
+	assertExitCode(t, rvAccept, 0)
+	if !strings.Contains(rvAccept.stdout, `"change_accepted": true`) {
+		t.Fatalf("expected change_accepted=true with --approve-model-changes:\n%s", rvAccept.stdout)
 	}
 }

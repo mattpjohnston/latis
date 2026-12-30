@@ -3191,3 +3191,95 @@ func TestPolicyDiffReceiptBindingAndFailClosedGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
+	t.Parallel()
+
+	sampleMC := json.RawMessage(`[{"base_digest":"sha256:aaaa","base_file":"specs/Spec.qnt","base_summary":"= doStep","decl_kind":"action","detail":"action Spec.step in specs/Spec.qnt changed relative to base","head_digest":"sha256:bbbb","head_file":"specs/Spec.qnt","head_summary":"= tick","kind":"modified","qualified_name":"Spec.step"}]`)
+
+	makeQuintReceipt := func(t *testing.T, mc json.RawMessage, obAssumptions []string) receipt.AcceptanceInput {
+		t.Helper()
+		in := makePassingAcceptanceInput(t)
+		in.Receipt.ProofConfig = &receipt.ProofConfig{QuintDir: "specs"}
+		in.Receipt.ModelChanges = mc
+		in.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              "quint.spec.verify",
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodWorkingDirCommand,
+			Outcome:         model.OutcomeProven,
+			Scope:           "quint-spec/v1",
+			Engine:          receipt.ObligationEngine{Name: "quint"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Assumptions:     obAssumptions,
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceSolverResult, Digest: "sha256:1234"},
+		}}
+		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal: %v", err)
+		}
+		if st, reasons := receipt.VerifyIntegrity(in.Receipt); st != receipt.IntegrityValid {
+			t.Fatalf("VerifyIntegrity failed: %v", reasons)
+		}
+		return in
+	}
+
+	manifest := &receipt.RequiredManifest{
+		Schema:              receipt.ManifestSchemaVersion,
+		RequiredObligations: []string{"quint.spec.verify"},
+	}
+
+	// 1. Clean Quint receipt (no model_changes, no model_changed_since_base assumption) is accepted without approval.
+	clean := makeQuintReceipt(t, nil, []string{"checker:quint", "mode:bounded_model_check"})
+	if st, reasons := receipt.EvaluateScopeCompleteness(clean.Receipt, manifest); st != receipt.ScopeComplete {
+		t.Fatalf("expected clean Quint scope complete, got (%q, %v)", st, reasons)
+	}
+	if got := receipt.EvaluateAcceptance(clean); !got.ChangeAccepted {
+		t.Fatalf("expected clean Quint receipt accepted, got %+v", got)
+	}
+
+	// 2. Receipt carrying model_changes[] fails closed unless explicitly owner-approved, even when signed.
+	withMC := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
+	withMC.TrustedProducer = receipt.ProducerVerified
+	if st, _ := receipt.EvaluateScopeCompleteness(withMC.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet for unapproved model_changes, got %q", st)
+	}
+	if st, reasons := receipt.EvaluateScopeCompletenessWithApproval(withMC.Receipt, manifest, true); st != receipt.ScopeComplete {
+		t.Fatalf("expected ScopeComplete with owner approval, got (%q, %v)", st, reasons)
+	}
+	rejected := receipt.EvaluateAcceptance(withMC)
+	if rejected.ChangeAccepted {
+		t.Fatalf("expected unapproved model_changes receipt rejected, got %+v", rejected)
+	}
+	rendered := receipt.RenderVerifyText(&rejected)
+	if !strings.Contains(rendered, "model_changes") || !strings.Contains(rendered, "--approve-model-changes") {
+		t.Fatalf("expected RenderVerifyText to explain unapproved model_changes and next hint:\n%s", rendered)
+	}
+
+	// 3. Explicit owner approval permits acceptance when verdict and obligations pass.
+	withMC.ApproveModelChanges = true
+	if accepted := receipt.EvaluateAcceptance(withMC); !accepted.ChangeAccepted {
+		t.Fatalf("expected owner-approved model_changes receipt accepted, got %+v", accepted)
+	}
+
+	// 4. Assumption-only model_changed_since_base (even with omitted model_changes) also fails closed.
+	assumpOnly := makeQuintReceipt(t, nil, []string{"checker:quint", receipt.ModelChangedAssumption})
+	if st, _ := receipt.EvaluateScopeCompleteness(assumpOnly.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet for model_changed_since_base assumption, got %q", st)
+	}
+	if got := receipt.EvaluateAcceptance(assumpOnly); got.ChangeAccepted {
+		t.Fatalf("expected assumption-only model_changed_since_base rejected, got %+v", got)
+	}
+
+	// 5. model_changes[] without the obligation assumption also fails closed.
+	mcOnly := makeQuintReceipt(t, sampleMC, []string{"checker:quint"})
+	if got := receipt.EvaluateAcceptance(mcOnly); got.ChangeAccepted {
+		t.Fatalf("expected model_changes-only receipt rejected, got %+v", got)
+	}
+
+	// 6. Empty array [] or null in model_changes does not trigger false rejection.
+	for _, emptyRaw := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`null`)} {
+		in := makeQuintReceipt(t, emptyRaw, []string{"checker:quint"})
+		if got := receipt.EvaluateAcceptance(in); !got.ChangeAccepted {
+			t.Fatalf("expected empty model_changes %s accepted, got %+v", string(emptyRaw), got)
+		}
+	}
+}

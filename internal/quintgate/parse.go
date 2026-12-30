@@ -67,15 +67,11 @@ func ParseSpec(relPath string, data []byte) (ParsedFile, error) {
 		return ParsedFile{}, err
 	}
 
-	decls, imports, err := extractQuintDeclarations(relPath, tokens)
+	parsed, err := extractQuintDeclarations(relPath, tokens)
 	if err != nil {
 		return ParsedFile{}, err
 	}
-	return ParsedFile{
-		RelPath:      relPath,
-		Declarations: decls,
-		Imports:      imports,
-	}, nil
+	return parsed, nil
 }
 
 func isASCIIHex(b byte) bool {
@@ -457,9 +453,10 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 	return strings.Join(parts, "::"), i, true
 }
 
-func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration, []string, error) {
+func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, error) {
 	var decls []Declaration
 	var imports []string
+	var rawImports []string
 	var modules []moduleFrame
 	depth := 0
 
@@ -487,7 +484,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 			if tok.kind == tokIdent && tok.text == "module" {
 				modName, nextIdx, ok := consumeQualifiedIdent(tokens, i+1)
 				if !ok {
-					return nil, nil, fmt.Errorf("%s:%d: malformed module declaration (missing name)", relPath, tok.line)
+					return ParsedFile{}, fmt.Errorf("%s:%d: malformed module declaration (missing name)", relPath, tok.line)
 				}
 				if nextIdx < len(tokens) && tokens[nextIdx].kind == tokPunct && tokens[nextIdx].text == "{" {
 					depth++
@@ -495,14 +492,18 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 					i = nextIdx + 1
 					continue
 				}
-				// Module instantiation/alias (`module M = Base(...)`) does not open a brace scope.
-				i = nextIdx
-				continue
+				if nextIdx >= len(tokens) || tokens[nextIdx].kind != tokPunct || tokens[nextIdx].text != "=" {
+					i = nextIdx
+					continue
+				}
+				// Fall through to shared import/export/module-instantiation scanner below.
 			}
 
-			if tok.kind == tokIdent && tok.text == "import" {
+			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module") {
 				j := i + 1
 				impDepth := 0
+				fromPath := ""
+				stmtEnd := -1
 				for j < len(tokens) {
 					t := tokens[j]
 					if impDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
@@ -515,20 +516,26 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 							impDepth--
 						}
 					}
-					if impDepth == 0 && t.kind == tokIdent && t.text == "from" {
+					if tok.text == "import" && impDepth == 0 && t.kind == tokIdent && t.text == "from" {
 						if j+1 >= len(tokens) || tokens[j+1].kind != tokString {
-							return nil, nil, fmt.Errorf("%s:%d: malformed import from clause (expected string literal)", relPath, t.line)
+							return ParsedFile{}, fmt.Errorf("%s:%d: malformed import from clause (expected string literal)", relPath, t.line)
 						}
 						unquoted, uErr := unquoteQuintString(tokens[j+1].text)
 						if uErr != nil || unquoted == "" {
-							return nil, nil, fmt.Errorf("%s:%d: invalid import path %s", relPath, t.line, tokens[j+1].text)
+							return ParsedFile{}, fmt.Errorf("%s:%d: invalid import path %s", relPath, t.line, tokens[j+1].text)
 						}
 						imports = append(imports, unquoted)
+						fromPath = unquoted
+						stmtEnd = j
 						j += 2
 						continue
 					}
 					j++
 				}
+				if stmtEnd < 0 {
+					stmtEnd = j
+				}
+				rawImports = append(rawImports, currentModuleName()+"\x00"+fromPath+"\x00"+joinNormalizedTokens(tokens[i:stmtEnd]))
 				i = j
 				continue
 			}
@@ -547,7 +554,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 				if kind, ok := trackedKeywordKind(tok.text); ok {
 					decl, nextIdx, err := parseTrackedDeclaration(relPath, currentModuleName(), kind, pure, declLine, tokens, i, depth)
 					if err != nil {
-						return nil, nil, err
+						return ParsedFile{}, err
 					}
 					decls = append(decls, decl)
 					i = nextIdx
@@ -574,7 +581,12 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 	}
 
 	sort.Strings(imports)
-	return decls, compactStrings(imports), nil
+	return ParsedFile{
+		RelPath:      relPath,
+		Declarations: decls,
+		Imports:      compactStrings(imports),
+		rawImports:   rawImports,
+	}, nil
 }
 
 func compactStrings(sorted []string) []string {
@@ -797,7 +809,7 @@ func IsInvariantNamedVal(name string) bool {
 		strings.HasSuffix(name, "_inv")
 }
 
-func matchesRequestedInvariant(d Declaration, requested []string) bool {
+func matchesRequestedInvariant(d *Declaration, requested []string) bool {
 	for _, req := range requested {
 		if d.FullName == req {
 			return true
@@ -809,10 +821,10 @@ func matchesRequestedInvariant(d Declaration, requested []string) bool {
 	return false
 }
 
-// IsTrackedSpecDeclaration reports whether d is protected by base-ref anti-drift
+// isTrackedSpecDecl reports whether d is protected by base-ref anti-drift
 // and static vacuity checks. Changes to `action` and helper `def` declarations
 // remain allowed unless explicitly listed in requestedInvariants.
-func IsTrackedSpecDeclaration(d Declaration, requestedInvariants []string) bool {
+func isTrackedSpecDecl(d *Declaration, requestedInvariants []string) bool {
 	if d.Kind == DeclInvariant || d.Kind == DeclTemporal || d.Kind == DeclAssume {
 		return true
 	}
@@ -1055,8 +1067,9 @@ func CheckVacuity(decls []Declaration, requestedInvariants []string) []VacuityVi
 		return sortedDecls[i].FullName < sortedDecls[j].FullName
 	})
 
-	for _, d := range sortedDecls {
-		if !IsTrackedSpecDeclaration(d, requestedInvariants) {
+	for i := range sortedDecls {
+		d := &sortedDecls[i]
+		if !isTrackedSpecDecl(d, requestedInvariants) {
 			continue
 		}
 		if isVacuouslyTrueBody(d.BodyNormalized) {
@@ -1088,12 +1101,13 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 
 	group := func(decls []Declaration) map[declKey][]Declaration {
 		m := make(map[declKey][]Declaration)
-		for _, d := range decls {
-			if !IsTrackedSpecDeclaration(d, requestedInvariants) {
+		for i := range decls {
+			d := &decls[i]
+			if !isTrackedSpecDecl(d, requestedInvariants) {
 				continue
 			}
 			k := declKey{file: d.File, module: d.Module, kind: d.Kind, name: d.Name}
-			m[k] = append(m[k], d)
+			m[k] = append(m[k], *d)
 		}
 		for k := range m {
 			list := m[k]

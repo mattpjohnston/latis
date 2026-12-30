@@ -153,7 +153,37 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
+func receiptHasModelChanges(r *Receipt) bool {
+	if r == nil {
+		return false
+	}
+	var buf [5]byte
+	n := 0
+	for _, c := range r.ModelChanges {
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		if n == len(buf) {
+			return true
+		}
+		buf[n] = c
+		n++
+	}
+	if s := string(buf[:n]); s != "" && s != "null" && s != "[]" && s != "{}" {
+		return true
+	}
+	if slices.Contains(r.ExecutionContext.Assumptions, ModelChangedAssumption) {
+		return true
+	}
+	for i := range r.Obligations {
+		if slices.Contains(r.Obligations[i].Assumptions, ModelChangedAssumption) {
+			return true
+		}
+	}
+	return false
+}
+
+func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt, approveModelChanges bool) bool {
 	switch {
 	case ob.ID == "agent.policy.non_expansion":
 		return ob.Engine.Name == "latis-native" &&
@@ -196,6 +226,9 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt) bool {
 		return ob.Engine.Name == "lean4" &&
 			ob.Scope == "lean4-project/v1"
 	case ob.ID == "quint.spec.verify" || ob.ID == "quint.spec.anti_drift":
+		if !approveModelChanges && (receiptHasModelChanges(r) || slices.Contains(ob.Assumptions, ModelChangedAssumption)) {
+			return false
+		}
 		return r != nil &&
 			r.ProofConfig != nil &&
 			r.ProofConfig.QuintDir != "" &&
@@ -380,11 +413,11 @@ func policyDiffBindingReasons(r *Receipt) []string {
 	return reasons
 }
 
-func obligationSatisfied(ob ObligationEntry, r *Receipt) bool {
+func obligationSatisfied(ob ObligationEntry, r *Receipt, approveModelChanges bool) bool {
 	return ob.Outcome.IsSatisfied() &&
 		ob.ProvenanceClass == model.ProvenanceIndependentlyVerified &&
 		ob.Coverage.CompleteForScope &&
-		obligationMatchesBuiltinBinding(ob, r)
+		obligationMatchesBuiltinBinding(ob, r, approveModelChanges)
 }
 
 func receiptHasRustProof(r *Receipt) bool {
@@ -430,8 +463,15 @@ func receiptHasSMTCert(r *Receipt) bool {
 
 // EvaluateScopeCompleteness verifies that r includes all default core checks, satisfies
 // manifest-declared checks, obligations, policy, and pack constraints, and did not narrow
-// approved targets without explicit manifest allowance.
+// approved targets without explicit manifest allowance. Disclosed model changes fail closed
+// unless approved via EvaluateScopeCompletenessWithApproval.
 func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeStatus, []string) {
+	return EvaluateScopeCompletenessWithApproval(r, manifest, false)
+}
+
+// EvaluateScopeCompletenessWithApproval evaluates scope completeness like EvaluateScopeCompleteness,
+// permitting obligations carrying disclosed model_changes only when approveModelChanges is true.
+func EvaluateScopeCompletenessWithApproval(r *Receipt, manifest *RequiredManifest, approveModelChanges bool) (ScopeStatus, []string) {
 	if r == nil {
 		return ScopeNotChecked, []string{"receipt is nil"}
 	}
@@ -445,7 +485,7 @@ func EvaluateScopeCompleteness(r *Receipt, manifest *RequiredManifest) (ScopeSta
 	obUnsatisfied := make(map[string]bool)
 	for _, ob := range r.Obligations {
 		obPresent[ob.ID] = true
-		if !obligationSatisfied(ob, r) {
+		if !obligationSatisfied(ob, r, approveModelChanges) {
 			obUnsatisfied[ob.ID] = true
 		}
 	}
@@ -578,6 +618,7 @@ type AcceptanceInput struct {
 	TrustedProducer            TrustedProducerStatus
 	RequireSignature           bool
 	AllowEnvironmentalSkip     bool
+	ApproveModelChanges        bool
 	CurrentHeadSHA             string
 	SkippedChecks              []string
 	SpecDrift                  []SpecDriftViolation
@@ -668,13 +709,16 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if in.Receipt.Verdict != model.VerifyVerdictPassed {
 		reject(fmt.Sprintf("receipt verdict is %q", in.Receipt.Verdict))
 	}
+	if receiptHasModelChanges(in.Receipt) && !in.ApproveModelChanges {
+		reject("receipt reports unapproved model_changes; owner review and explicit --approve-model-changes are required")
+	}
 	for _, chk := range in.Receipt.Checks {
 		if !chk.Passed || !chk.Outcome.IsSatisfied() {
 			reject(fmt.Sprintf("check %q is not satisfied (passed=%t, outcome=%q)", chk.Name, chk.Passed, chk.Outcome))
 		}
 	}
 	for _, ob := range in.Receipt.Obligations {
-		if !obligationSatisfied(ob, in.Receipt) {
+		if !obligationSatisfied(ob, in.Receipt, in.ApproveModelChanges) {
 			reject(fmt.Sprintf(
 				"obligation %q is not satisfied (outcome=%q, provenance=%q, complete_for_scope=%t, engine=%q, scope=%q)",
 				ob.ID, ob.Outcome, ob.ProvenanceClass, ob.Coverage.CompleteForScope, ob.Engine.Name, ob.Scope,
@@ -958,13 +1002,15 @@ func verifyNextHint(res *VerifyResult) string {
 		}
 		return "re-run with --allow-exec in an authorized environment to replay skipped environmental checks"
 	case ReplayNotPerformed:
-		if res.GitBinding == GitBindingInvalid || res.TrustedProducer == ProducerVerified {
-			return ""
+		if res.GitBinding != GitBindingInvalid && res.TrustedProducer != ProducerVerified {
+			return "re-run with --repo <dir> --replay --require-verified to independently verify this receipt"
 		}
-		return "re-run with --repo <dir> --replay --require-verified to independently verify this receipt"
 	default:
-		return ""
 	}
+	if res.GitBinding != GitBindingInvalid && res.Replay != ReplayMismatch && len(res.SpecDrift) == 0 && receiptHasModelChanges(res.Receipt) {
+		return "review model_changes and re-run with --approve-model-changes if authorized"
+	}
+	return ""
 }
 
 func hasObligationPrefix(obs []ObligationEntry, prefix string) bool {
