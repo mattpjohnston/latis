@@ -767,7 +767,14 @@ if [ "$1" = "build" ]; then
   exit 0
 fi
 if [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--stdin" ]; then
-  cat > "`+stdinCapture+`"
+  stdin_data=$(cat)
+  if echo "$stdin_data" | grep -q "collectAxioms"; then
+    echo "'Demo.add_zero'' depends on axioms: [propext, Classical.choice, Quot.sound]"
+    echo "'Demo.trivial_ok' does not depend on any axioms"
+    echo "latis-audit-complete: modules=1 declarations=2"
+    exit 0
+  fi
+  printf "%s\n" "$stdin_data" > "`+stdinCapture+`"
   echo "'Demo.add_zero'' depends on axioms: [propext, Classical.choice, Quot.sound]"
   echo "'Demo.trivial_ok' does not depend on any axioms"
   exit 0
@@ -888,8 +895,11 @@ exit 2
 		})
 		lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-cat >/dev/null
+stdin_data=$(cat)
 echo "'sneaky' depends on axioms: [propext, sorryAx]"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir:     projDir,
@@ -914,8 +924,11 @@ echo "'sneaky' depends on axioms: [propext, sorryAx]"
 		})
 		lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-cat >/dev/null
+stdin_data=$(cat)
 echo "'native_thm' depends on axioms: [Lean.ofReduceBool, propext]"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir: projDir,
@@ -957,8 +970,12 @@ exit 0
 		})
 		lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-cat >/dev/null
+stdin_data=$(cat)
 echo "'t1' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'t2' does not depend on any axioms"
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir: projDir,
@@ -972,24 +989,26 @@ echo "'t1' does not depend on any axioms"
 		}
 	})
 
-	t.Run("private theorem fails closed as uncheckable", func(t *testing.T) {
+	t.Run("private-only theorem project fails closed as incomplete_inputs after clean audit", func(t *testing.T) {
 		t.Parallel()
 		projDir := writeLeanProjectFixture(t, map[string]string{
 			"Demo.lean": "private theorem hidden : True := trivial\n",
 		})
 		lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-exit 0
+cat >/dev/null
+echo "'_private.Demo.0.hidden' does not depend on any axioms"
+echo "latis-audit-complete: modules=1 declarations=1"
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir: projDir,
 			LookPath:   func(string) (string, error) { return lakeBin, nil },
 		})
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs {
-			t.Fatalf("got (%q, %q), want (unknown, incomplete_inputs)", res.Outcome, res.ReasonCode)
+			t.Fatalf("got (%q, %q, %q), want (unknown, incomplete_inputs)", res.Outcome, res.ReasonCode, res.Summary)
 		}
-		if len(res.AxiomViolations) != 1 || res.AxiomViolations[0].Kind != "private_theorem_uncheckable" {
-			t.Errorf("expected private_theorem_uncheckable, got %+v", res.AxiomViolations)
+		if res.Obligation.Coverage.CompleteForScope {
+			t.Errorf("expected CompleteForScope=false for private-only project")
 		}
 	})
 
@@ -1117,7 +1136,8 @@ exit 1
 		})
 		lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-exit 0
+cat >/dev/null
+echo "latis-audit-complete: modules=1 declarations=1"
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir: projDir,
@@ -1172,8 +1192,11 @@ echo "'safety' does not depend on any axioms"
 		})
 		okLake := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
-cat >/dev/null
+stdin_data=$(cat)
 echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=6"
+fi
 `)
 		okRes := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir: okDir,

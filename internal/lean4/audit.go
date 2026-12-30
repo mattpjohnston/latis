@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 type lakeTarget struct {
@@ -23,17 +24,13 @@ type lakeProjectConfig struct {
 }
 
 type moduleAuditResult struct {
-	allModules  []string
-	fileModules map[string]string
-	moduleFiles map[string]string
-	rootModules []string
-	unimported  []UnimportedModule
-	errDetail   string
-}
-
-type witnessCheckResult struct {
-	verifiedCandidates []string
-	rejectedNamed      []string
+	allModules   []string
+	fileModules  map[string]string
+	moduleFiles  map[string]string
+	rootModules  []string
+	buildTargets []string
+	unimported   []UnimportedModule
+	errDetail    string
 }
 
 // ValidateModuleName verifies that name is a safe dot-separated Lean 4 module identifier
@@ -45,14 +42,16 @@ func ValidateModuleName(name string) error {
 	return nil
 }
 
-func mergeLakeConfig(dst *lakeProjectConfig, src lakeProjectConfig) {
-	if dst.packageName == "" && src.packageName != "" {
-		dst.packageName = src.packageName
+// activeLakeConfig enforces Lake's own configuration precedence: lakefile.lean
+// takes precedence when both lakefile.lean and lakefile.toml are present.
+func activeLakeConfig(proj loadedProject) lakeProjectConfig {
+	if proj.hasLakefileLean {
+		return proj.lakeLeanConfig
 	}
-	if dst.srcDir == "" && src.srcDir != "" {
-		dst.srcDir = src.srcDir
+	if proj.hasLakefileTOML {
+		return proj.lakeTOMLConfig
 	}
-	dst.targets = append(dst.targets, src.targets...)
+	return lakeProjectConfig{}
 }
 
 var lakeTopLevelKeywords = map[string]bool{
@@ -82,14 +81,23 @@ var lakeTopLevelKeywords = map[string]bool{
 	"end":           true,
 }
 
-func stripGuillemets(name string) string {
-	parts := strings.Split(name, ".")
-	for i, p := range parts {
-		if strings.HasPrefix(p, "«") && strings.HasSuffix(p, "»") {
-			parts[i] = strings.TrimSuffix(strings.TrimPrefix(p, "«"), "»")
+func stripOuterGuillemets(name string) string {
+	if strings.HasPrefix(name, "«") && strings.HasSuffix(name, "»") {
+		return strings.TrimSuffix(strings.TrimPrefix(name, "«"), "»")
+	}
+	return name
+}
+
+func isSafeLakeTargetArg(name string) bool {
+	if name == "" || len(name) > 256 || strings.HasPrefix(name, "-") {
+		return false
+	}
+	for _, r := range name {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
 		}
 	}
-	return strings.Join(parts, ".")
+	return true
 }
 
 func unquoteLeanStringToken(raw string) (string, bool) {
@@ -160,11 +168,12 @@ func parseLakefileLeanConfig(relPath string, data []byte) (lakeProjectConfig, er
 		}
 		if tok.kind == tokIdent && !tok.isGuillemet && (tok.text == "package" || tok.text == "lean_lib" || tok.text == "lean_exe") {
 			kind := tok.text
+			line := tok.line
 			i++
 			if i >= len(tokens) || tokens[i].kind != tokIdent {
-				continue
+				return lakeProjectConfig{}, fmt.Errorf("expected target name after %s in %s at line %d", kind, relPath, line)
 			}
-			targetName := stripGuillemets(tokens[i].text)
+			targetName := stripOuterGuillemets(tokens[i].text)
 			i++
 
 			bodyEnd := scanLakeClauseEnd(tokens, i)
@@ -223,133 +232,268 @@ func scanLakeClauseEnd(tokens []lexToken, start int) int {
 	return len(tokens)
 }
 
+func isLakeLeanFieldBoundary(clause []lexToken, nextIdx int) bool {
+	if nextIdx >= len(clause) {
+		return true
+	}
+	t := clause[nextIdx]
+	if t.kind == tokPunct && (t.text == "," || t.text == "}" || t.text == ";" || t.text == ")") {
+		return true
+	}
+	// Another `field := ...` assignment in a `where` layout block.
+	if t.kind == tokIdent && nextIdx+1 < len(clause) && clause[nextIdx+1].kind == tokPunct && clause[nextIdx+1].text == ":=" {
+		return true
+	}
+	return false
+}
+
 func parseLakeLeanClauseFields(relPath string, clause []lexToken, kind string) (srcDir string, roots []string, err error) {
+	depth := 0
 	for i := 0; i < len(clause); i++ {
 		t := clause[i]
-		if t.kind != tokIdent || t.isGuillemet {
+		if isOpenDelim(t) {
+			depth++
 			continue
 		}
-		if i+2 >= len(clause) || clause[i+1].kind != tokPunct || clause[i+1].text != ":=" {
+		if isCloseDelim(t) {
+			if depth > 0 {
+				depth--
+			}
 			continue
 		}
+		// Match `field := ...` at top level of `where` (depth 0) or inside `{ ... }` (depth 1).
+		if depth > 1 || t.kind != tokIdent || t.isGuillemet {
+			continue
+		}
+		if i+1 >= len(clause) || clause[i+1].kind != tokPunct || clause[i+1].text != ":=" {
+			continue
+		}
+		valStart := i + 2
 		switch t.text {
 		case "srcDir":
-			if clause[i+2].kind == tokString {
-				rawDir, ok := unquoteLeanStringToken(clause[i+2].text)
-				if !ok {
-					return "", nil, fmt.Errorf("invalid srcDir string in %s at line %d", relPath, clause[i+2].line)
-				}
-				normDir, dirErr := normalizeOptionalRelDir(rawDir)
-				if dirErr != nil {
-					return "", nil, fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
-				}
-				srcDir = normDir
+			if valStart >= len(clause) || clause[valStart].kind != tokString || !isLakeLeanFieldBoundary(clause, valStart+1) {
+				return "", nil, fmt.Errorf("unsupported dynamic srcDir expression in %s at line %d", relPath, t.line)
 			}
+			rawDir, ok := unquoteLeanStringToken(clause[valStart].text)
+			if !ok {
+				return "", nil, fmt.Errorf("invalid srcDir string in %s at line %d", relPath, clause[valStart].line)
+			}
+			normDir, dirErr := normalizeOptionalRelDir(rawDir)
+			if dirErr != nil {
+				return "", nil, fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
+			}
+			srcDir = normDir
+			i = valStart
 		case "root":
 			if kind != "lean_exe" {
 				continue
 			}
-			if mod, ok := parseLakeLeanNameExpr(clause, i+2); ok {
-				roots = []string{mod}
+			mod, nextIdx, ok := parseLakeLeanLiteralName(clause, valStart)
+			if !ok || !isLakeLeanFieldBoundary(clause, nextIdx) {
+				return "", nil, fmt.Errorf("unsupported dynamic root expression in %s at line %d", relPath, t.line)
 			}
+			roots = []string{mod}
+			i = nextIdx - 1
 		case "roots":
 			if kind != "lean_lib" {
 				continue
 			}
-			arrStart := i + 2
+			arrStart := valStart
 			if arrStart < len(clause) && clause[arrStart].kind == tokPunct && clause[arrStart].text == "#" {
 				arrStart++
 			}
-			if arrStart < len(clause) && clause[arrStart].kind == tokPunct && clause[arrStart].text == "[" {
-				extracted, nextIdx := parseLakeLeanNameArray(clause, arrStart)
-				if len(extracted) > 0 {
-					roots = extracted
-				}
-				i = nextIdx - 1
+			if arrStart >= len(clause) || clause[arrStart].kind != tokPunct || clause[arrStart].text != "[" {
+				return "", nil, fmt.Errorf("unsupported dynamic roots expression in %s at line %d", relPath, t.line)
 			}
+			extracted, nextIdx, arrErr := parseLakeLeanLiteralNameArray(relPath, clause, arrStart)
+			if arrErr != nil {
+				return "", nil, arrErr
+			}
+			if len(extracted) == 0 || !isLakeLeanFieldBoundary(clause, nextIdx) {
+				return "", nil, fmt.Errorf("unsupported dynamic or empty roots expression in %s at line %d", relPath, t.line)
+			}
+			roots = extracted
+			i = nextIdx - 1
 		}
 	}
 	return srcDir, roots, nil
 }
 
-func parseLakeLeanNameExpr(tokens []lexToken, idx int) (string, bool) {
+// parseLakeLeanLiteralName accepts only static backtick name literals (`Mod.Name)
+// or static string literals ("Mod.Name"), rejecting dynamic variable identifiers.
+func parseLakeLeanLiteralName(tokens []lexToken, idx int) (string, int, bool) {
 	if idx >= len(tokens) {
-		return "", false
+		return "", idx, false
 	}
 	if tokens[idx].kind == tokPunct && tokens[idx].text == "`" && idx+1 < len(tokens) && tokens[idx+1].kind == tokIdent {
-		return stripGuillemets(tokens[idx+1].text), true
+		if canon, ok := canonicalizeLeanModuleName(tokens[idx+1].text); ok {
+			return canon, idx + 2, true
+		}
+		return "", idx, false
 	}
 	if tokens[idx].kind == tokString {
 		s, ok := unquoteLeanStringToken(tokens[idx].text)
-		return strings.TrimSpace(s), ok && strings.TrimSpace(s) != ""
+		if !ok {
+			return "", idx, false
+		}
+		if canon, ok := canonicalizeLeanModuleName(strings.TrimSpace(s)); ok {
+			return canon, idx + 1, true
+		}
 	}
-	if tokens[idx].kind == tokIdent {
-		return stripGuillemets(tokens[idx].text), true
-	}
-	return "", false
+	return "", idx, false
 }
 
-func parseLakeLeanNameArray(tokens []lexToken, openBracketIdx int) ([]string, int) {
-	depth := 0
+func parseLakeLeanLiteralNameArray(relPath string, tokens []lexToken, openBracketIdx int) ([]string, int, error) {
+	startLine := tokens[openBracketIdx].line
 	var out []string
-	for i := openBracketIdx; i < len(tokens); i++ {
+	i := openBracketIdx + 1
+	expectItem := true
+	for i < len(tokens) {
 		tok := tokens[i]
-		if isOpenDelim(tok) {
-			depth++
-			continue
+		if tok.kind == tokPunct && tok.text == "]" {
+			return out, i + 1, nil
 		}
-		if isCloseDelim(tok) {
-			depth--
-			if depth == 0 {
-				return out, i + 1
+		if !expectItem {
+			if tok.kind == tokPunct && tok.text == "," {
+				expectItem = true
+				i++
+				continue
 			}
-			continue
+			return nil, i, fmt.Errorf("unsupported expression in roots array in %s at line %d", relPath, tok.line)
 		}
-		if depth != 1 {
-			continue
+		mod, nextIdx, ok := parseLakeLeanLiteralName(tokens, i)
+		if !ok {
+			return nil, i, fmt.Errorf("unsupported dynamic entry in roots array in %s at line %d", relPath, tok.line)
 		}
-		if tok.kind == tokPunct && tok.text == "`" && i+1 < len(tokens) && tokens[i+1].kind == tokIdent {
-			out = append(out, stripGuillemets(tokens[i+1].text))
-			i++
-			continue
-		}
-		if tok.kind == tokString {
-			if s, ok := unquoteLeanStringToken(tok.text); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
+		out = append(out, mod)
+		expectItem = false
+		i = nextIdx
 	}
-	return out, len(tokens)
+	return nil, len(tokens), fmt.Errorf("unterminated roots array in %s starting at line %d", relPath, startLine)
 }
 
-func parseLakefileTOMLConfig(relPath string, data []byte) (lakeProjectConfig, error) {
-	stripped, err := stripTOMLComments(relPath, strings.ReplaceAll(string(data), "\r\n", "\n"))
-	if err != nil {
-		return lakeProjectConfig{}, err
+// scanTOMLQuoteStep advances one step through a TOML string literal or returns
+// (i, quote, false) when s[i] is outside any string literal.
+func scanTOMLQuoteStep(s string, i int, quote byte, multiline bool) (nextIdx int, nextQuote byte, nextML, consumed bool) {
+	if quote != 0 {
+		if multiline {
+			if quote == '"' && s[i] == '\\' && i+1 < len(s) {
+				return i + 2, quote, true, true
+			}
+			if s[i] == quote {
+				qEnd, qCount := consumeTOMLMultilineQuoteRun(s, i, quote)
+				if qCount >= 3 {
+					return qEnd, 0, false, true
+				}
+				return qEnd, quote, true, true
+			}
+			return i + 1, quote, true, true
+		}
+		if quote == '"' && s[i] == '\\' && i+1 < len(s) {
+			return i + 2, quote, false, true
+		}
+		if s[i] == quote {
+			return i + 1, 0, false, true
+		}
+		return i + 1, quote, false, true
 	}
+	c := s[i]
+	if c == '"' || c == '\'' {
+		if i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+			return i + 3, c, true, true
+		}
+		return i + 1, c, false, true
+	}
+	return i, 0, false, false
+}
 
+// scanTOMLBalanced walks s outside quoted strings, tracking []/{} depth. When
+// sep != 0 it returns top-level comma-separated segments; when stopAtClose is
+// true it stops once depth returns to 0 and reports the closing byte index.
+func scanTOMLBalanced(s string, sep byte, stopAtClose bool) (parts []string, closeIdx int, delta int, inQuote byte, multiline bool) {
+	depth := 0
+	segStart := 0
+	for i := 0; i < len(s); {
+		ni, nq, nml, consumed := scanTOMLQuoteStep(s, i, inQuote, multiline)
+		inQuote, multiline = nq, nml
+		if consumed {
+			i = ni
+			continue
+		}
+		c := s[i]
+		switch c {
+		case '[', '{':
+			depth++
+			delta++
+		case ']', '}':
+			delta--
+			if depth > 0 {
+				depth--
+				if stopAtClose && depth == 0 {
+					return parts, i, delta, inQuote, multiline
+				}
+			}
+		default:
+			if sep != 0 && c == sep && depth == 0 {
+				parts = append(parts, s[segStart:i])
+				segStart = i + 1
+			}
+		}
+		i++
+	}
+	if sep != 0 && segStart < len(s) {
+		parts = append(parts, s[segStart:])
+	}
+	return parts, -1, delta, inQuote, multiline
+}
+
+func unquoteTOMLKey(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		return parseTOMLStringValue(s)
+	}
+	if strings.ContainsAny(s, " \t\"'[]=") {
+		return "", false
+	}
+	return s, true
+}
+
+func parseLakefileTOMLConfigFromStripped(relPath, stripped string) (lakeProjectConfig, error) {
 	var cfg lakeProjectConfig
 	section := "" // "", "lean_lib", "lean_exe", or "other"
 	curTargetIdx := -1
 	lines := strings.Split(stripped, "\n")
-	var multilineQuote byte
+	var inQuote byte
+	var inMultiline bool
 
 	for i := 0; i < len(lines); i++ {
-		if multilineQuote != 0 {
-			multilineQuote = advanceTOMLMultilineQuoteState(lines[i], multilineQuote)
+		if inQuote != 0 {
+			for j := 0; j < len(lines[i]); {
+				nj, nq, nml, consumed := scanTOMLQuoteStep(lines[i], j, inQuote, inMultiline)
+				inQuote, inMultiline = nq, nml
+				if consumed {
+					j = nj
+				} else {
+					j++
+				}
+			}
 			continue
 		}
-		nextMultiline := advanceTOMLMultilineQuoteState(lines[i], 0)
+
 		trimmed := strings.TrimSpace(lines[i])
-		if nextMultiline != 0 {
-			multilineQuote = nextMultiline
-			continue
-		}
 		if trimmed == "" {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") {
-			hdr := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+			hdr, ok := unquoteTOMLKey(trimmed[2 : len(trimmed)-2])
+			if !ok {
+				section = "other"
+				curTargetIdx = -1
+				continue
+			}
 			switch hdr {
 			case "lean_lib", "lean_exe":
 				section = hdr
@@ -362,38 +506,66 @@ func parseLakefileTOMLConfig(relPath string, data []byte) (lakeProjectConfig, er
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			hdr, ok := unquoteTOMLKey(trimmed[1 : len(trimmed)-1])
+			if ok && (hdr == "lean_lib" || hdr == "lean_exe") {
+				return lakeProjectConfig{}, fmt.Errorf("unsupported non-array [%s] table in %s", hdr, relPath)
+			}
 			section = "other"
 			curTargetIdx = -1
 			continue
 		}
 
-		key, rawVal, hasEq := strings.Cut(trimmed, "=")
+		rawKey, rawVal, hasEq := splitTOMLKeyValue(trimmed)
 		if !hasEq {
+			// Advance multiline quote state if a stray value line opens a multiline string.
+			_, _, _, inQuote, inMultiline = scanTOMLBalanced(trimmed, 0, false)
 			continue
 		}
-		key = strings.TrimSpace(key)
-		val := strings.TrimSpace(rawVal)
-		// Accumulate multi-line bracketed values such as `roots = [\n  "A",\n  "B"\n]`.
-		for tomlBracketDelta(val) > 0 && i+1 < len(lines) {
-			i++
-			val += " " + strings.TrimSpace(lines[i])
+		key, keyOK := unquoteTOMLKey(rawKey)
+		if !keyOK {
+			_, _, _, inQuote, inMultiline = scanTOMLBalanced(rawVal, 0, false)
+			continue
 		}
+
+		var valBuf strings.Builder
+		valBuf.WriteString(strings.TrimSpace(rawVal))
+		_, _, bracketDelta, qState, mlState := scanTOMLBalanced(valBuf.String(), 0, false)
+		if qState != 0 && mlState {
+			inQuote, inMultiline = qState, mlState
+			if key == "name" || key == "srcDir" || key == "root" || key == "roots" || key == "lean_lib" || key == "lean_exe" {
+				return lakeProjectConfig{}, fmt.Errorf("unsupported multiline value for %q in %s", key, relPath)
+			}
+			continue
+		}
+		for bracketDelta > 0 && i+1 < len(lines) {
+			i++
+			nextLine := strings.TrimSpace(lines[i])
+			valBuf.WriteByte(' ')
+			valBuf.WriteString(nextLine)
+			_, _, lineDelta, _, _ := scanTOMLBalanced(nextLine, 0, false)
+			bracketDelta += lineDelta
+		}
+		val := valBuf.String()
 
 		switch section {
 		case "":
 			switch key {
 			case "name":
-				if s, ok := parseTOMLStringValue(val); ok {
-					cfg.packageName = s
+				s, ok := parseTOMLStringValue(val)
+				if !ok {
+					return lakeProjectConfig{}, fmt.Errorf("invalid package name in %s", relPath)
 				}
+				cfg.packageName = s
 			case "srcDir":
-				if s, ok := parseTOMLStringValue(val); ok {
-					normDir, dirErr := normalizeOptionalRelDir(s)
-					if dirErr != nil {
-						return lakeProjectConfig{}, fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
-					}
-					cfg.srcDir = normDir
+				s, ok := parseTOMLStringValue(val)
+				if !ok {
+					return lakeProjectConfig{}, fmt.Errorf("invalid package srcDir in %s", relPath)
 				}
+				normDir, dirErr := normalizeOptionalRelDir(s)
+				if dirErr != nil {
+					return lakeProjectConfig{}, fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
+				}
+				cfg.srcDir = normDir
 			case "lean_lib", "lean_exe":
 				inlineTargets, inlineErr := parseTOMLInlineTargetArray(relPath, key, val)
 				if inlineErr != nil {
@@ -419,87 +591,60 @@ func parseLakefileTOMLConfig(relPath string, data []byte) (lakeProjectConfig, er
 	return cfg, nil
 }
 
-func advanceTOMLMultilineQuoteState(line string, inQuote byte) byte {
+func splitTOMLKeyValue(line string) (key, val string, ok bool) {
+	var quote byte
+	var ml bool
 	for i := 0; i < len(line); {
-		if inQuote != 0 {
-			if inQuote == '"' && line[i] == '\\' && i+1 < len(line) {
-				i += 2
-				continue
-			}
-			if line[i] == inQuote {
-				qEnd, qCount := consumeTOMLMultilineQuoteRun(line, i, inQuote)
-				i = qEnd
-				if qCount >= 3 {
-					inQuote = 0
-				}
-				continue
-			}
-			i++
+		ni, nq, nml, consumed := scanTOMLQuoteStep(line, i, quote, ml)
+		quote, ml = nq, nml
+		if consumed {
+			i = ni
 			continue
 		}
-		c := line[i]
-		if (c == '"' || c == '\'') && i+2 < len(line) && line[i+1] == c && line[i+2] == c {
-			inQuote = c
-			i += 3
-			continue
-		}
-		if c == '"' {
-			i++
-			for i < len(line) {
-				if line[i] == '\\' && i+1 < len(line) {
-					i += 2
-					continue
-				}
-				if line[i] == '"' {
-					i++
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '\'' {
-			i++
-			for i < len(line) {
-				if line[i] == '\'' {
-					i++
-					break
-				}
-				i++
-			}
-			continue
+		if line[i] == '=' {
+			return line[:i], line[i+1:], true
 		}
 		i++
 	}
-	return inQuote
+	return "", "", false
 }
 
 func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string) error {
 	switch key {
 	case "name":
-		if s, ok := parseTOMLStringValue(val); ok {
-			target.name = s
+		s, ok := parseTOMLStringValue(val)
+		if !ok || s == "" {
+			return fmt.Errorf("invalid %s name in %s", target.kind, relPath)
 		}
+		target.name = s
 	case "srcDir":
-		if s, ok := parseTOMLStringValue(val); ok {
-			normDir, dirErr := normalizeOptionalRelDir(s)
-			if dirErr != nil {
-				return fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
-			}
-			target.srcDir = normDir
+		s, ok := parseTOMLStringValue(val)
+		if !ok {
+			return fmt.Errorf("invalid %s srcDir in %s", target.kind, relPath)
 		}
+		normDir, dirErr := normalizeOptionalRelDir(s)
+		if dirErr != nil {
+			return fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
+		}
+		target.srcDir = normDir
 	case "root":
-		if target.kind == "lean_exe" {
-			if s, ok := parseTOMLStringValue(val); ok && s != "" {
-				target.roots = []string{s}
-			}
+		if target.kind != "lean_exe" {
+			return nil
 		}
+		s, ok := parseTOMLStringValue(val)
+		if !ok || strings.TrimSpace(s) == "" {
+			return fmt.Errorf("invalid lean_exe root value in %s", relPath)
+		}
+		target.roots = []string{strings.TrimSpace(s)}
 	case "roots":
-		if target.kind == "lean_lib" {
-			if arr, ok := parseTOMLStringArray(val); ok && len(arr) > 0 {
-				target.roots = arr
-			}
+		if target.kind != "lean_lib" {
+			return nil
 		}
+		arr, ok := parseTOMLStringArray(val)
+		if !ok || len(arr) == 0 {
+			return fmt.Errorf("invalid or empty lean_lib roots array in %s", relPath)
+		}
+		target.roots = arr
 	}
 	return nil
 }
@@ -507,136 +652,52 @@ func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string) e
 func parseTOMLInlineTargetArray(relPath, kind, val string) ([]lakeTarget, error) {
 	trimmed := strings.TrimSpace(val)
 	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
-		return nil, nil
+		return nil, fmt.Errorf("invalid inline %s declaration in %s", kind, relPath)
 	}
 	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if inner == "" {
+		return nil, fmt.Errorf("empty inline %s array in %s", kind, relPath)
+	}
 	var targets []lakeTarget
-	for i := 0; i < len(inner); i++ {
-		if inner[i] != '{' {
+	items, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
+	for _, rawItem := range items {
+		item := strings.TrimSpace(rawItem)
+		if item == "" {
 			continue
 		}
-		end := findMatchingTOMLBrace(inner, i)
-		if end <= i {
-			break
+		if !strings.HasPrefix(item, "{") || !strings.HasSuffix(item, "}") {
+			return nil, fmt.Errorf("unsupported non-table entry in inline %s array in %s", kind, relPath)
 		}
-		body := inner[i+1 : end]
+		_, closeIdx, _, _, _ := scanTOMLBalanced(item, 0, true)
+		if closeIdx != len(item)-1 {
+			return nil, fmt.Errorf("malformed inline table in %s array in %s", kind, relPath)
+		}
 		t := lakeTarget{kind: kind}
-		for _, pair := range splitTOMLTopLevel(body, ',') {
-			k, v, ok := strings.Cut(pair, "=")
-			if !ok {
+		pairs, _, _, _, _ := scanTOMLBalanced(item[1:closeIdx], ',', false)
+		for _, pair := range pairs {
+			rawK, rawV, hasEq := splitTOMLKeyValue(strings.TrimSpace(pair))
+			if !hasEq {
 				continue
 			}
-			if err := applyTOMLTargetField(relPath, &t, strings.TrimSpace(k), strings.TrimSpace(v)); err != nil {
+			k, keyOK := unquoteTOMLKey(rawK)
+			if !keyOK {
+				continue
+			}
+			if err := applyTOMLTargetField(relPath, &t, k, strings.TrimSpace(rawV)); err != nil {
 				return nil, err
 			}
 		}
-		if t.name != "" || len(t.roots) > 0 {
-			targets = append(targets, t)
+		if t.name == "" && len(t.roots) == 0 {
+			return nil, fmt.Errorf("inline %s table missing name/roots in %s", kind, relPath)
 		}
-		i = end
+		targets = append(targets, t)
 	}
 	return targets, nil
 }
 
-func tomlBracketDelta(s string) int {
-	delta := 0
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '[', '{':
-			delta++
-		case ']', '}':
-			delta--
-		}
-	}
-	return delta
-}
-
-func findMatchingTOMLBrace(s string, openIdx int) int {
-	depth := 0
-	var quote byte
-	for i := openIdx; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func splitTOMLTopLevel(s string, sep byte) []string {
-	var parts []string
-	depth := 0
-	var quote byte
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quote = c
-		case '[', '{':
-			depth++
-		case ']', '}':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if c == sep && depth == 0 {
-				parts = append(parts, s[start:i])
-				start = i + 1
-			}
-		}
-	}
-	if start < len(s) {
-		parts = append(parts, s[start:])
-	}
-	return parts
-}
-
 func parseTOMLStringValue(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' && !strings.ContainsRune(s[1:len(s)-1], '\'') {
 		return s[1 : len(s)-1], true
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
@@ -654,8 +715,9 @@ func parseTOMLStringArray(raw string) ([]string, bool) {
 	if inner == "" {
 		return nil, true
 	}
+	parts, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
 	var out []string
-	for _, item := range splitTOMLTopLevel(inner, ',') {
+	for _, item := range parts {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
@@ -669,38 +731,23 @@ func parseTOMLStringArray(raw string) ([]string, bool) {
 	return out, true
 }
 
-func collectSrcDirPrefixes(cfg lakeProjectConfig) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(dir string) {
-		if dir == "" || seen[dir] {
-			return
-		}
-		seen[dir] = true
-		out = append(out, dir)
+func joinSrcDir(pkgSrcDir, targetSrcDir string) (string, error) {
+	switch {
+	case pkgSrcDir == "":
+		return normalizeOptionalRelDir(targetSrcDir)
+	case targetSrcDir == "":
+		return normalizeOptionalRelDir(pkgSrcDir)
+	default:
+		return normalizeOptionalRelDir(path.Join(pkgSrcDir, targetSrcDir))
 	}
-	add(cfg.srcDir)
-	for _, t := range cfg.targets {
-		add(t.srcDir)
-	}
-	// Prefer longest matching srcDir prefix first for deterministic stripping.
-	sort.Slice(out, func(i, j int) bool {
-		if len(out[i]) != len(out[j]) {
-			return len(out[i]) > len(out[j])
-		}
-		return out[i] < out[j]
-	})
-	return out
 }
 
-func moduleNameForFile(relPath string, srcDirs []string) (string, error) {
+func matchSrcDir(relPath, srcDir string) (trimmed string, ok bool) {
 	slashed := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
-	for _, dir := range srcDirs {
-		if trimmed, ok := strings.CutPrefix(slashed, dir+"/"); ok {
-			return moduleNameFromRelPath(trimmed)
-		}
+	if srcDir == "" {
+		return slashed, true
 	}
-	return moduleNameFromRelPath(slashed)
+	return strings.CutPrefix(slashed, srcDir+"/")
 }
 
 func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) moduleAuditResult {
@@ -708,48 +755,192 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 		fileModules: make(map[string]string),
 		moduleFiles: make(map[string]string),
 	}
-	srcDirs := collectSrcDirPrefixes(proj.lakeConfig)
+	cfg := activeLakeConfig(proj)
+
+	// Compose effective srcDir = path.Join(pkg.srcDir, target.srcDir) per target.
+	type resolvedTarget struct {
+		lakeTarget
+		effSrcDir string
+	}
+	var targets []resolvedTarget
+	allowedSrcDirsSet := make(map[string]bool)
+	if len(cfg.targets) > 0 {
+		for _, t := range cfg.targets {
+			eff, err := joinSrcDir(cfg.srcDir, t.srcDir)
+			if err != nil {
+				res.errDetail = fmt.Sprintf("invalid composed srcDir for %s %q: %v", t.kind, t.name, err)
+				return res
+			}
+			targets = append(targets, resolvedTarget{lakeTarget: t, effSrcDir: eff})
+			allowedSrcDirsSet[eff] = true
+		}
+	} else {
+		eff, err := normalizeOptionalRelDir(cfg.srcDir)
+		if err != nil {
+			res.errDetail = fmt.Sprintf("invalid package srcDir %q: %v", cfg.srcDir, err)
+			return res
+		}
+		allowedSrcDirsSet[eff] = true
+	}
+	allowedSrcDirs := make([]string, 0, len(allowedSrcDirsSet))
+	for dir := range allowedSrcDirsSet {
+		allowedSrcDirs = append(allowedSrcDirs, dir)
+	}
+	sort.Strings(allowedSrcDirs)
+
+	fileSrcDir := make(map[string]string)
 	importsByMod := make(map[string][]string)
 
 	for _, f := range proj.files {
-		if path.Clean(filepath.ToSlash(f.relPath)) == "lakefile.lean" {
+		cleanRel := path.Clean(filepath.ToSlash(f.relPath))
+		if cleanRel == "lakefile.lean" {
 			continue
 		}
-		modName, err := moduleNameForFile(f.relPath, srcDirs)
-		if err != nil {
-			res.errDetail = fmt.Sprintf("unsafe Lean module path %q: %v", f.relPath, err)
+		// Map each source file strictly within its unique applicable configured srcDir.
+		var matchedDir string
+		var matchedMod string
+		matchCount := 0
+		for _, dir := range allowedSrcDirs {
+			trimmed, ok := matchSrcDir(cleanRel, dir)
+			if !ok {
+				continue
+			}
+			modName, err := moduleNameFromRelPath(trimmed)
+			if err != nil {
+				res.errDetail = fmt.Sprintf("unsafe Lean module path %q: %v", f.relPath, err)
+				return res
+			}
+			if matchCount > 0 && modName != matchedMod {
+				res.errDetail = fmt.Sprintf("ambiguous Lean module mapping for %q across overlapping srcDirs (%q -> %q vs %q -> %q)",
+					f.relPath, matchedDir, matchedMod, dir, modName)
+				return res
+			}
+			matchedDir = dir
+			matchedMod = modName
+			matchCount++
+		}
+		if matchCount == 0 {
+			res.unimported = append(res.unimported, UnimportedModule{
+				File:   f.relPath,
+				Module: "<outside-srcDir>",
+			})
+			continue
+		}
+		if prev, dup := res.moduleFiles[matchedMod]; dup {
+			res.errDetail = fmt.Sprintf("duplicate Lean module %q mapped by both %q and %q", matchedMod, prev, f.relPath)
 			return res
 		}
-		if prev, dup := res.moduleFiles[modName]; dup {
-			res.errDetail = fmt.Sprintf("duplicate Lean module %q mapped by both %q and %q", modName, prev, f.relPath)
-			return res
-		}
-		res.fileModules[f.relPath] = modName
-		res.moduleFiles[modName] = f.relPath
-		res.allModules = append(res.allModules, modName)
-		importsByMod[modName] = f.parsed.Imports
+		res.fileModules[f.relPath] = matchedMod
+		res.moduleFiles[matchedMod] = f.relPath
+		fileSrcDir[f.relPath] = matchedDir
+		res.allModules = append(res.allModules, matchedMod)
+		importsByMod[matchedMod] = f.parsed.Imports
 	}
 	sort.Strings(res.allModules)
 
+	if len(res.unimported) > 0 {
+		sort.Slice(res.unimported, func(i, j int) bool { return res.unimported[i].File < res.unimported[j].File })
+		files := make([]string, len(res.unimported))
+		for i, u := range res.unimported {
+			files[i] = u.File
+		}
+		res.errDetail = fmt.Sprintf("Lean source file(s) outside configured srcDir %v: %s", allowedSrcDirs, strings.Join(files, ", "))
+		return res
+	}
 	if len(res.allModules) == 0 {
 		return res
 	}
 
-	roots, rootErr, disconnected := resolveVerifiedRoots(proj.lakeConfig, res.allModules, res.moduleFiles, importsByMod, explicitRoots)
-	res.rootModules = roots
-	if rootErr != "" {
-		res.errDetail = rootErr
-		res.unimported = disconnected
-		return res
+	// Build map from root module -> owning targets (checked against each target's effSrcDir).
+	targetOwnerByRoot := make(map[string][]resolvedTarget)
+	for _, t := range targets {
+		for _, r := range t.roots {
+			targetOwnerByRoot[r] = append(targetOwnerByRoot[r], t)
+		}
 	}
+
+	var roots []string
+	var buildTargets []string
+	switch {
+	case len(explicitRoots) > 0:
+		for _, raw := range explicitRoots {
+			r := strings.TrimSpace(raw)
+			if err := ValidateModuleName(r); err != nil {
+				res.errDetail = fmt.Sprintf("invalid explicit root module %q: %v", raw, err)
+				return res
+			}
+			rel, ok := res.moduleFiles[r]
+			if !ok {
+				res.errDetail = fmt.Sprintf("explicit root module %q does not match any .lean file in project", r)
+				return res
+			}
+			roots = append(roots, r)
+			if owners := targetOwnerByRoot[r]; len(owners) > 0 {
+				addedExe := false
+				for _, t := range owners {
+					if fileSrcDir[rel] == t.effSrcDir && t.kind == "lean_exe" {
+						if !isSafeLakeTargetArg(t.name) {
+							res.errDetail = fmt.Sprintf("unsafe lakefile target name %q", t.name)
+							return res
+						}
+						buildTargets = append(buildTargets, t.name)
+						addedExe = true
+					}
+				}
+				if !addedExe {
+					buildTargets = append(buildTargets, r)
+				}
+			} else {
+				buildTargets = append(buildTargets, r)
+			}
+		}
+	case len(targets) > 0:
+		for _, t := range targets {
+			if !isSafeLakeTargetArg(t.name) {
+				res.errDetail = fmt.Sprintf("lakefile %s has unsafe target name %q", t.kind, t.name)
+				return res
+			}
+			for _, r := range t.roots {
+				if err := ValidateModuleName(r); err != nil {
+					res.errDetail = fmt.Sprintf("lakefile %s %q specifies unsafe root module %q", t.kind, t.name, r)
+					return res
+				}
+				rel, ok := res.moduleFiles[r]
+				if !ok {
+					res.errDetail = fmt.Sprintf("lakefile %s %q root module %q does not match any .lean file under srcDir %q", t.kind, t.name, r, t.effSrcDir)
+					return res
+				}
+				if fileSrcDir[rel] != t.effSrcDir {
+					res.errDetail = fmt.Sprintf("lakefile %s %q root module %q resolved to %q outside target srcDir %q", t.kind, t.name, r, rel, t.effSrcDir)
+					return res
+				}
+				roots = append(roots, r)
+			}
+			buildTargets = append(buildTargets, t.name)
+		}
+	default:
+		inferred, rootErr, disconnected := inferUniqueGraphRoot(cfg.packageName, res.allModules, res.moduleFiles, importsByMod)
+		if rootErr != "" {
+			res.errDetail = rootErr
+			res.unimported = disconnected
+			return res
+		}
+		roots = inferred
+		buildTargets = slices.Clone(inferred)
+	}
+
+	sort.Strings(roots)
+	roots = slices.Compact(roots)
+	sort.Strings(buildTargets)
+	buildTargets = slices.Compact(buildTargets)
+	res.rootModules = roots
+	res.buildTargets = buildTargets
 
 	reachable := make(map[string]bool, len(roots))
 	queue := make([]string, 0, len(roots))
 	for _, r := range roots {
-		if !reachable[r] {
-			reachable[r] = true
-			queue = append(queue, r)
-		}
+		reachable[r] = true
+		queue = append(queue, r)
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -773,48 +964,12 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 	return res
 }
 
-func resolveVerifiedRoots(
-	cfg lakeProjectConfig,
+func inferUniqueGraphRoot(
+	packageName string,
 	allModules []string,
 	moduleFiles map[string]string,
 	importsByMod map[string][]string,
-	explicitRoots []string,
 ) (roots []string, errDetail string, disconnected []UnimportedModule) {
-	if len(explicitRoots) > 0 {
-		cleaned := make([]string, 0, len(explicitRoots))
-		for _, raw := range explicitRoots {
-			r := strings.TrimSpace(raw)
-			if err := ValidateModuleName(r); err != nil {
-				return nil, fmt.Sprintf("invalid explicit root module %q: %v", raw, err), nil
-			}
-			if _, ok := moduleFiles[r]; !ok {
-				return nil, fmt.Sprintf("explicit root module %q does not match any .lean file in project", r), nil
-			}
-			cleaned = append(cleaned, r)
-		}
-		sort.Strings(cleaned)
-		return slices.Compact(cleaned), "", nil
-	}
-
-	if len(cfg.targets) > 0 {
-		var inferred []string
-		for _, t := range cfg.targets {
-			for _, r := range t.roots {
-				if err := ValidateModuleName(r); err != nil {
-					return nil, fmt.Sprintf("lakefile %s %q specifies unsafe root module %q", t.kind, t.name, r), nil
-				}
-				if _, ok := moduleFiles[r]; !ok {
-					return nil, fmt.Sprintf("lakefile %s %q root module %q does not match any .lean file in project", t.kind, t.name, r), nil
-				}
-				inferred = append(inferred, r)
-			}
-		}
-		if len(inferred) > 0 {
-			sort.Strings(inferred)
-			return slices.Compact(inferred), "", nil
-		}
-	}
-
 	inDeg := make(map[string]int, len(allModules))
 	for _, mod := range allModules {
 		inDeg[mod] = 0
@@ -842,10 +997,10 @@ func resolveVerifiedRoots(
 	case 1:
 		return sources, "", nil
 	default:
-		if cfg.packageName != "" {
+		if packageName != "" {
 			var pkgMatches []string
 			for _, s := range sources {
-				if strings.EqualFold(s, cfg.packageName) {
+				if strings.EqualFold(s, packageName) {
 					pkgMatches = append(pkgMatches, s)
 				}
 			}
@@ -866,9 +1021,13 @@ func resolveVerifiedRoots(
 
 // buildAllDeclAuditScript builds an ephemeral Lean 4 meta-audit script piped to
 // `lake env lean --stdin` (never written into the repository) that imports every
-// project module and sweeps `_root_.Lean.collectAxioms` across ALL declarations
-// in those modules, including private theorems/lemmas/defs and generated helpers.
-func buildAllDeclAuditScript(modules []string, approvedAxioms []string) (string, error) {
+// project module, sweeps `_root_.Lean.collectAxioms` across ALL declarations in
+// those modules (including private theorems/lemmas/defs and generated helpers),
+// optionally validates elaborated separating-example witnesses in Lean's
+// Environment, and emits a mandatory terminal `latis-audit-complete:` summary.
+//
+// approvedAxioms MUST already be normalized once at the VerifyProject boundary.
+func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses bool) (string, error) {
 	mods := slices.Clone(modules)
 	sort.Strings(mods)
 	mods = slices.Compact(mods)
@@ -877,9 +1036,8 @@ func buildAllDeclAuditScript(modules []string, approvedAxioms []string) (string,
 			return "", fmt.Errorf("unsafe module name %q for all-declaration audit", mod)
 		}
 	}
-	approved := normalizeApprovedAxioms(approvedAxioms)
-	for _, ax := range approved {
-		if !isSafeLeanQualifiedName(ax) {
+	for _, ax := range approvedAxioms {
+		if isSorryAxiom(ax) || !isSafeLeanQualifiedName(ax) {
 			return "", fmt.Errorf("unsafe approved axiom name %q for all-declaration audit", ax)
 		}
 	}
@@ -889,328 +1047,193 @@ func buildAllDeclAuditScript(modules []string, approvedAxioms []string) (string,
 	for _, mod := range mods {
 		fmt.Fprintf(&b, "import %s\n", mod)
 	}
-	b.WriteString("\n#eval show _root_.Lean.CoreM _root_.Unit from do\n")
-	b.WriteString("  let env ← _root_.Lean.getEnv\n")
+	if requireWitnesses {
+		b.WriteString(leanWitnessHelpers)
+	}
 
 	modLits := make([]string, len(mods))
 	for i, mod := range mods {
 		modLits[i] = "`" + mod
 	}
-	fmt.Fprintf(&b, "  let targetMods : _root_.List _root_.Lean.Name := [%s]\n", strings.Join(modLits, ", "))
-
-	axLits := make([]string, len(approved))
-	for i, ax := range approved {
+	axLits := make([]string, len(approvedAxioms))
+	for i, ax := range approvedAxioms {
 		axLits[i] = "`" + ax
 	}
-	fmt.Fprintf(&b, "  let approved : _root_.List _root_.Lean.Name := [%s]\n", strings.Join(axLits, ", "))
-
-	b.WriteString("  let mut foundMods : _root_.List _root_.Lean.Name := []\n")
-	b.WriteString("  let mut checked : _root_.Nat := 0\n")
-	b.WriteString("  for i in [:env.header.moduleNames.size] do\n")
-	b.WriteString("    if h1 : i < env.header.moduleNames.size then\n")
-	b.WriteString("      let modName := env.header.moduleNames[i]\n")
-	b.WriteString("      if targetMods.contains modName then\n")
-	b.WriteString("        foundMods := modName :: foundMods\n")
-	b.WriteString("        if h2 : i < env.header.moduleData.size then\n")
-	b.WriteString("          let modData := env.header.moduleData[i]\n")
-	b.WriteString("          for constName in modData.constNames do\n")
-	b.WriteString("            let axioms ← _root_.Lean.collectAxioms constName\n")
-	b.WriteString("            checked := checked + 1\n")
-	b.WriteString("            let hasUnapproved := axioms.any (fun ax => ax == `sorryAx || !approved.contains ax)\n")
-	b.WriteString("            let reportDecl :=\n")
-	b.WriteString("              hasUnapproved ||\n")
-	b.WriteString("              _root_.Lean.isPrivateName constName ||\n")
-	b.WriteString("              match env.find? constName with\n")
-	b.WriteString("              | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo _) => true\n")
-	b.WriteString("              | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => true\n")
-	b.WriteString("              | _ => false\n")
-	b.WriteString("            if reportDecl then\n")
-	b.WriteString("              if axioms.isEmpty then\n")
-	b.WriteString("                _root_.IO.println s!\"'{constName}' does not depend on any axioms\"\n")
-	b.WriteString("              else\n")
-	b.WriteString("                let axList := _root_.String.intercalate \", \" (axioms.toList.map _root_.toString)\n")
-	b.WriteString("                _root_.IO.println s!\"'{constName}' depends on axioms: [{axList}]\"\n")
-	b.WriteString("  for modName in targetMods do\n")
-	b.WriteString("    if !foundMods.contains modName then\n")
-	b.WriteString("      _root_.Lean.throwError m!\"latis-audit: module '{modName}' not loaded in environment\"\n")
+	fmt.Fprintf(&b, leanAuditEvalHeader, strings.Join(modLits, ", "), strings.Join(axLits, ", "))
+	if requireWitnesses {
+		b.WriteString("  let mut witnesses : _root_.List _root_.Lean.Name := []\n")
+	}
+	b.WriteString(leanAuditLoopBody)
+	if requireWitnesses {
+		b.WriteString(leanAuditWitnessCollect)
+	}
+	b.WriteString(leanAuditCheckMods)
+	if requireWitnesses {
+		b.WriteString(leanAuditWitnessPrint)
+	}
 	b.WriteString("  _root_.IO.println s!\"latis-audit-complete: modules={foundMods.length} declarations={checked}\"\n")
 	return b.String(), nil
 }
 
-func findUnconditionalWitnesses(decls []Declaration) witnessCheckResult {
-	var res witnessCheckResult
-	seenVerified := make(map[string]bool)
-	seenRejected := make(map[string]bool)
+const (
+	leanWitnessHelpers = `
+private def latisUnwrapExpr : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Expr
+  | 0, e => e
+  | n + 1, .mdata _ inner => latisUnwrapExpr n inner
+  | n + 1, .letE _ _ val body _ => latisUnwrapExpr n (body.instantiate1 val)
+  | _, e => e
+
+private def latisIsVacuousExpr : _root_.Nat → _root_.Lean.Expr → _root_.Bool
+  | 0, _ => true
+  | n + 1, e =>
+    let e := latisUnwrapExpr (n + 1) e
+    if e.isConstOf ` + "`True" + ` || e.isConstOf ` + "`Unit" + ` || e.isConstOf ` + "`PUnit" + ` || e.isForall then
+      true
+    else if e.isAppOfArity ` + "`Eq" + ` 3 then
+      match e.getAppArgs.toList with
+      | [_, lhs, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
+      | _ => true
+    else if e.isAppOfArity ` + "`HEq" + ` 4 then
+      match e.getAppArgs.toList with
+      | [_, lhs, _, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
+      | _ => true
+    else if e.isAppOfArity ` + "`Iff" + ` 2 then
+      match e.getAppArgs.toList with
+      | [lhs, rhs] => latisUnwrapExpr n lhs == latisUnwrapExpr n rhs
+      | _ => true
+    else if e.isAppOfArity ` + "`Or" + ` 2 then
+      match e.getAppArgs.toList with
+      | [lhs, rhs] => latisIsVacuousExpr n lhs || latisIsVacuousExpr n rhs
+      | _ => true
+    else if e.isAppOfArity ` + "`And" + ` 2 then
+      match e.getAppArgs.toList with
+      | [lhs, rhs] => latisIsVacuousExpr n lhs || latisIsVacuousExpr n rhs
+      | _ => true
+    else
+      false
+
+private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root_.Bool
+  | 0, _ => false
+  | n + 1, e =>
+    let e := latisUnwrapExpr (n + 1) e
+    if e.isForall then
+      false
+    else if e.isAppOfArity ` + "`And" + ` 2 then
+      match e.getAppArgs.toList with
+      | [lhs, rhs] => !latisIsVacuousExpr n lhs && !latisIsVacuousExpr n rhs
+      | _ => false
+    else if e.isAppOfArity ` + "`Exists" + ` 2 then
+      match e.getAppArgs.toList with
+      | [_, pred] =>
+        match latisUnwrapExpr n pred with
+        | .lam _ _ body _ =>
+          let body := latisUnwrapExpr n body
+          if body.isAppOfArity ` + "`Exists" + ` 2 then
+            latisIsSeparatingWitness n body
+          else
+            !body.isForall && !latisIsVacuousExpr n body
+        | _ => false
+      | _ => false
+    else
+      false
+`
+	leanAuditEvalHeader = `
+#eval show _root_.Lean.CoreM _root_.Unit from do
+  let env ← _root_.Lean.getEnv
+  let targetMods : _root_.List _root_.Lean.Name := [%s]
+  let approved : _root_.List _root_.Lean.Name := [%s]
+  let mut foundMods : _root_.List _root_.Lean.Name := []
+  let mut checked : _root_.Nat := 0
+`
+	leanAuditLoopBody = `  for i in [:env.header.moduleNames.size] do
+    if h1 : i < env.header.moduleNames.size then
+      let modName := env.header.moduleNames[i]
+      if targetMods.contains modName then
+        foundMods := modName :: foundMods
+        if h2 : i < env.header.moduleData.size then
+          let modData := env.header.moduleData[i]
+          for constName in modData.constNames do
+            let axioms ← _root_.Lean.collectAxioms constName
+            checked := checked + 1
+            let hasUnapproved := axioms.any (fun ax => ax == ` + "`sorryAx" + ` || !approved.contains ax)
+            let info? := env.find? constName
+            let reportDecl :=
+              hasUnapproved ||
+              _root_.Lean.isPrivateName constName ||
+              match info? with
+              | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo _) => true
+              | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => true
+              | _ => false
+            if reportDecl then
+              if axioms.isEmpty then
+                _root_.IO.println s!"'{constName}' does not depend on any axioms"
+              else
+                let axList := _root_.String.intercalate ", " (axioms.toList.map _root_.toString)
+                _root_.IO.println s!"'{constName}' depends on axioms: [{axList}]"
+`
+	leanAuditWitnessCollect = `            if !hasUnapproved && !_root_.Lean.isPrivateName constName && !constName.isInternal then
+              match info? with
+              | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo val) =>
+                if val.levelParams.isEmpty && latisIsSeparatingWitness 32 val.type then
+                  witnesses := constName :: witnesses
+              | _ => pure ()
+`
+	leanAuditCheckMods = `  for modName in targetMods do
+    if !foundMods.contains modName then
+      _root_.Lean.throwError m!"latis-audit: module '{modName}' not loaded in environment"
+`
+	leanAuditWitnessPrint = `  for w in witnesses.reverse do
+    _root_.IO.println s!"latis-audit-witness: '{w}'"
+`
+)
+
+// hasStaticWitnessCandidate is a conservative preliminary static check used
+// before `lake` execution (and under `--no-exec`) to fail fast when a project
+// declares zero public, binderless theorems/lemmas. Authoritative separating-
+// example witness verification runs in Lean's elaborated Environment.
+func hasStaticWitnessCandidate(decls []Declaration) bool {
 	for _, d := range decls {
-		if d.Kind != DeclTheorem && d.Kind != DeclLemma {
+		if (d.Kind != DeclTheorem && d.Kind != DeclLemma) || d.Private {
 			continue
 		}
-		ok, namedLike, reason := classifyUnconditionalWitness(d)
-		if ok {
-			if !seenVerified[d.FullName] {
-				seenVerified[d.FullName] = true
-				res.verifiedCandidates = append(res.verifiedCandidates, d.FullName)
-			}
+		sig := strings.TrimSpace(d.SignatureNormalized)
+		if !strings.HasPrefix(sig, ":") {
 			continue
 		}
-		if namedLike && reason != "" {
-			entry := fmt.Sprintf("%s [%s]", d.FullName, reason)
-			if !seenRejected[entry] {
-				seenRejected[entry] = true
-				res.rejectedNamed = append(res.rejectedNamed, entry)
-			}
+		body := strings.TrimSpace(strings.TrimPrefix(sig, ":"))
+		if body == "" || body == "True" || body == "_root_.True" || body == "Unit" || body == "PUnit" {
+			continue
 		}
-	}
-	sort.Strings(res.verifiedCandidates)
-	sort.Strings(res.rejectedNamed)
-	return res
-}
-
-func isWitnessNamed(fullName string) bool {
-	segs := splitCleanLeanSegments(fullName)
-	if len(segs) == 0 {
-		return false
-	}
-	base := strings.ToLower(segs[len(segs)-1])
-	return strings.Contains(base, "witness") || strings.Contains(base, "example") || strings.Contains(base, "separat")
-}
-
-func classifyUnconditionalWitness(d Declaration) (qualifies, namedLike bool, rejectReason string) {
-	namedLike = isWitnessNamed(d.FullName)
-	if d.Private {
-		return false, namedLike, "private declaration"
-	}
-	toks, _, err := lexLean([]byte(d.SignatureNormalized))
-	if err != nil || len(toks) < 2 {
-		return false, namedLike, "unparseable signature"
-	}
-	// Any token before the leading ':' is a term/type/instance hypothesis binder.
-	if toks[0].kind != tokPunct || toks[0].text != ":" {
-		return false, namedLike, "has hypotheses/binders before ':'"
-	}
-
-	conc := stripOuterParens(toks[1:])
-	if len(conc) == 0 {
-		return false, namedLike, "empty conclusion"
-	}
-	if isVacuousWitnessProp(conc) {
-		return false, namedLike, "vacuous conclusion"
-	}
-
-	first := conc[0]
-	if isUniversalQuantifierToken(first) {
-		return false, namedLike, "universally quantified"
-	}
-
-	// Existential form: `∃ <binders>, <body>`.
-	if isExistentialGlyphToken(first) {
-		commaIdx := findTopLevelToken(conc, 1, tokPunct, ",")
-		if commaIdx <= 0 || commaIdx+1 >= len(conc) {
-			return false, namedLike, "malformed existential witness"
+		if strings.HasPrefix(body, "∀") || strings.HasPrefix(body, "forall ") || strings.HasPrefix(body, "Π") {
+			continue
 		}
-		body := stripOuterParens(conc[commaIdx+1:])
-		if len(body) == 0 || isVacuousWitnessProp(body) {
-			return false, namedLike, "vacuous existential body"
+		if hasTopLevelImplicationText(body) {
+			continue
 		}
-		if hasTopLevelImplication(body) || isUniversalQuantifierToken(body[0]) {
-			return false, namedLike, "premised existential body"
-		}
-		return true, namedLike, ""
-	}
-
-	if hasTopLevelImplication(conc) {
-		return false, namedLike, "has implication premise"
-	}
-
-	// Prefix `Exists ...` form.
-	if first.kind == tokIdent && !first.isGuillemet && (first.text == "Exists" || first.text == "_root_.Exists") {
-		if len(conc) < 2 {
-			return false, namedLike, "incomplete Exists witness"
-		}
-		pred := stripOuterParens(conc[1:])
-		if len(pred) == 0 || isVacuousWitnessProp(pred) {
-			return false, namedLike, "vacuous Exists predicate"
-		}
-		if (pred[0].kind == tokIdent && !pred[0].isGuillemet && pred[0].text == "fun") ||
-			(pred[0].kind == tokPunct && pred[0].text == "λ") {
-			arrowIdx := findTopLevelToken(pred, 1, tokPunct, "=>")
-			if arrowIdx > 0 && arrowIdx+1 < len(pred) {
-				body := stripOuterParens(pred[arrowIdx+1:])
-				if len(body) == 0 || isVacuousWitnessProp(body) {
-					return false, namedLike, "vacuous Exists body"
-				}
-				if hasTopLevelImplication(body) || isUniversalQuantifierToken(body[0]) {
-					return false, namedLike, "premised Exists body"
-				}
-			}
-		}
-		return true, namedLike, ""
-	}
-
-	// Unconditional separating conjunction (`P ∧ Q`, `P /\ Q`, or `And P Q`).
-	if hasTopLevelConjunction(conc) || (first.kind == tokIdent && !first.isGuillemet && (first.text == "And" || first.text == "_root_.And") && len(conc) >= 3) {
-		return true, namedLike, ""
-	}
-
-	// Named unconditional witness/example theorem with non-vacuous conclusion.
-	if namedLike {
-		return true, true, ""
-	}
-	return false, false, ""
-}
-
-func stripOuterParens(toks []lexToken) []lexToken {
-	for len(toks) >= 2 && toks[0].kind == tokPunct && toks[0].text == "(" {
-		depth := 0
-		closesAtEnd := false
-		for i, t := range toks {
-			if isOpenDelim(t) {
-				depth++
-			} else if isCloseDelim(t) {
-				depth--
-				if depth == 0 {
-					closesAtEnd = (i == len(toks)-1)
-					break
-				}
-			}
-		}
-		if !closesAtEnd {
-			break
-		}
-		toks = toks[1 : len(toks)-1]
-	}
-	return toks
-}
-
-func isUniversalQuantifierToken(tok lexToken) bool {
-	if tok.kind == tokPunct && (tok.text == "∀" || tok.text == "Π") {
 		return true
 	}
-	return tok.kind == tokIdent && !tok.isGuillemet && tok.text == "forall"
-}
-
-func isExistentialGlyphToken(tok lexToken) bool {
-	return tok.kind == tokPunct && tok.text == "∃"
-}
-
-func findTopLevelToken(toks []lexToken, start int, kind tokenKind, text string) int {
-	depth := 0
-	for i := start; i < len(toks); i++ {
-		t := toks[i]
-		if depth == 0 && t.kind == kind && t.text == text {
-			return i
-		}
-		if isOpenDelim(t) {
-			depth++
-		} else if isCloseDelim(t) && depth > 0 {
-			depth--
-		}
-	}
-	return -1
-}
-
-func hasTopLevelImplication(toks []lexToken) bool {
-	depth := 0
-	for _, t := range toks {
-		if depth == 0 && t.kind == tokPunct && (t.text == "->" || t.text == "→") {
-			return true
-		}
-		if isOpenDelim(t) {
-			depth++
-		} else if isCloseDelim(t) && depth > 0 {
-			depth--
-		}
-	}
 	return false
 }
 
-func hasTopLevelConjunction(toks []lexToken) bool {
+func hasTopLevelImplicationText(sigBody string) bool {
 	depth := 0
-	for _, t := range toks {
-		if depth == 0 && t.kind == tokPunct && (t.text == "∧" || t.text == "/\\") {
-			return true
-		}
-		if isOpenDelim(t) {
+	for i := 0; i < len(sigBody); i++ {
+		switch sigBody[i] {
+		case '(', '[', '{':
 			depth++
-		} else if isCloseDelim(t) && depth > 0 {
-			depth--
-		}
-	}
-	return false
-}
-
-func isVacuousWitnessProp(toks []lexToken) bool {
-	toks = stripOuterParens(toks)
-	if len(toks) == 0 {
-		return true
-	}
-	if len(toks) == 1 && toks[0].kind == tokIdent && !toks[0].isGuillemet {
-		switch toks[0].text {
-		case "True", "_root_.True", "trivial", "Unit", "PUnit":
-			return true
-		}
-		return false
-	}
-	// Reject conjunctions whose conjuncts are all vacuous (e.g. `True ∧ True`).
-	if hasTopLevelConjunction(toks) {
-		depth := 0
-		segStart := 0
-		for i, t := range toks {
-			if depth == 0 && t.kind == tokPunct && (t.text == "∧" || t.text == "/\\") {
-				if !isVacuousWitnessProp(toks[segStart:i]) {
-					return false
-				}
-				segStart = i + 1
-				continue
-			}
-			if isOpenDelim(t) {
-				depth++
-			} else if isCloseDelim(t) && depth > 0 {
+		case ')', ']', '}':
+			if depth > 0 {
 				depth--
 			}
-		}
-		return isVacuousWitnessProp(toks[segStart:])
-	}
-	// Reject prefix `And True True`.
-	if len(toks) >= 3 && toks[0].kind == tokIdent && !toks[0].isGuillemet && (toks[0].text == "And" || toks[0].text == "_root_.And") {
-		args := splitPrefixExprArgs(toks[1:])
-		if len(args) >= 2 {
-			allVacuous := true
-			for _, arg := range args {
-				if !isVacuousWitnessProp(arg) {
-					allVacuous = false
-					break
-				}
+		case '-':
+			if depth == 0 && i+1 < len(sigBody) && sigBody[i+1] == '>' {
+				return true
 			}
-			return allVacuous
+		default:
+			if depth == 0 && strings.HasPrefix(sigBody[i:], "→") {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-func splitPrefixExprArgs(toks []lexToken) [][]lexToken {
-	var args [][]lexToken
-	for i := 0; i < len(toks); {
-		if isOpenDelim(toks[i]) {
-			depth := 0
-			start := i
-			for i < len(toks) {
-				if isOpenDelim(toks[i]) {
-					depth++
-				} else if isCloseDelim(toks[i]) {
-					depth--
-					if depth == 0 {
-						i++
-						break
-					}
-				}
-				i++
-			}
-			args = append(args, toks[start:i])
-			continue
-		}
-		args = append(args, toks[i:i+1])
-		i++
-	}
-	return args
 }

@@ -15,12 +15,19 @@ import (
 const (
 	sorryAxiomName         = "sorryAx"
 	auditCompleteLineStart = "latis-audit-complete:"
+	auditWitnessLineStart  = "latis-audit-witness:"
 )
 
 type auditSummaryMeta struct {
 	hasSummary   bool
 	modules      int
 	declarations int
+	witnesses    []string
+}
+
+type privateDeclKey struct {
+	module   string
+	fullName string
 }
 
 // leanErrorRe matches anywhere on a line, because a diagnostic can follow
@@ -44,21 +51,34 @@ func DefaultApprovedAxioms() []string {
 	return []string{"propext", "Classical.choice", "Quot.sound"}
 }
 
-func normalizeApprovedAxioms(configured []string) []string {
-	source := configured
-	if len(source) == 0 {
-		source = DefaultApprovedAxioms()
+// resolveApprovedAxioms normalizes Options.ApprovedAxioms once at the options
+// boundary. When configured is empty, it returns the sorted default foundational
+// axioms. When configured is explicitly supplied, forbidden entries such as
+// sorryAx are stripped and an empty resulting allowlist or unsafe axiom name
+// fails closed rather than silently falling back to defaults.
+func resolveApprovedAxioms(configured []string) ([]string, error) {
+	if len(configured) == 0 {
+		out := DefaultApprovedAxioms()
+		sort.Strings(out)
+		return out, nil
 	}
-	out := make([]string, 0, len(source))
-	for _, raw := range source {
+	out := make([]string, 0, len(configured))
+	for _, raw := range configured {
 		name := strings.TrimSpace(raw)
 		if name == "" || isSorryAxiom(name) {
 			continue
 		}
+		if !isSafeLeanQualifiedName(name) {
+			return nil, fmt.Errorf("unsafe approved axiom name %q", name)
+		}
 		out = append(out, name)
 	}
 	sort.Strings(out)
-	return slices.Compact(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil, errors.New("explicit approved_axioms contains no permitted axioms after rejecting disallowed entries")
+	}
+	return out, nil
 }
 
 func isSorryAxiom(name string) bool {
@@ -119,6 +139,18 @@ func parseAuditCompleteLine(body string) (auditSummaryMeta, error) {
 	return meta, nil
 }
 
+func parseAuditWitnessLine(body string) (string, error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(body, auditWitnessLineStart))
+	if len(rest) < 3 || rest[0] != '\'' || rest[len(rest)-1] != '\'' {
+		return "", fmt.Errorf("malformed %s record %q", auditWitnessLineStart, body)
+	}
+	name := rest[1 : len(rest)-1]
+	if !isSafeLeanQualifiedName(name) || strings.HasPrefix(name, "_private.") {
+		return "", fmt.Errorf("invalid public witness name %q in %s", name, auditWitnessLineStart)
+	}
+	return name, nil
+}
+
 func parseAxiomLines(output string, allowAuditMeta bool) (map[string][]string, auditSummaryMeta, error) {
 	if strings.ContainsRune(output, 0) {
 		return nil, auditSummaryMeta{}, errors.New("print axioms output contains NUL byte")
@@ -148,17 +180,27 @@ func parseAxiomLines(output string, allowAuditMeta bool) (map[string][]string, a
 		if containsDeclarationUsesSorry(trimmed) {
 			return nil, auditSummaryMeta{}, fmt.Errorf("lean axiom check reported sorry/admit on line %d: %s", i+1, trimmed)
 		}
+		if allowAuditMeta && meta.hasSummary {
+			return nil, auditSummaryMeta{}, fmt.Errorf("unexpected output after terminal %s summary on line %d: %q", auditCompleteLineStart, i+1, trimmed)
+		}
 
 		body := stripLeanInfoPrefix(trimmed)
-		if allowAuditMeta && strings.HasPrefix(body, auditCompleteLineStart) {
-			if meta.hasSummary {
-				return nil, auditSummaryMeta{}, fmt.Errorf("duplicate %s summary line on line %d", auditCompleteLineStart, i+1)
+		if allowAuditMeta && strings.HasPrefix(body, auditWitnessLineStart) {
+			wName, wErr := parseAuditWitnessLine(body)
+			if wErr != nil {
+				return nil, auditSummaryMeta{}, fmt.Errorf("line %d: %w", i+1, wErr)
 			}
+			meta.witnesses = append(meta.witnesses, wName)
+			continue
+		}
+		if allowAuditMeta && strings.HasPrefix(body, auditCompleteLineStart) {
 			parsedMeta, metaErr := parseAuditCompleteLine(body)
 			if metaErr != nil {
 				return nil, auditSummaryMeta{}, fmt.Errorf("line %d: %w", i+1, metaErr)
 			}
-			meta = parsedMeta
+			meta.hasSummary = true
+			meta.modules = parsedMeta.modules
+			meta.declarations = parsedMeta.declarations
 			continue
 		}
 		if !strings.HasPrefix(body, "'") {
@@ -251,6 +293,10 @@ func parseAxiomLines(output string, allowAuditMeta bool) (map[string][]string, a
 		}
 	}
 
+	if len(meta.witnesses) > 0 {
+		sort.Strings(meta.witnesses)
+		meta.witnesses = slices.Compact(meta.witnesses)
+	}
 	return result, meta, nil
 }
 
@@ -299,6 +345,25 @@ func isSafeLeanAuditDeclName(name string) bool {
 	return isSafeLeanName(name, true)
 }
 
+func isSafeLeanIdentSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	for idx, r := range seg {
+		if idx == 0 {
+			if !isIdentStart(r) {
+				return false
+			}
+		} else if !isIdentContinue(r) {
+			return false
+		}
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func isSafeLeanName(name string, allowNumericSegments bool) bool {
 	if name == "" || len(name) > 512 {
 		return false
@@ -311,26 +376,66 @@ func isSafeLeanName(name string, allowNumericSegments bool) bool {
 	}
 	segs := strings.Split(name, ".")
 	for segIdx, seg := range segs {
-		if seg == "" {
-			return false
-		}
 		if allowNumericSegments && segIdx > 0 && isAllASCIIDigits(seg) {
 			continue
 		}
-		for idx, r := range seg {
-			if idx == 0 {
-				if !isIdentStart(r) {
-					return false
-				}
-			} else if !isIdentContinue(r) {
-				return false
-			}
-			if unicode.IsControl(r) {
-				return false
-			}
+		if !isSafeLeanIdentSegment(seg) {
+			return false
 		}
 	}
 	return true
+}
+
+// canonicalizeLeanModuleName strips matching «...» guillemets per dot-separated
+// component (never splitting dots inside guillemets) and validates every component
+// as a safe Lean identifier segment.
+func canonicalizeLeanModuleName(raw string) (string, bool) {
+	if raw == "" || len(raw) > 512 {
+		return "", false
+	}
+	var segs []string
+	var cur strings.Builder
+	inGuillemet := false
+	for _, r := range raw {
+		switch r {
+		case '«':
+			if inGuillemet || cur.Len() != 0 {
+				return "", false
+			}
+			inGuillemet = true
+		case '»':
+			if !inGuillemet {
+				return "", false
+			}
+			inGuillemet = false
+		case '.':
+			if inGuillemet {
+				// Reject literal dots inside a guillemet-escaped module segment.
+				return "", false
+			}
+			seg := cur.String()
+			if !isSafeLeanIdentSegment(seg) {
+				return "", false
+			}
+			segs = append(segs, seg)
+			cur.Reset()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if inGuillemet {
+		return "", false
+	}
+	last := cur.String()
+	if !isSafeLeanIdentSegment(last) {
+		return "", false
+	}
+	segs = append(segs, last)
+	canon := strings.Join(segs, ".")
+	if !isSafeLeanQualifiedName(canon) {
+		return "", false
+	}
+	return canon, true
 }
 
 func isAllASCIIDigits(s string) bool {
@@ -345,43 +450,27 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
-func matchesPrivateDeclKey(key, modName, fullName string) bool {
-	if modName == "" || !strings.HasPrefix(key, "_private.") {
-		return false
-	}
-	prefix := "_private." + modName + "."
-	rest, ok := strings.CutPrefix(key, prefix)
+// parsePrivateDeclKey decodes Lean 4's canonical `_private.<module>.<digits>.<fullName>`
+// constant identity into an exact (module, fullName) pair. Because module components
+// never start with digits, the first numeric segment unambiguously separates the module
+// from the declaration name.
+func parsePrivateDeclKey(constName string) (privateDeclKey, bool) {
+	rest, ok := strings.CutPrefix(constName, "_private.")
 	if !ok {
-		return false
+		return privateDeclKey{}, false
 	}
-	numSeg, tail, found := strings.Cut(rest, ".")
-	return found && isAllASCIIDigits(numSeg) && tail == fullName
-}
-
-func lookupPrivateDeclAxioms(auditParsed map[string][]string, modName, fullName string, hasPublicSameName bool) ([][]string, bool) {
-	if len(auditParsed) == 0 {
-		return nil, false
-	}
-	var matchedKeys []string
-	for k := range auditParsed {
-		if matchesPrivateDeclKey(k, modName, fullName) {
-			matchedKeys = append(matchedKeys, k)
+	segs := strings.Split(rest, ".")
+	for i := 1; i+1 < len(segs); i++ {
+		if isAllASCIIDigits(segs[i]) {
+			mod := strings.Join(segs[:i], ".")
+			fullName := strings.Join(segs[i+1:], ".")
+			if isSafeLeanQualifiedName(mod) && isSafeLeanQualifiedName(fullName) {
+				return privateDeclKey{module: mod, fullName: fullName}, true
+			}
+			return privateDeclKey{}, false
 		}
 	}
-	if len(matchedKeys) > 0 {
-		sort.Strings(matchedKeys)
-		out := make([][]string, 0, len(matchedKeys))
-		for _, k := range matchedKeys {
-			out = append(out, auditParsed[k])
-		}
-		return out, true
-	}
-	if !hasPublicSameName {
-		if axs, ok := auditParsed[fullName]; ok {
-			return [][]string{axs}, true
-		}
-	}
-	return nil, false
+	return privateDeclKey{}, false
 }
 
 func validateAxioms(
@@ -390,7 +479,7 @@ func validateAxioms(
 	publicParsed map[string][]string,
 	auditParsed map[string][]string,
 	approved []string,
-) (violations []AxiomViolation, hasHardFailure bool, unsupportedPrivate []string, verifiedTheorems int) {
+) (violations []AxiomViolation, hasHardFailure bool, verifiedTheorems int) {
 	approvedSet := approvedAxiomSet(approved)
 	seenViolation := make(map[string]bool)
 	addViolation := func(v AxiomViolation) {
@@ -403,14 +492,19 @@ func validateAxioms(
 	}
 
 	// Step 1: Audit every declaration reported by Lean's Environment / CollectAxioms sweep
-	// (including private theorems/lemmas/defs and compiler-generated helpers).
+	// (including private theorems/lemmas/defs and compiler-generated helpers) and build a
+	// single O(1) index of module-bound private declaration entries.
 	auditNames := make([]string, 0, len(auditParsed))
+	privateIndex := make(map[privateDeclKey][][]string)
 	for name := range auditParsed {
 		auditNames = append(auditNames, name)
 	}
 	sort.Strings(auditNames)
 	for _, name := range auditNames {
 		axs := auditParsed[name]
+		if pk, ok := parsePrivateDeclKey(name); ok {
+			privateIndex[pk] = append(privateIndex[pk], axs)
+		}
 		if pubAxs, both := publicParsed[name]; both && !slices.Equal(axs, pubAxs) {
 			hasHardFailure = true
 			addViolation(AxiomViolation{
@@ -427,10 +521,10 @@ func validateAxioms(
 		}
 	}
 
-	// Step 2: Verify every declared theorem/lemma (public and private).
+	// Step 2: Verify every statically declared theorem/lemma (public and private) has
+	// matching sweep evidence in its owning module.
 	seenPublic := make(map[string]bool)
 	seenPrivate := make(map[string]bool)
-	publicNameSet := make(map[string]bool)
 	var theorems []Declaration
 	for _, d := range decls {
 		if d.Kind != DeclTheorem && d.Kind != DeclLemma {
@@ -445,7 +539,6 @@ func validateAxioms(
 			theorems = append(theorems, d)
 			continue
 		}
-		publicNameSet[d.FullName] = true
 		if seenPublic[d.FullName] {
 			continue
 		}
@@ -466,17 +559,21 @@ func validateAxioms(
 		if thm.Private {
 			modName := fileModules[thm.File]
 			if modName == "" {
-				if derived, err := moduleNameFromRelPath(thm.File); err == nil {
-					modName = derived
-				}
-			}
-			matchedLists, ok := lookupPrivateDeclAxioms(auditParsed, modName, thm.FullName, publicNameSet[thm.FullName])
-			if !ok {
-				unsupportedPrivate = append(unsupportedPrivate, "private_theorem:"+thm.FullName)
+				hasHardFailure = true
 				addViolation(AxiomViolation{
 					Theorem: thm.FullName,
-					Kind:    "private_theorem_uncheckable",
-					Detail:  fmt.Sprintf("private %s %q cannot be checked externally via #print axioms and was not verified by all-declaration audit", thm.Kind, thm.FullName),
+					Kind:    "missing_private_audit_report",
+					Detail:  fmt.Sprintf("private %s %q in %q has no mapped module identity", thm.Kind, thm.FullName, thm.File),
+				})
+				continue
+			}
+			matchedLists := privateIndex[privateDeclKey{module: modName, fullName: thm.FullName}]
+			if len(matchedLists) == 0 {
+				hasHardFailure = true
+				addViolation(AxiomViolation{
+					Theorem: thm.FullName,
+					Kind:    "missing_private_audit_report",
+					Detail:  fmt.Sprintf("private %s %q in module %q missing from all-declaration axiom audit", thm.Kind, thm.FullName, modName),
 				})
 				continue
 			}
@@ -491,8 +588,19 @@ func validateAxioms(
 			}
 			continue
 		}
-		axioms, present := publicParsed[thm.FullName]
-		if !present {
+
+		// Public theorems require both all-declaration sweep evidence and #print axioms evidence.
+		auditAxs, hasAudit := auditParsed[thm.FullName]
+		pubAxs, hasPub := publicParsed[thm.FullName]
+		if !hasAudit {
+			hasHardFailure = true
+			addViolation(AxiomViolation{
+				Theorem: thm.FullName,
+				Kind:    "missing_audit_report",
+				Detail:  fmt.Sprintf("theorem %q missing from all-declaration axiom audit output", thm.FullName),
+			})
+		}
+		if !hasPub {
 			hasHardFailure = true
 			addViolation(AxiomViolation{
 				Theorem: thm.FullName,
@@ -501,16 +609,18 @@ func validateAxioms(
 			})
 			continue
 		}
-		if forbidden := forbiddenAxioms(thm.FullName, axioms, approvedSet); len(forbidden) > 0 {
+		if forbidden := forbiddenAxioms(thm.FullName, pubAxs, approvedSet); len(forbidden) > 0 {
 			hasHardFailure = true
 			for _, v := range forbidden {
 				addViolation(v)
 			}
 			continue
 		}
-		verifiedTheorems++
+		if hasAudit && len(forbiddenAxioms(thm.FullName, auditAxs, approvedSet)) == 0 {
+			verifiedTheorems++
+		}
 	}
-	return violations, hasHardFailure, unsupportedPrivate, verifiedTheorems
+	return violations, hasHardFailure, verifiedTheorems
 }
 
 func approvedAxiomSet(approved []string) map[string]bool {

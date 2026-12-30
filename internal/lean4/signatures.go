@@ -973,9 +973,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					if i >= len(tokens) || tokens[i].kind != tokIdent {
 						return nil, nil, nil, fmt.Errorf("expected module name after import at line %d", importLine)
 					}
-					modName := tokens[i].text
-					if !isSafeLeanQualifiedName(modName) {
-						return nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", modName, tokens[i].line)
+					modName, ok := canonicalizeLeanModuleName(tokens[i].text)
+					if !ok {
+						return nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
 					}
 					imports = append(imports, modName)
 					i++
@@ -1847,18 +1847,25 @@ func validateLakefileBytes(relPath string, src []byte) error {
 	return nil
 }
 
-func scanLakefileTOML(relPath string, src []byte) ([]ForbiddenConstruct, error) {
+func inspectLakefileTOML(relPath string, src []byte, parseConfig bool) ([]ForbiddenConstruct, lakeProjectConfig, error) {
 	if err := validateLakefileBytes(relPath, src); err != nil {
-		return nil, err
+		return nil, lakeProjectConfig{}, err
 	}
 	origLines := splitSourceLines(src)
 	stripped, err := stripTOMLComments(relPath, strings.ReplaceAll(string(src), "\r\n", "\n"))
 	if err != nil {
-		return nil, err
+		return nil, lakeProjectConfig{}, err
 	}
 	found := scanLakefileEscapes(relPath, stripped, origLines, true)
 	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
-	return found, nil
+	var cfg lakeProjectConfig
+	if parseConfig {
+		cfg, err = parseLakefileTOMLConfigFromStripped(relPath, stripped)
+		if err != nil {
+			return found, lakeProjectConfig{}, err
+		}
+	}
+	return found, cfg, nil
 }
 
 func scanLakefileLean(relPath string, src []byte) ([]ForbiddenConstruct, error) {
