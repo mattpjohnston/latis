@@ -115,6 +115,9 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	if runPQC {
 		evalTargets = append(evalTargets, discoverAffectedSSHParents(changed, baseTree, headTree)...)
 	}
+	if runSupplyChain {
+		evalTargets = append(evalTargets, discoverAffectedWorkflowsForActionsLock(changed, baseTree, headTree)...)
+	}
 
 	removedPillars := map[string]hardeningRemovedPillars{}
 	var sizeSkippedPaths []string
@@ -1545,6 +1548,40 @@ func isSSHDropInCandidate(rel string) bool {
 // whose directory encloses any modified, added, or deleted SSH drop-in file in changed, so
 // drop-in regressions (including deletions or newly added higher-precedence drop-ins) cannot
 // bypass diffgate when the parent config itself was not edited.
+func discoverAffectedWorkflowsForActionsLock(changed []string, baseTree, headTree *gitutil.SSHTree) []string {
+	lockChanged := false
+	seen := make(map[string]bool, len(changed))
+	for _, c := range changed {
+		norm := strings.TrimPrefix(filepath.ToSlash(c), "./")
+		seen[norm] = true
+		if scanner.IsActionsLockPath(norm) {
+			lockChanged = true
+		}
+	}
+	if !lockChanged {
+		return nil
+	}
+	var out []string
+	for _, tree := range []*gitutil.SSHTree{baseTree, headTree} {
+		if tree == nil {
+			continue
+		}
+		paths, err := tree.ListPaths()
+		if err != nil {
+			continue
+		}
+		for _, p := range paths {
+			lower := strings.ToLower(p)
+			if !seen[p] && path.Dir(lower) == ".github/workflows" && (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")) {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func discoverAffectedSSHParents(changed []string, baseTree, headTree *gitutil.SSHTree) []string {
 	changedSet := make(map[string]bool, len(changed))
 	var sshChanges []string

@@ -4,40 +4,42 @@ import "github.com/mattpjohnston/latis/internal/model"
 
 // Canonical RuleID constants shared across scanners, diff-gate, and SARIF output.
 const (
-	RuleTLSVersion                     model.RuleID = "LATIS-TLS-001"
-	RuleTLSKEX                         model.RuleID = "LATIS-TLS-002"
-	RuleSSHKEX                         model.RuleID = "LATIS-SSH-001"
-	RuleSSHAuth                        model.RuleID = "LATIS-SSH-002"
-	RuleAsymWeak                       model.RuleID = "LATIS-ASYM-001"
-	RuleCertWeak                       model.RuleID = "LATIS-CERT-001"
-	RuleDepFloor                       model.RuleID = "LATIS-DEP-001"
-	RuleIaCWeak                        model.RuleID = "LATIS-IAC-001"
-	RuleCompatMismatch                 model.RuleID = "LATIS-COMPAT-001"
-	RuleGateTLSDowngrade               model.RuleID = "LATIS-GATE-001"
-	RuleGateSSHDowngrade               model.RuleID = "LATIS-GATE-002"
-	RuleGateNewClassical               model.RuleID = "LATIS-GATE-003"
-	RuleHardeningWAF                   model.RuleID = "LATIS-HARD-001"
-	RuleHardeningAccess                model.RuleID = "LATIS-HARD-002"
-	RuleHardeningAPISchema             model.RuleID = "LATIS-HARD-003"
-	RuleHardeningExposureDrift         model.RuleID = "LATIS-HARD-004"
-	RuleGateHardeningRegression        model.RuleID = "LATIS-GATE-004"
-	RuleAgentSecRemoteTransport        model.RuleID = "LATIS-AGENT-001"
-	RuleAgentSecSecretInConfig         model.RuleID = "LATIS-AGENT-002" //nolint:gosec // 2026-12-26: G101 false positive on canonical rule ID constant name, not a credential
-	RuleAgentSecUnsafeSandbox          model.RuleID = "LATIS-AGENT-003"
-	RuleAgentSecPathScope              model.RuleID = "LATIS-AGENT-004"
-	RuleAgentSecCITrigger              model.RuleID = "LATIS-AGENT-005"
-	RuleAgentSecPolicyInvalid          model.RuleID = "LATIS-AGENT-006"
-	RuleAgentSecToolCommandTaint       model.RuleID = "LATIS-AGENT-007"
-	RuleAgentSecToolSSRF               model.RuleID = "LATIS-AGENT-008"
-	RuleAgentSecToolPathTraversal      model.RuleID = "LATIS-AGENT-009"
-	RuleAgentSecCredentialLeak         model.RuleID = "LATIS-AGENT-010" //nolint:gosec // 2026-12-29: G101 false positive on canonical rule ID constant name, not a credential
-	RuleGateAgentSecRegression         model.RuleID = "LATIS-GATE-005"
-	RuleSupplyChainUnpinnedAction      model.RuleID = "LATIS-SC-001"
-	RuleSupplyChainUnpinnedImage       model.RuleID = "LATIS-SC-002"
-	RuleSupplyChainExcessiveTokenScope model.RuleID = "LATIS-SC-003" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
-	RuleSupplyChainUnsafeRemoteExec    model.RuleID = "LATIS-SC-004"
-	RuleSupplyChainTokenExposure       model.RuleID = "LATIS-SC-005" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
-	RuleGateSupplyChainRegression      model.RuleID = "LATIS-GATE-006"
+	RuleTLSVersion                      model.RuleID = "LATIS-TLS-001"
+	RuleTLSKEX                          model.RuleID = "LATIS-TLS-002"
+	RuleSSHKEX                          model.RuleID = "LATIS-SSH-001"
+	RuleSSHAuth                         model.RuleID = "LATIS-SSH-002"
+	RuleAsymWeak                        model.RuleID = "LATIS-ASYM-001"
+	RuleCertWeak                        model.RuleID = "LATIS-CERT-001"
+	RuleDepFloor                        model.RuleID = "LATIS-DEP-001"
+	RuleIaCWeak                         model.RuleID = "LATIS-IAC-001"
+	RuleCompatMismatch                  model.RuleID = "LATIS-COMPAT-001"
+	RuleGateTLSDowngrade                model.RuleID = "LATIS-GATE-001"
+	RuleGateSSHDowngrade                model.RuleID = "LATIS-GATE-002"
+	RuleGateNewClassical                model.RuleID = "LATIS-GATE-003"
+	RuleHardeningWAF                    model.RuleID = "LATIS-HARD-001"
+	RuleHardeningAccess                 model.RuleID = "LATIS-HARD-002"
+	RuleHardeningAPISchema              model.RuleID = "LATIS-HARD-003"
+	RuleHardeningExposureDrift          model.RuleID = "LATIS-HARD-004"
+	RuleGateHardeningRegression         model.RuleID = "LATIS-GATE-004"
+	RuleAgentSecRemoteTransport         model.RuleID = "LATIS-AGENT-001"
+	RuleAgentSecSecretInConfig          model.RuleID = "LATIS-AGENT-002" //nolint:gosec // 2026-12-26: G101 false positive on canonical rule ID constant name, not a credential
+	RuleAgentSecUnsafeSandbox           model.RuleID = "LATIS-AGENT-003"
+	RuleAgentSecPathScope               model.RuleID = "LATIS-AGENT-004"
+	RuleAgentSecCITrigger               model.RuleID = "LATIS-AGENT-005"
+	RuleAgentSecPolicyInvalid           model.RuleID = "LATIS-AGENT-006"
+	RuleAgentSecToolCommandTaint        model.RuleID = "LATIS-AGENT-007"
+	RuleAgentSecToolSSRF                model.RuleID = "LATIS-AGENT-008"
+	RuleAgentSecToolPathTraversal       model.RuleID = "LATIS-AGENT-009"
+	RuleAgentSecCredentialLeak          model.RuleID = "LATIS-AGENT-010" //nolint:gosec // 2026-12-29: G101 false positive on canonical rule ID constant name, not a credential
+	RuleGateAgentSecRegression          model.RuleID = "LATIS-GATE-005"
+	RuleSupplyChainUnpinnedAction       model.RuleID = "LATIS-SC-001"
+	RuleSupplyChainUnpinnedImage        model.RuleID = "LATIS-SC-002"
+	RuleSupplyChainExcessiveTokenScope  model.RuleID = "LATIS-SC-003" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
+	RuleSupplyChainUnsafeRemoteExec     model.RuleID = "LATIS-SC-004"
+	RuleSupplyChainTokenExposure        model.RuleID = "LATIS-SC-005" //nolint:gosec // 2026-09-30: G101 matches the rule name. The literal is a canonical rule ID.
+	RuleSupplyChainTemplateInjection    model.RuleID = "LATIS-SC-006"
+	RuleSupplyChainPersistedCredentials model.RuleID = "LATIS-SC-007" //nolint:gosec // 2026-12-30: G101 matches the rule name. The literal is a canonical rule ID.
+	RuleGateSupplyChainRegression       model.RuleID = "LATIS-GATE-006"
 )
 
 var canonicalRules = []model.RuleMeta{
@@ -306,6 +308,22 @@ var canonicalRules = []model.RuleMeta{
 		DefaultSeverity:  model.SeverityError,
 	},
 	{
+		ID:               RuleSupplyChainTemplateInjection,
+		Pack:             model.PackSupplyChain,
+		Name:             "GitHubActionsTemplateInjection",
+		ShortDescription: "Untrusted GitHub Actions expression interpolated directly in a shell run script",
+		FullDescription:  "Interpolating untrusted GitHub event fields directly inside run: scripts enables command injection. Pass the expression through a step env: variable and quote it in the shell script.",
+		DefaultSeverity:  model.SeverityError,
+	},
+	{
+		ID:               RuleSupplyChainPersistedCredentials,
+		Pack:             model.PackSupplyChain,
+		Name:             "CheckoutPersistedCredentials",
+		ShortDescription: "actions/checkout persists workflow Git credentials without persist-credentials: false",
+		FullDescription:  "actions/checkout writes the workflow token to .git/config by default. Set with.persist-credentials: false on workflows with write permissions or external steps unless a later step must push commits.",
+		DefaultSeverity:  model.SeverityWarning,
+	},
+	{
 		ID:               RuleGateSupplyChainRegression,
 		Pack:             model.PackSupplyChain,
 		Name:             "SupplyChainPostureRegression",
@@ -350,6 +368,8 @@ func IsSupplyChainRule(id model.RuleID) bool {
 		RuleSupplyChainExcessiveTokenScope,
 		RuleSupplyChainUnsafeRemoteExec,
 		RuleSupplyChainTokenExposure,
+		RuleSupplyChainTemplateInjection,
+		RuleSupplyChainPersistedCredentials,
 		RuleGateSupplyChainRegression:
 		return true
 	default:

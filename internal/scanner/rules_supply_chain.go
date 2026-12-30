@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,9 +16,182 @@ import (
 )
 
 var (
-	scCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	scDigest = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
+	scCommit        = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	scDigest        = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
+	scGHAExpr       = regexp.MustCompile(`(?s)\$\{\{(.*?)\}\}`)
+	scUntrustedExpr = regexp.MustCompile(`(?i)\bgithub\.(?:head_ref|event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|head_commit\.message|commits(?:\[[^\]]*\]|\.\*)\.message|discussion\.(?:title|body)))\b`)
+	scNpxRun        = regexp.MustCompile(`\b(?:npx|pnpx|bunx|pnpm\s+dlx|bun\s+x)\s+([^;&|\n]+)`)
+	scGitHubRef     = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s#'"]+)?(?:#[^\s'"]*)?$`)
+	scGitHubPin     = regexp.MustCompile(`#[0-9a-f]{40}$`)
 )
+
+var actionsLockPaths = [...]string{
+	".github/workflows/actions.lock",
+	".github/actions.lock",
+	"actions.lock",
+}
+
+// IsActionsLockPath reports whether rel is a canonical GitHub Actions workflow lockfile path.
+func IsActionsLockPath(rel string) bool {
+	norm := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
+	for _, p := range actionsLockPaths {
+		if norm == p {
+			return true
+		}
+	}
+	return false
+}
+
+type actionsLockIndex struct {
+	hasWorkflows bool
+	workflows    map[string]map[string]bool
+	pins         map[string]string
+}
+
+func (a *actionsLockIndex) isPinned(workflowPath, actionRef string) bool {
+	if a == nil || a.pins[actionRef] == "" {
+		return false
+	}
+	if a.hasWorkflows {
+		normWF := path.Clean(strings.TrimPrefix(filepath.ToSlash(workflowPath), "./"))
+		return a.workflows[normWF][actionRef]
+	}
+	return true
+}
+
+func loadActionsLockFromFiles(files map[string][]byte) *actionsLockIndex {
+	for _, p := range actionsLockPaths {
+		if data, ok := files[p]; ok {
+			idx, _ := parseActionsLock(data)
+			return idx
+		}
+		if data, ok := files["./"+p]; ok {
+			idx, _ := parseActionsLock(data)
+			return idx
+		}
+	}
+	return nil
+}
+
+func loadActionsLockFromTree(tree SSHFileTree) *actionsLockIndex {
+	if tree == nil {
+		return nil
+	}
+	for _, p := range actionsLockPaths {
+		if data, isSymlink, _, err := tree.ReadEntry(p); err == nil {
+			if isSymlink || len(data) > MaxFileBytes {
+				return nil
+			}
+			idx, _ := parseActionsLock(data)
+			return idx
+		}
+	}
+	return nil
+}
+
+func parseActionsLock(data []byte) (*actionsLockIndex, bool) {
+	docs, err := parseHardeningStructuredDocs("actions.lock", stripUTF8BOM(data))
+	if err != nil || len(docs) != 1 {
+		return nil, false
+	}
+	root := unwrapYAMLDocument(docs[0])
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	budget := supplyYAMLBudget{nodes: maxScannerYAMLNodeVisits, bytes: 4 * MaxFileBytes}
+	if !budget.accepts(root, 0) || yamlNodeHasDuplicateKeys(root) {
+		return nil, false
+	}
+
+	idx := &actionsLockIndex{pins: make(map[string]string)}
+	if wfNode := yamlMappingValue(root, "workflows"); wfNode != nil {
+		idx.hasWorkflows = true
+		idx.workflows = make(map[string]map[string]bool)
+		for _, pair := range agentMappingEntries(wfNode) {
+			if pair[1] == nil || pair[1].Kind != yaml.SequenceNode {
+				continue
+			}
+			wfPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(pair[0].Value)), "./"))
+			refs := make(map[string]bool, len(pair[1].Content))
+			for _, item := range pair[1].Content {
+				if r := strings.TrimSpace(yamlScalarText(resolveYAMLAlias(item))); r != "" {
+					refs[r] = true
+				}
+			}
+			idx.workflows[wfPath] = refs
+		}
+	}
+
+	for _, pair := range agentMappingEntries(yamlMappingValue(root, "dependencies")) {
+		idx.addEntry(strings.TrimSpace(pair[0].Value), pair[1])
+	}
+	for _, pair := range agentMappingEntries(yamlMappingValue(root, "actions")) {
+		key := strings.TrimSpace(pair[0].Value)
+		if strings.Contains(key, "@") {
+			idx.addEntry(key, pair[1])
+			continue
+		}
+		if !strings.Contains(key, "/") || pair[1] == nil || pair[1].Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range pair[1].Content {
+			m := resolveYAMLAlias(item)
+			if m == nil || m.Kind != yaml.MappingNode {
+				continue
+			}
+			ver := strings.TrimSpace(yamlScalarText(yamlMappingValue(m, "version")))
+			if ver == "" {
+				ver = strings.TrimSpace(yamlScalarText(yamlMappingValue(m, "ref")))
+			}
+			if ver != "" {
+				idx.addEntry(key+"@"+ver, m)
+			}
+		}
+	}
+	return idx, true
+}
+
+func (a *actionsLockIndex) addEntry(key string, val *yaml.Node) {
+	repo, ver, ok := strings.Cut(key, "@")
+	if !ok || repo == "" || ver == "" || !strings.Contains(repo, "/") || val == nil ||
+		strings.HasPrefix(repo, "./") || strings.HasPrefix(repo, "$/") || strings.HasPrefix(repo, "docker://") {
+		return
+	}
+	if val.Kind == yaml.ScalarNode {
+		if s := strings.TrimPrefix(strings.TrimSpace(val.Value), "sha1-"); scCommit.MatchString(s) {
+			a.pins[key] = s
+		}
+		return
+	}
+	if val.Kind != yaml.MappingNode {
+		return
+	}
+	for _, k := range []string{"ref", "version"} {
+		if n := yamlMappingValue(val, k); n != nil && strings.TrimSpace(yamlScalarText(n)) != ver {
+			return
+		}
+	}
+	for _, k := range []string{"owner_id", "repo_id"} {
+		if n := yamlMappingValue(val, k); n != nil {
+			if v, err := strconv.ParseInt(strings.TrimSpace(yamlScalarText(n)), 10, 64); err != nil || v <= 0 {
+				return
+			}
+		}
+	}
+	var resolved string
+	for _, k := range []string{"commit", "sha"} {
+		if n := yamlMappingValue(val, k); n != nil {
+			s := strings.TrimPrefix(strings.TrimSpace(yamlScalarText(n)), "sha1-")
+			if !scCommit.MatchString(s) || (resolved != "" && resolved != s) {
+				return
+			}
+			resolved = s
+		}
+	}
+	if resolved != "" {
+		a.pins[key] = resolved
+	}
+}
 
 type remoteExecLocation struct {
 	line int
@@ -25,13 +199,18 @@ type remoteExecLocation struct {
 }
 
 type supplyChainScan struct {
-	fp         *model.FilePosture
-	exempts    *fileExemptionCache
-	dockerLine int
-	seenExec   map[remoteExecLocation]bool
+	fp          *model.FilePosture
+	exempts     *fileExemptionCache
+	dockerLine  int
+	seenExec    map[remoteExecLocation]bool
+	actionsLock *actionsLockIndex
 }
 
 func (s supplyChainScan) emit(rule model.RuleID, line int, key, msg, remedy string) {
+	s.emitSeverity(rule, model.SeverityError, line, key, msg, remedy)
+}
+
+func (s supplyChainScan) emitSeverity(rule model.RuleID, sev model.Severity, line int, key, msg, remedy string) {
 	exempt, note := s.exempts.lookup(line)
 	// Docker treats trailing comments on FROM and COPY as arguments.
 	if !exempt && line > 1 && line == s.dockerLine && strings.HasPrefix(strings.TrimSpace(s.exempts.lines[line-2]), "#") {
@@ -40,7 +219,7 @@ func (s supplyChainScan) emit(rule model.RuleID, line int, key, msg, remedy stri
 	// Never include source lines, URLs or literal credentials in reports.
 	s.fp.Findings = append(s.fp.Findings, model.Finding{
 		RuleID: rule, File: s.fp.File, Line: line, Fingerprint: policy.Fingerprint(rule, s.fp.File, key),
-		Severity: model.SeverityError, Posture: model.PostureNonCompliant, IsTest: isTestPath(s.fp.File),
+		Severity: sev, Posture: model.PostureNonCompliant, IsTest: isTestPath(s.fp.File),
 		Exempted: exempt, ExemptNote: note, Message: msg, Remediation: remedy,
 	})
 }
@@ -49,15 +228,24 @@ func isRegistryConfig(base string) bool {
 	return base == ".npmrc" || base == ".pypirc" || base == "pypirc"
 }
 
+func isPreCommitConfig(base string) bool {
+	return base == ".pre-commit-config.yaml" || base == ".pre-commit-config.yml"
+}
+
 func isSupplyDockerfile(base string) bool {
 	return strings.HasPrefix(base, "dockerfile") || strings.HasSuffix(base, ".dockerfile")
 }
 
-func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
+func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture, lock *actionsLockIndex) {
 	file := strings.ToLower(path.Clean(fp.File))
 	base := path.Base(file)
-	s := supplyChainScan{fp: fp, exempts: newFileExemptionCache(lines), seenExec: make(map[remoteExecLocation]bool)}
+	s := supplyChainScan{fp: fp, exempts: newFileExemptionCache(lines), seenExec: make(map[remoteExecLocation]bool), actionsLock: lock}
 	switch {
+	case IsActionsLockPath(file):
+		if _, ok := parseActionsLock(data); !ok {
+			fp.HasParseError = true
+		}
+		return
 	case isSupplyDockerfile(base) && !isCIWorkflowPath(file):
 		s.dockerfile(lines)
 		return
@@ -72,7 +260,8 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 		return
 	}
 	ci := isCIWorkflowPath(file)
-	if !ci && !bytes.Contains(data, []byte("image")) && !bytes.Contains(data, []byte("services")) && !bytes.Contains(data, []byte("kind:")) && !strings.Contains(base, "compose") {
+	preCommit := isPreCommitConfig(base)
+	if !ci && !preCommit && !bytes.Contains(data, []byte("image")) && !bytes.Contains(data, []byte("services")) && !bytes.Contains(data, []byte("kind:")) && !strings.Contains(base, "compose") {
 		return
 	}
 	docs, err := parseHardeningStructuredDocs(file, data)
@@ -94,6 +283,9 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 			fp.HasParseError = true
 		}
 		switch {
+		case preCommit:
+			s.preCommit(root)
+			continue
 		case ci && strings.HasPrefix(file, ".github/"):
 			s.github(root)
 		case ci:
@@ -112,6 +304,38 @@ func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 			continue
 		}
 		s.configValues(root)
+	}
+}
+
+func (s supplyChainScan) preCommit(root *yaml.Node) {
+	repos := resolveYAMLAlias(yamlMappingValue(root, "repos"))
+	if repos == nil || repos.Kind != yaml.SequenceNode {
+		return
+	}
+	for _, item := range repos.Content {
+		entry := resolveYAMLAlias(item)
+		if entry == nil || entry.Kind != yaml.MappingNode {
+			continue
+		}
+		repoNode := yamlMappingValue(entry, "repo")
+		repo := strings.TrimSpace(yamlScalarText(repoNode))
+		if repo == "" || strings.EqualFold(repo, "local") || strings.EqualFold(repo, "meta") {
+			continue
+		}
+		revNode := yamlMappingValue(entry, "rev")
+		rev := strings.TrimSpace(yamlScalarText(revNode))
+		if scCommit.MatchString(rev) {
+			continue
+		}
+		line := entry.Line
+		if revNode != nil && revNode.Line > 0 {
+			line = revNode.Line
+		} else if repoNode != nil && repoNode.Line > 0 {
+			line = repoNode.Line
+		}
+		s.emit(policy.RuleSupplyChainUnpinnedAction, line, "pre-commit:"+repo+"@"+rev,
+			"Pre-commit hook repository lacks an immutable commit pin.",
+			"Pin the pre-commit rev: to a reviewed 40-character lowercase commit SHA.")
 	}
 }
 
@@ -240,6 +464,7 @@ func (s supplyChainScan) permissions(job string, line int, n *yaml.Node) bool {
 func (s supplyChainScan) github(root *yaml.Node) {
 	s.fp.WorkflowPermissions = make(map[string]model.TokenPermissions)
 	explicit := s.permissions("", root.Line, yamlMappingValue(root, "permissions"))
+	wfHasWrite := len(s.fp.WorkflowPermissions[""].Writes) > 0
 	for _, pair := range agentMappingEntries(yamlMappingValue(root, "jobs")) {
 		id, job := pair[0].Value, pair[1]
 		restricted := s.permissions(id, pair[0].Line, yamlMappingValue(job, "permissions"))
@@ -248,7 +473,19 @@ func (s supplyChainScan) github(root *yaml.Node) {
 			s.imageNode(id+":"+svc[0].Value, svc[1])
 		}
 		jobScope := s.fp.WorkflowPermissions[id]
-		checkUse := func(step *yaml.Node) {
+		jobHasWrite := len(jobScope.Writes) > 0 || (!restricted && wfHasWrite)
+		steps := yamlMappingValue(job, "steps")
+		jobHasExternalStep := false
+		if steps != nil {
+			for _, rawStep := range steps.Content {
+				step := resolveYAMLAlias(rawStep)
+				if isExternalThirdPartyStep(yamlScalarText(yamlMappingValue(step, "uses"))) {
+					jobHasExternalStep = true
+					break
+				}
+			}
+		}
+		checkUse := func(step *yaml.Node, isReusableWorkflow bool) {
 			n := yamlMappingValue(step, "uses")
 			ref := yamlScalarText(n)
 			if ref == "" || strings.HasPrefix(ref, "./") {
@@ -263,7 +500,14 @@ func (s supplyChainScan) github(root *yaml.Node) {
 				s.image(key, strings.TrimPrefix(ref, "docker://"), n.Line)
 			} else {
 				_, rev, _ := strings.Cut(ref, "@")
-				s.action(key, ref, n.Line, !self && scCommit.MatchString(rev))
+				pinned := !self && (scCommit.MatchString(rev) || (!isReusableWorkflow && s.actionsLock.isPinned(s.fp.File, ref)))
+				s.action(key, ref, n.Line, pinned)
+			}
+			if !isReusableWorkflow && isCheckoutActionRef(ref) && !checkoutDisablesPersistCreds(step) &&
+				(jobHasWrite || jobHasExternalStep || yamlScalarText(yamlMappingValue(yamlMappingValue(step, "with"), "token")) != "") {
+				s.emitSeverity(policy.RuleSupplyChainPersistedCredentials, model.SeverityWarning, n.Line, key+":persist-credentials",
+					"actions/checkout persists workflow Git credentials without persist-credentials: false.",
+					"Set with.persist-credentials: false on actions/checkout unless a later step must push commits.")
 			}
 			if !explicit && !restricted && !jobScope.UnscopedAction {
 				s.emit(policy.RuleSupplyChainExcessiveTokenScope, n.Line, id+":implicit", "External CI code runs with unspecified token permissions.", "Declare permissions at workflow or job scope, for example permissions: { contents: read }.")
@@ -271,13 +515,131 @@ func (s supplyChainScan) github(root *yaml.Node) {
 				s.fp.WorkflowPermissions[id] = jobScope
 			}
 		}
-		checkUse(job)
-		if steps := yamlMappingValue(job, "steps"); steps != nil {
-			for _, step := range steps.Content {
-				checkUse(resolveYAMLAlias(step))
+		checkUse(job, true)
+		if steps != nil {
+			for _, rawStep := range steps.Content {
+				step := resolveYAMLAlias(rawStep)
+				checkUse(step, false)
+				if runNode := yamlMappingValue(step, "run"); runNode != nil && runNode.Kind == yaml.ScalarNode {
+					key := id + ":" + yamlScalarText(yamlMappingValue(step, "id"))
+					s.templateInjection(key, runNode)
+				}
 			}
 		}
 	}
+}
+
+func isCheckoutActionRef(ref string) bool {
+	repo, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(ref)), "@")
+	return repo == "actions/checkout"
+}
+
+func isExternalThirdPartyStep(ref string) bool {
+	r := strings.TrimSpace(ref)
+	if r == "" || strings.HasPrefix(r, "./") || strings.HasPrefix(r, "$/") {
+		return false
+	}
+	if strings.HasPrefix(r, "docker://") {
+		return true
+	}
+	repo, _, _ := strings.Cut(strings.ToLower(r), "@")
+	if repo == "actions/checkout" {
+		return false
+	}
+	if repo == "actions/upload-artifact" {
+		return true
+	}
+	owner, _, ok := strings.Cut(repo, "/")
+	return ok && owner != "actions" && owner != "github"
+}
+
+func checkoutDisablesPersistCreds(step *yaml.Node) bool {
+	with := yamlMappingValue(step, "with")
+	pc := yamlMappingValue(with, "persist-credentials")
+	if pc == nil {
+		return false
+	}
+	if b, ok := yamlPlainBoolScalar(pc); ok {
+		return !b
+	}
+	return strings.EqualFold(strings.TrimSpace(yamlScalarText(pc)), "false")
+}
+
+type untrustedGHAHit struct {
+	line int
+	expr string
+}
+
+func findUntrustedGHAExprs(n *yaml.Node) []untrustedGHAHit {
+	if n == nil || n.Kind != yaml.ScalarNode || !strings.Contains(n.Value, "${{") {
+		return nil
+	}
+	startLine := n.Line
+	if n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+		startLine++
+	}
+	var hits []untrustedGHAHit
+	for _, m := range scGHAExpr.FindAllStringSubmatchIndex(n.Value, -1) {
+		expr := n.Value[m[2]:m[3]]
+		if isBooleanOnlyGHAExpr(expr) {
+			continue
+		}
+		if untrusted := scUntrustedExpr.FindString(expr); untrusted != "" {
+			hits = append(hits, untrustedGHAHit{
+				line: startLine + strings.Count(n.Value[:m[0]], "\n"),
+				expr: strings.ToLower(untrusted),
+			})
+		}
+	}
+	return hits
+}
+
+func (s supplyChainScan) templateInjection(key string, n *yaml.Node) {
+	for _, hit := range findUntrustedGHAExprs(n) {
+		s.emit(policy.RuleSupplyChainTemplateInjection, hit.line, key+":tmpl:"+hit.expr,
+			"Untrusted GitHub Actions expression ("+hit.expr+") is interpolated directly in a run script.",
+			"Bind the expression in a step env: variable and reference the quoted environment variable in run:.")
+	}
+}
+
+func isBooleanOnlyGHAExpr(expr string) bool {
+	t := strings.TrimSpace(expr)
+	for strings.HasPrefix(t, "!") {
+		t = strings.TrimSpace(t[1:])
+	}
+	lower := strings.ToLower(t)
+	for _, fn := range []string{"contains(", "startswith(", "endswith("} {
+		if strings.HasPrefix(lower, fn) && strings.HasSuffix(lower, ")") && ghaCallSpansAll(t, len(fn)-1) {
+			return true
+		}
+	}
+	return false
+}
+
+func ghaCallSpansAll(s string, openIdx int) bool {
+	depth, inSingle := 0, false
+	for i := openIdx; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			if inSingle && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			inSingle = !inSingle
+		case '(':
+			if !inSingle {
+				depth++
+			}
+		case ')':
+			if !inSingle {
+				depth--
+				if depth == 0 {
+					return i == len(s)-1
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s supplyChainScan) gitlab(root *yaml.Node) {
@@ -407,7 +769,11 @@ func (s supplyChainScan) configValues(n *yaml.Node) {
 			case "strict-ssl":
 				s.credentials("strict-ssl="+v.Value, v.Line, false)
 			case "run", "script", "before_script", "after_script":
-				s.script(v)
+				if v.Kind == yaml.MappingNode {
+					s.configValues(v)
+				} else {
+					s.script(v)
+				}
 			default:
 				s.configValues(v)
 			}
@@ -503,8 +869,53 @@ func (s supplyChainScan) command(cmd string, line int) {
 			if strings.HasPrefix(arg, "-") {
 				continue
 			}
-			if url := scRemote.FindString(arg); url != "" && !scURLPin.MatchString(url) {
+			trimmedArg := strings.Trim(arg, `"'`)
+			if url := scRemote.FindString(trimmedArg); url != "" && !scURLPin.MatchString(url) {
 				emit(url, "Remote package install lacks a commit or hash pin.")
+			} else if npm && scGitHubRef.MatchString(trimmedArg) && !scGitHubPin.MatchString(trimmedArg) {
+				emit(trimmedArg, "Remote GitHub package install lacks a commit pin.")
+			}
+		}
+	}
+	for _, run := range scNpxRun.FindAllStringSubmatch(cmd, -1) {
+		var expectPkg, skipNext, endFlags bool
+		for _, tok := range tokenizeShellWords(run[1]) {
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			spec := ""
+			switch {
+			case expectPkg:
+				expectPkg, spec = false, tok
+			case !endFlags && strings.HasPrefix(tok, "-"):
+				switch tok {
+				case "--":
+					endFlags = true
+				case "-p", "--package":
+					expectPkg = true
+				case "-c", "--call":
+					spec = "\x00"
+				case "--registry", "--cache", "--userconfig", "--shell", "--prefix":
+					skipNext = true
+				default:
+					if v, ok := strings.CutPrefix(tok, "--package="); ok {
+						spec = v
+					} else if v, ok := strings.CutPrefix(tok, "-p="); ok {
+						spec = v
+					}
+				}
+			default:
+				spec, endFlags = tok, true
+			}
+			if spec == "\x00" {
+				break
+			}
+			if spec != "" && scGitHubRef.MatchString(spec) && !scGitHubPin.MatchString(spec) {
+				emit(spec, "Unpinned remote GitHub package executed via package runner.")
+			}
+			if endFlags && spec != "" && tok == spec {
+				break
 			}
 		}
 	}

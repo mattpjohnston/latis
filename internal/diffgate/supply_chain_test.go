@@ -302,3 +302,92 @@ func TestDiffGateSupplyChainExemptionApproval(t *testing.T) {
 		t.Fatalf("base approval failed: %+v", baseApproved)
 	}
 }
+
+func TestDiffGateSupplyChain2026RulesAndActionsLock(t *testing.T) {
+	t.Parallel()
+	const (
+		sha1 = "0123456789abcdef0123456789abcdef01234567"
+		sha2 = "fedcba9876543210fedcba9876543210fedcba98"
+	)
+
+	t.Run("template_injection_introduced_and_moved_to_env", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/pr.yml"
+		safe := "on: pull_request\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          TITLE: ${{ github.event.pull_request.title }}\n        run: printf '%s\\n' \"$TITLE\"\n"
+		unsafe := "on: pull_request\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: printf '%s\\n' \"${{ github.event.pull_request.title }}\"\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, safe)
+		r.commitAll("safe base")
+		r.write(wf, unsafe)
+		r.commitAll("introduce template injection")
+		failRes := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if failRes.GateStatus != model.GateFail || len(failRes.Regressions) != 1 || failRes.Regressions[0].RuleID != policy.RuleGateSupplyChainRegression {
+			t.Fatalf("expected 1 LATIS-GATE-006 regression, got %s: %+v", failRes.GateStatus, failRes.Regressions)
+		}
+		if !strings.Contains(failRes.Regressions[0].Message, string(policy.RuleSupplyChainTemplateInjection)) {
+			t.Fatalf("expected LATIS-SC-006 in message, got %q", failRes.Regressions[0].Message)
+		}
+
+		r.write(wf, safe)
+		r.commitAll("bind via env")
+		passRes := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if passRes.GateStatus != model.GatePass || len(passRes.Regressions) != 0 {
+			t.Fatalf("expected GatePass after moving to env, got %s: %+v", passRes.GateStatus, passRes.Regressions)
+		}
+	})
+
+	t.Run("persisted_credentials_newly_introduced_blocks_under_gate_006", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/release.yml"
+		safe := "on: push\npermissions: {contents: read}\njobs:\n  pub:\n    permissions: {contents: write}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@" + sha1 + "\n        with:\n          persist-credentials: false\n      - run: echo publish\n"
+		unsafe := "on: push\npermissions: {contents: read}\njobs:\n  pub:\n    permissions: {contents: write}\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@" + sha1 + "\n      - run: echo publish\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, safe)
+		r.commitAll("base with persist-credentials false")
+		r.write(wf, unsafe)
+		r.commitAll("drop persist-credentials false")
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainPersistedCredentials)) {
+			t.Fatalf("expected 1 LATIS-SC-007 regression, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+	})
+
+	t.Run("actions_lock_tampering_blocks_unchanged_workflow", func(t *testing.T) {
+		t.Parallel()
+		const wf = ".github/workflows/ci.yml"
+		const lock = ".github/actions.lock"
+		workflow := "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+		goodLock := "version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'sha1-" + sha1 + "'\n"
+		badLock := "version: 'v0.0.3'\ndependencies:\n  'actions/checkout@v4':\n    ref: 'v4'\n    commit: 'v4'\n"
+
+		r := newGitTestRepo(t)
+		r.write(wf, workflow)
+		r.write(lock, goodLock)
+		r.commitAll("base locked workflow")
+		r.write(lock, badLock)
+		r.commitAll("corrupt actions.lock entry")
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 1 || !strings.Contains(res.Regressions[0].Message, string(policy.RuleSupplyChainUnpinnedAction)) {
+			t.Fatalf("expected 1 LATIS-SC-001 regression on tampered actions.lock, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+	})
+
+	t.Run("pre_commit_and_npx_github_regressions_gated", func(t *testing.T) {
+		t.Parallel()
+		r := newGitTestRepo(t)
+		r.write(".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/org/hooks\n    rev: "+sha1+"\n")
+		r.write(".github/workflows/ci.yml", "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx -y github:org/tool#"+sha2+"\n")
+		r.commitAll("pinned base")
+
+		r.write(".pre-commit-config.yaml", "repos:\n  - repo: https://github.com/org/hooks\n    rev: v2.0.0\n")
+		r.write(".github/workflows/ci.yml", "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx -y github:org/tool\n")
+		r.commitAll("unpin pre-commit and npx")
+
+		res := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackSupplyChain))
+		if res.GateStatus != model.GateFail || len(res.Regressions) != 2 {
+			t.Fatalf("expected 2 regressions, got %s: %+v", res.GateStatus, res.Regressions)
+		}
+	})
+}

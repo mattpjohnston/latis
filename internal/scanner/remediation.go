@@ -109,14 +109,20 @@ func VerifyFileRemediationWithTrees(
 		}
 	}
 
+	var baseLock, headLock *actionsLockIndex
+	if scanPol.IncludesPack(model.PackSupplyChain) && isCIWorkflowPath(rel) {
+		baseLock = loadActionsLockFromTree(baseTree)
+		headLock = loadActionsLockFromTree(headTree)
+	}
+
 	var baseAssets []model.Asset
 	var basePosture model.FilePosture
 	if len(baseBytes) > 0 {
-		basePosture, _ = scanFileBytesWithContext(rel, baseBytes, scanPol, &baseAssets, nil, baseWAFIdx)
+		basePosture, _ = scanFileBytesWithContext(rel, baseBytes, scanPol, &baseAssets, nil, baseWAFIdx, baseLock)
 	}
 
 	var headAssets []model.Asset
-	headPosture, headCerts := scanFileBytesWithContext(rel, headBytes, scanPol, &headAssets, nil, headWAFIdx)
+	headPosture, headCerts := scanFileBytesWithContext(rel, headBytes, scanPol, &headAssets, nil, headWAFIdx, headLock)
 
 	if isSSHConfigPath(rel) && headPosture.SSH.HasInclude && headTree != nil {
 		resolved, resErr := ResolveSSHConfig(rel, headBytes, headTree)
