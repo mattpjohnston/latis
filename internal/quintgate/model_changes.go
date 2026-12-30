@@ -1,6 +1,7 @@
 package quintgate
 
 import (
+	"fmt"
 	"path"
 	"slices"
 	"sort"
@@ -12,19 +13,183 @@ import (
 
 const maxModelSummaryBytes = 160
 
-// quintGraph indexes Quint declarations and module links using NUL-delimited
-// string keys ("relPath\x00module\x00name" and "relPath\x00module").
-type quintGraph struct {
-	decls  []Declaration
-	byNode map[string][]int
-	links  map[string][]string
+const (
+	linkWild uint8 = iota + 1
+	linkSelect
+	linkAlias
+	linkExpWild
+	linkExpSelect
+	linkExpAlias
+)
+
+type modLink struct {
+	kind     uint8
+	name     string
+	targetMK string
+	instNK   string
 }
 
-func buildQuintGraph(proj *loadedProject) *quintGraph {
+type resolveState struct {
+	mk    string
+	insts []string
+}
+
+// quintGraph indexes Quint declarations, module assumptions, and module links
+// using NUL-delimited string keys ("relPath\x00module\x00name" and "relPath\x00module").
+type quintGraph struct {
+	decls   []Declaration
+	byNode  map[string][]int
+	assumes map[string][]string
+	links   map[string][]modLink
+}
+
+// scanNormTokens splits a normalized Quint token string into tokens while
+// preserving quoted string literals and collapsing `a :: b` into `a::b`.
+func scanNormTokens(src string) []string {
+	var raw []string
+	for i := 0; i < len(src); {
+		if src[i] == ' ' {
+			i++
+			continue
+		}
+		if src[i] == '"' {
+			start := i
+			for i++; i < len(src); i++ {
+				if src[i] == '\\' && i+1 < len(src) {
+					i++
+				} else if src[i] == '"' {
+					i++
+					break
+				}
+			}
+			raw = append(raw, src[start:i])
+			continue
+		}
+		start := i
+		for i < len(src) && src[i] != ' ' {
+			i++
+		}
+		raw = append(raw, src[start:i])
+	}
+	if len(raw) < 3 {
+		return raw
+	}
+	out := make([]string, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == "::" && len(out) > 0 && i+1 < len(raw) {
+			out[len(out)-1] = out[len(out)-1] + "::" + raw[i+1]
+			i++
+			continue
+		}
+		out = append(out, raw[i])
+	}
+	return out
+}
+
+// extractBalancedInstArgs removes the first balanced `( ... )` module instantiation
+// argument list from toks without slicing raw strings. Empty `()` returns hasInst=true
+// with empty argToks; unbalanced parentheses return an error.
+func extractBalancedInstArgs(toks []string) (header, argToks []string, hasInst bool, err error) {
+	openIdx := -1
+	depth := 0
+	for i, t := range toks {
+		switch t {
+		case "(":
+			if openIdx < 0 {
+				openIdx = i
+			}
+			depth++
+		case ")":
+			if depth == 0 {
+				return nil, nil, false, fmt.Errorf("unbalanced ')' in import/module statement")
+			}
+			depth--
+			if depth == 0 && openIdx >= 0 {
+				argToks = toks[openIdx+1 : i]
+				header = make([]string, 0, len(toks)-(i-openIdx+1))
+				header = append(header, toks[:openIdx]...)
+				header = append(header, toks[i+1:]...)
+				return header, argToks, true, nil
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, nil, false, fmt.Errorf("unbalanced '(' in import/module statement")
+	}
+	return toks, nil, false, nil
+}
+
+// extractInstArgBody extracts the RHS argument expressions from a parameterized
+// module instantiation (e.g., `MAX = limit, MIN = lo` -> `limit , lo`) so dependency
+// traversal traces identifiers evaluated in the declaring module's scope.
+func extractInstArgBody(argToks []string) string {
+	if len(argToks) == 0 {
+		return ""
+	}
+	var out []string
+	appendSeg := func(seg []string) {
+		if len(seg) == 0 {
+			return
+		}
+		depth := 0
+		eqIdx := -1
+		for i, t := range seg {
+			switch t {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth > 0 {
+					depth--
+				}
+			case "=":
+				if depth == 0 {
+					eqIdx = i
+				}
+			}
+			if eqIdx >= 0 {
+				break
+			}
+		}
+		rhs := seg
+		if eqIdx >= 0 {
+			rhs = seg[eqIdx+1:]
+		}
+		if len(rhs) == 0 {
+			return
+		}
+		if len(out) > 0 {
+			out = append(out, ",")
+		}
+		out = append(out, rhs...)
+	}
+
+	depth := 0
+	segStart := 0
+	for i, t := range argToks {
+		switch t {
+		case "(", "[", "{":
+			depth++
+		case ")", "]", "}":
+			if depth > 0 {
+				depth--
+			}
+		case ",":
+			if depth == 0 {
+				appendSeg(argToks[segStart:i])
+				segStart = i + 1
+			}
+		}
+	}
+	appendSeg(argToks[segStart:])
+	return strings.Join(out, " ")
+}
+
+func buildQuintGraph(proj *loadedProject) (*quintGraph, error) {
 	decls := proj.decls[:len(proj.decls):len(proj.decls)]
 	g := &quintGraph{
-		byNode: make(map[string][]int, len(decls)),
-		links:  make(map[string][]string),
+		byNode:  make(map[string][]int, len(decls)),
+		assumes: make(map[string][]string),
+		links:   make(map[string][]modLink),
 	}
 	for i := range decls {
 		d := &decls[i]
@@ -32,7 +197,7 @@ func buildQuintGraph(proj *loadedProject) *quintGraph {
 		nk := mk + "\x00" + d.Name
 		g.byNode[nk] = append(g.byNode[nk], i)
 		if d.Kind == DeclAssume {
-			g.links[mk] = append(g.links[mk], "i\x00"+nk)
+			g.assumes[mk] = append(g.assumes[mk], nk)
 		}
 	}
 	for fi := range proj.files {
@@ -50,48 +215,72 @@ func buildQuintGraph(proj *loadedProject) *quintGraph {
 				}
 			}
 
-			stmt = strings.ReplaceAll(stmt, " :: ", "::")
-			var instArg string
-			if l := strings.Index(stmt, " ( "); l >= 0 {
-				if r := strings.LastIndex(stmt, " )"); r > l {
-					instArg = stmt[l+3 : r]
-					stmt = stmt[:l] + stmt[r+2:]
-				}
+			header, argToks, hasInst, err := extractBalancedInstArgs(scanNormTokens(stmt))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", f.relPath, err)
 			}
-			toks := strings.Fields(stmt)
-			if len(toks) < 2 {
+			if len(header) < 2 {
 				continue
 			}
 
-			src, alias, sel := toks[1], "", ":"+toks[1]
+			isExport := header[0] == "export"
+			src := header[1]
+			alias := ""
+			var kind uint8
+			var linkName string
 			switch {
-			case toks[0] == "module":
-				if len(toks) < 4 || toks[2] != "=" {
+			case header[0] == "module":
+				if len(header) < 4 || header[2] != "=" {
 					continue
 				}
-				src, alias, sel = toks[3], toks[1], ":"+toks[1]
-			case len(toks) >= 4 && toks[2] == ".":
-				sel = "." + toks[3]
-			case len(toks) >= 4 && toks[2] == "as":
-				alias, sel = toks[3], ":"+toks[3]
-			}
-			if toks[0] == "export" {
-				sel = "e" + sel
+				alias = header[1]
+				src = header[3]
+				kind = linkAlias
+				linkName = alias
+			case len(header) >= 4 && header[2] == ".":
+				if header[3] == "*" {
+					kind = linkWild
+					if isExport {
+						kind = linkExpWild
+					}
+				} else {
+					kind = linkSelect
+					if isExport {
+						kind = linkExpSelect
+					}
+					linkName = header[3]
+				}
+			case len(header) >= 4 && header[2] == "as":
+				alias = header[3]
+				kind = linkAlias
+				if isExport {
+					kind = linkExpAlias
+				}
+				linkName = alias
+			default:
+				kind = linkAlias
+				if isExport {
+					kind = linkExpAlias
+				}
+				linkName = src
 			}
 
 			targetMK := tf + "\x00" + src
+			inheritedInst := ""
 			if fromPath == "" {
-				prefix := ":" + src + "\x00"
 				for j := len(g.links[mk]) - 1; j >= 0; j-- {
-					if resolved, ok := strings.CutPrefix(g.links[mk][j], prefix); ok {
-						targetMK = resolved
+					l := g.links[mk][j]
+					if l.kind == linkAlias && l.name == src {
+						targetMK = l.targetMK
+						inheritedInst = l.instNK
+						tf, _, _ = strings.Cut(targetMK, "\x00")
 						break
 					}
 				}
 			}
-			g.links[mk] = append(g.links[mk], sel+"\x00"+targetMK)
 
-			if instArg != "" && toks[0] != "export" {
+			instNK := inheritedInst
+			if hasInst && !isExport {
 				target := src
 				if alias != "" && alias != src {
 					target = alias + "=" + src
@@ -100,67 +289,196 @@ func buildQuintGraph(proj *loadedProject) *quintGraph {
 				if owner != "" {
 					qName = owner + "." + target
 				}
+				sig := "()"
+				if len(argToks) > 0 {
+					sig = strings.Join(argToks, " ")
+				}
 				nk := mk + "\x00" + target + "\x01" + tf
 				decls = append(decls, Declaration{
-					File: f.relPath, Module: owner, Name: target, FullName: qName, SignatureNormalized: instArg,
+					File:                f.relPath,
+					Module:              owner,
+					Name:                target,
+					FullName:            qName,
+					BodyNormalized:      extractInstArgBody(argToks),
+					SignatureNormalized: sig,
 				})
 				g.byNode[nk] = append(g.byNode[nk], len(decls)-1)
-				g.links[mk] = append(g.links[mk], "i\x00"+nk)
+				instNK = nk
 			}
+
+			g.links[mk] = append(g.links[mk], modLink{
+				kind:     kind,
+				name:     linkName,
+				targetMK: targetMK,
+				instNK:   instNK,
+			})
 		}
 	}
 	g.decls = decls
-	return g
+	return g, nil
 }
 
-func resolveQuintRef(g *quintGraph, file, mod, rawRef string) []string {
+func appendStateInst(insts []string, inst string) []string {
+	if inst == "" || slices.Contains(insts, inst) {
+		return insts
+	}
+	return append(slices.Clone(insts), inst)
+}
+
+func resolveQuintRef(g *quintGraph, file, mod, rawRef string) (matches, usedInsts []string) {
 	mk := file + "\x00" + mod
-	var matches, seeds []string
-	qual, name := "", rawRef
-	if idx := strings.LastIndex(rawRef, "::"); idx >= 0 {
-		qual, name = rawRef[:idx], rawRef[idx+2:]
+	parts := strings.Split(rawRef, "::")
+	leaf := parts[len(parts)-1]
+	var leafSeeds []resolveState
+
+	if len(parts) == 1 {
+		if local := mk + "\x00" + leaf; len(g.byNode[local]) > 0 {
+			return []string{local}, nil
+		}
+		for scope := mk; ; scope = file + "\x00" {
+			for _, l := range g.links[scope] {
+				if l.kind == linkWild || (l.kind == linkSelect && l.name == leaf) {
+					leafSeeds = append(leafSeeds, resolveState{
+						mk:    l.targetMK,
+						insts: appendStateInst(nil, l.instNK),
+					})
+				}
+			}
+			if scope == file+"\x00" {
+				break
+			}
+		}
+	} else {
+		segs := parts[:len(parts)-1]
 		if lit := mk + "\x00" + rawRef; len(g.byNode[lit]) > 0 {
 			matches = append(matches, lit)
 		}
-		seeds = append(seeds, file+"\x00"+qual)
-		if mod != "" {
-			seeds = append(seeds, file+"\x00"+mod+"."+qual)
-		}
-	} else if local := mk + "\x00" + name; len(g.byNode[local]) > 0 {
-		return []string{local}
-	}
+		qualPrefix := strings.Join(segs, "::")
 
-	want := "." + name
-	if qual != "" {
-		want = ":" + qual
-	}
-	for scope := mk; ; scope = file + "\x00" {
-		for _, link := range g.links[scope] {
-			if sel, target, _ := strings.Cut(link, "\x00"); sel == want || (qual == "" && sel == ".*") {
-				seeds = append(seeds, target)
+		// Resolve first namespace segment from explicit imports/aliases first so
+		// instantiation links take precedence over implicit same-file module lookups.
+		seg0 := segs[0]
+		var frontier, wildQueue []resolveState
+		for scope := mk; ; scope = file + "\x00" {
+			for _, l := range g.links[scope] {
+				switch l.kind {
+				case linkAlias:
+					if l.name == qualPrefix {
+						leafSeeds = append(leafSeeds, resolveState{
+							mk:    l.targetMK,
+							insts: appendStateInst(nil, l.instNK),
+						})
+					}
+					if l.name == seg0 {
+						frontier = append(frontier, resolveState{
+							mk:    l.targetMK,
+							insts: appendStateInst(nil, l.instNK),
+						})
+					}
+				case linkWild:
+					wildQueue = append(wildQueue, resolveState{
+						mk:    l.targetMK,
+						insts: appendStateInst(nil, l.instNK),
+					})
+				}
+			}
+			if scope == file+"\x00" {
+				break
 			}
 		}
-		if scope == file+"\x00" {
-			break
+		frontier = append(frontier, resolveState{mk: file + "\x00" + seg0})
+		if mod != "" {
+			frontier = append(frontier, resolveState{mk: file + "\x00" + mod + "." + seg0})
 		}
+		leafSeeds = append(leafSeeds, resolveState{mk: file + "\x00" + qualPrefix})
+		if mod != "" {
+			leafSeeds = append(leafSeeds, resolveState{mk: file + "\x00" + mod + "." + qualPrefix})
+		}
+		if len(wildQueue) > 0 {
+			visitedWild := make(map[string]bool, len(wildQueue))
+			for len(wildQueue) > 0 {
+				cur := wildQueue[0]
+				wildQueue = wildQueue[1:]
+				if visitedWild[cur.mk] {
+					continue
+				}
+				visitedWild[cur.mk] = true
+				for _, l := range g.links[cur.mk] {
+					switch l.kind {
+					case linkExpAlias:
+						if l.name == seg0 {
+							frontier = append(frontier, resolveState{
+								mk:    l.targetMK,
+								insts: appendStateInst(cur.insts, l.instNK),
+							})
+						}
+					case linkExpWild:
+						wildQueue = append(wildQueue, resolveState{
+							mk:    l.targetMK,
+							insts: appendStateInst(cur.insts, l.instNK),
+						})
+					}
+				}
+			}
+		}
+
+		// Resolve each subsequent namespace segment across qualified and wildcard re-exports.
+		for _, seg := range segs[1:] {
+			var nextFrontier []resolveState
+			visitedStep := make(map[string]bool, len(frontier))
+			bfs := frontier
+			for len(bfs) > 0 {
+				cur := bfs[0]
+				bfs = bfs[1:]
+				if visitedStep[cur.mk] {
+					continue
+				}
+				visitedStep[cur.mk] = true
+				nextFrontier = append(nextFrontier, resolveState{
+					mk:    cur.mk + "." + seg,
+					insts: cur.insts,
+				})
+				for _, l := range g.links[cur.mk] {
+					switch l.kind {
+					case linkExpAlias:
+						if l.name == seg {
+							nextFrontier = append(nextFrontier, resolveState{
+								mk:    l.targetMK,
+								insts: appendStateInst(cur.insts, l.instNK),
+							})
+						}
+					case linkExpWild:
+						bfs = append(bfs, resolveState{
+							mk:    l.targetMK,
+							insts: appendStateInst(cur.insts, l.instNK),
+						})
+					}
+				}
+			}
+			frontier = nextFrontier
+		}
+		leafSeeds = append(leafSeeds, frontier...)
 	}
 
-	if len(seeds) > 0 {
-		wantExp := "e." + name
-		visited := make(map[string]bool, len(seeds))
-		for len(seeds) > 0 {
-			cur := seeds[0]
-			seeds = seeds[1:]
-			if visited[cur] {
+	if len(leafSeeds) > 0 {
+		visitedLeaf := make(map[string]bool, len(leafSeeds))
+		for len(leafSeeds) > 0 {
+			cur := leafSeeds[0]
+			leafSeeds = leafSeeds[1:]
+			if visitedLeaf[cur.mk] {
 				continue
 			}
-			visited[cur] = true
-			if direct := cur + "\x00" + name; len(g.byNode[direct]) > 0 {
+			visitedLeaf[cur.mk] = true
+			if direct := cur.mk + "\x00" + leaf; len(g.byNode[direct]) > 0 {
 				matches = append(matches, direct)
+				usedInsts = append(usedInsts, cur.insts...)
 			}
-			for _, link := range g.links[cur] {
-				if sel, target, _ := strings.Cut(link, "\x00"); sel == "e.*" || sel == wantExp {
-					seeds = append(seeds, target)
+			for _, l := range g.links[cur.mk] {
+				if l.kind == linkExpWild || (l.kind == linkExpSelect && l.name == leaf) {
+					leafSeeds = append(leafSeeds, resolveState{
+						mk:    l.targetMK,
+						insts: appendStateInst(cur.insts, l.instNK),
+					})
 				}
 			}
 		}
@@ -169,22 +487,48 @@ func resolveQuintRef(g *quintGraph, file, mod, rawRef string) []string {
 		sort.Strings(matches)
 		matches = compactStrings(matches)
 	}
-	return matches
+	if len(usedInsts) > 1 {
+		sort.Strings(usedInsts)
+		usedInsts = compactStrings(usedInsts)
+	}
+	return matches, usedInsts
+}
+
+func isIdentRef(t string) bool {
+	if len(t) == 0 || t == "_" {
+		return false
+	}
+	c := t[0]
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
+}
+
+func mergeSortedTargets(dst, add []string) []string {
+	if len(add) == 0 {
+		return dst
+	}
+	dst = append(dst, add...)
+	if len(dst) > 1 {
+		sort.Strings(dst)
+		dst = compactStrings(dst)
+	}
+	return dst
 }
 
 func traverseQuintGraph(g *quintGraph, roots []string, rootMods map[string]uint8) (map[string]bool, map[string][]string) {
 	reachable := make(map[string]bool)
-	edges := make(map[string][]string)
+	bindings := make(map[string][]string)
 	queue := append([]string(nil), roots...)
 
-	for mk, mask := range rootMods {
+	for mk := range rootMods {
 		f, m, _ := strings.Cut(mk, "\x00")
 		for _, entry := range [2]string{"init", "step"} {
-			ts := resolveQuintRef(g, f, m, entry)
-			if mask == 3 {
-				edges["\x00"+mk+"\x00"+entry] = ts
+			ts, insts := resolveQuintRef(g, f, m, entry)
+			if len(ts) > 0 {
+				bk := "\x00" + mk + "\x00" + entry
+				bindings[bk] = mergeSortedTargets(bindings[bk], ts)
+				queue = append(queue, ts...)
+				queue = append(queue, insts...)
 			}
-			queue = append(queue, ts...)
 		}
 	}
 
@@ -198,12 +542,8 @@ func traverseQuintGraph(g *quintGraph, roots []string, rootMods map[string]uint8
 		reachable[cur] = true
 
 		d0 := &g.decls[idxs[0]]
-		for _, link := range g.links[d0.File+"\x00"+d0.Module] {
-			if ik, ok := strings.CutPrefix(link, "i\x00"); ok {
-				queue = append(queue, ik)
-			}
-		}
-		var out []string
+		queue = append(queue, g.assumes[d0.File+"\x00"+d0.Module]...)
+
 		for _, idx := range idxs {
 			d := &g.decls[idx]
 			var params map[string]bool
@@ -216,32 +556,9 @@ func traverseQuintGraph(g *quintGraph, roots []string, rootMods map[string]uint8
 					}
 				}
 			}
-			src := strings.ReplaceAll(d.BodyNormalized, " :: ", "::")
+			toks := scanNormTokens(d.BodyNormalized)
 			skipNext := false
-			for i := 0; i < len(src); {
-				c := src[i]
-				if c == ' ' {
-					i++
-					continue
-				}
-				if c == '"' {
-					for i++; i < len(src); i++ {
-						if src[i] == '\\' && i+1 < len(src) {
-							i++
-						} else if src[i] == '"' {
-							i++
-							break
-						}
-					}
-					skipNext = false
-					continue
-				}
-				j := i
-				for j < len(src) && src[j] != ' ' {
-					j++
-				}
-				t := src[i:j]
-				i = j
+			for i, t := range toks {
 				if skipNext {
 					skipNext = false
 					continue
@@ -250,22 +567,22 @@ func traverseQuintGraph(g *quintGraph, roots []string, rootMods map[string]uint8
 					skipNext = true
 					continue
 				}
-				if i+2 <= len(src) && src[i:i+2] == " :" && (i+2 == len(src) || src[i+2] == ' ') {
+				if i+1 < len(toks) && toks[i+1] == ":" {
 					continue
 				}
-				if t != "_" && (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80) && !params[t] {
-					out = append(out, resolveQuintRef(g, d.File, d.Module, t)...)
+				if isIdentRef(t) && !params[t] {
+					ts, insts := resolveQuintRef(g, d.File, d.Module, t)
+					if len(ts) > 0 {
+						bk := cur + "\x00" + t
+						bindings[bk] = mergeSortedTargets(bindings[bk], ts)
+						queue = append(queue, ts...)
+						queue = append(queue, insts...)
+					}
 				}
 			}
 		}
-		if len(out) > 1 {
-			sort.Strings(out)
-			out = compactStrings(out)
-		}
-		edges[cur] = out
-		queue = append(queue, out...)
 	}
-	return reachable, edges
+	return reachable, bindings
 }
 
 func nodeSig(g *quintGraph, idxs []int) string {
@@ -284,10 +601,13 @@ func nodeSig(g *quintGraph, idxs []int) string {
 	return strings.Join(parts, " ; ")
 }
 
-func appendModelChange(out *[]ModelChange, kind string, ref *Declaration, baseFile, headFile, baseSig, headSig string) {
+func appendModelChange(out *[]ModelChange, kind string, ref *Declaration, baseFile, headFile, baseSig, headSig, detail string) {
 	file := headFile
 	if file == "" {
 		file = baseFile
+	}
+	if detail == "" {
+		detail = ref.FullName + " (" + file + "): " + kind
 	}
 	mc := ModelChange{
 		Kind:          kind,
@@ -295,7 +615,7 @@ func appendModelChange(out *[]ModelChange, kind string, ref *Declaration, baseFi
 		DeclKind:      ref.Kind,
 		BaseFile:      baseFile,
 		HeadFile:      headFile,
-		Detail:        ref.FullName + " (" + file + "): " + kind,
+		Detail:        detail,
 	}
 	if baseSig != "" {
 		mc.BaseDigest = receipt.SHA256Digest([]byte(baseSig))
@@ -308,12 +628,35 @@ func appendModelChange(out *[]ModelChange, kind string, ref *Declaration, baseFi
 	*out = append(*out, mc)
 }
 
-func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, inductiveInv string) []ModelChange {
+func bindingSourceLabel(sourceNode string, baseG, headG *quintGraph) string {
+	if strings.HasPrefix(sourceNode, "\x00") {
+		f, m, _ := strings.Cut(sourceNode[1:], "\x00")
+		if m != "" {
+			return m
+		}
+		return f
+	}
+	if hl := headG.byNode[sourceNode]; len(hl) > 0 {
+		return headG.decls[hl[0]].FullName
+	}
+	if bl := baseG.byNode[sourceNode]; len(bl) > 0 {
+		return baseG.decls[bl[0]].FullName
+	}
+	return sourceNode
+}
+
+func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, inductiveInv string) ([]ModelChange, error) {
 	trackedReq := normalizeNameList(append(append([]string(nil), invariants...), inductiveInv))
 	explicitProps := len(invariants) > 0 || inductiveInv != ""
 
-	baseG := buildQuintGraph(baseProj)
-	headG := buildQuintGraph(headProj)
+	baseG, err := buildQuintGraph(baseProj)
+	if err != nil {
+		return nil, fmt.Errorf("base graph: %w", err)
+	}
+	headG, err := buildQuintGraph(headProj)
+	if err != nil {
+		return nil, fmt.Errorf("head graph: %w", err)
+	}
 
 	rootMods := make(map[string]uint8)
 	var sideRoots [2][]string
@@ -331,16 +674,26 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 		}
 	}
 
-	reachBase, baseEdges := traverseQuintGraph(baseG, sideRoots[0], rootMods)
-	reachHead, headEdges := traverseQuintGraph(headG, sideRoots[1], rootMods)
+	reachBase, baseBindings := traverseQuintGraph(baseG, sideRoots[0], rootMods)
+	reachHead, headBindings := traverseQuintGraph(headG, sideRoots[1], rootMods)
 
 	var changes []ModelChange
-	reported := make(map[string]bool)
+	nodeChanged := make(map[string]bool)
 
+	nodeSet := make(map[string]struct{}, len(reachBase)+len(reachHead))
 	for nk := range reachBase {
-		reachHead[nk] = true
+		nodeSet[nk] = struct{}{}
 	}
 	for nk := range reachHead {
+		nodeSet[nk] = struct{}{}
+	}
+	nodeKeys := make([]string, 0, len(nodeSet))
+	for nk := range nodeSet {
+		nodeKeys = append(nodeKeys, nk)
+	}
+	sort.Strings(nodeKeys)
+
+	for _, nk := range nodeKeys {
 		bl, hl := baseG.byNode[nk], headG.byNode[nk]
 		var bd, hd *Declaration
 		if len(bl) > 0 {
@@ -369,39 +722,109 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 			kind = "modified"
 		}
 		if kind != "" {
-			appendModelChange(&changes, kind, ref, bf, hf, bSig, hSig)
-			reported[nk] = true
+			appendModelChange(&changes, kind, ref, bf, hf, bSig, hSig, "")
+			nodeChanged[nk] = true
 		}
 	}
 
-	for nk, ht := range headEdges {
-		bt, ok := baseEdges[nk]
-		if !ok || reported[nk] {
+	bindingSet := make(map[string]struct{}, len(baseBindings)+len(headBindings))
+	for bk := range baseBindings {
+		bindingSet[bk] = struct{}{}
+	}
+	for bk := range headBindings {
+		bindingSet[bk] = struct{}{}
+	}
+	bindingKeys := make([]string, 0, len(bindingSet))
+	for bk := range bindingSet {
+		bindingKeys = append(bindingKeys, bk)
+	}
+	sort.Strings(bindingKeys)
+
+	for _, bk := range bindingKeys {
+		lastSep := strings.LastIndexByte(bk, 0)
+		if lastSep <= 0 {
 			continue
 		}
+		sourceNode := bk[:lastSep]
+		rawRef := bk[lastSep+1:]
+
+		if strings.HasPrefix(sourceNode, "\x00") {
+			if rootMods[sourceNode[1:]] != 3 {
+				continue
+			}
+		} else if !reachBase[sourceNode] || !reachHead[sourceNode] || nodeChanged[sourceNode] {
+			continue
+		}
+
+		bt := baseBindings[bk]
+		ht := headBindings[bk]
+		if slices.Equal(bt, ht) {
+			continue
+		}
+
+		var added, removed []string
 		for _, h := range ht {
-			if reported[h] || slices.Contains(bt, h) {
-				continue
+			if !slices.Contains(bt, h) {
+				added = append(added, h)
 			}
-			hl := headG.byNode[h]
-			if len(hl) == 0 {
-				continue
+		}
+		for _, b := range bt {
+			if !slices.Contains(ht, b) {
+				removed = append(removed, b)
 			}
-			hd := &headG.decls[hl[0]]
-			if isTrackedSpecDecl(hd, trackedReq) {
-				continue
-			}
-			kind, bf, bSig := "rebound", "", ""
-			for _, b := range bt {
-				if !slices.Contains(ht, b) {
+		}
+
+		srcLabel := bindingSourceLabel(sourceNode, baseG, headG)
+		if len(added) > 0 {
+			for _, h := range added {
+				hl := headG.byNode[h]
+				if len(hl) == 0 {
+					continue
+				}
+				hd := &headG.decls[hl[0]]
+				if isTrackedSpecDecl(hd, trackedReq) {
+					continue
+				}
+				kind, bf, bSig, fromName := "rebound", "", "", ""
+				for _, b := range removed {
 					if bl := baseG.byNode[b]; len(bl) > 0 && baseG.decls[bl[0]].Name == hd.Name {
-						kind, bf, bSig = "shadowed", baseG.decls[bl[0]].File, nodeSig(baseG, bl)
+						kind = "shadowed"
+						bf = baseG.decls[bl[0]].File
+						bSig = nodeSig(baseG, bl)
+						fromName = baseG.decls[bl[0]].FullName
 						break
 					}
 				}
+				if fromName == "" && len(removed) > 0 {
+					if bl := baseG.byNode[removed[0]]; len(bl) > 0 {
+						bf = baseG.decls[bl[0]].File
+						bSig = nodeSig(baseG, bl)
+						fromName = baseG.decls[bl[0]].FullName
+					}
+				}
+				detail := fmt.Sprintf("%s (%s): %s for %s ref %s", hd.FullName, hd.File, kind, srcLabel, rawRef)
+				if fromName != "" {
+					detail += " (was " + fromName + ")"
+				}
+				appendModelChange(&changes, kind, hd, bf, hd.File, bSig, nodeSig(headG, hl), detail)
 			}
-			appendModelChange(&changes, kind, hd, bf, hd.File, bSig, nodeSig(headG, hl))
-			reported[h] = true
+			continue
+		}
+
+		for _, b := range removed {
+			if nodeChanged[b] {
+				continue
+			}
+			bl := baseG.byNode[b]
+			if len(bl) == 0 {
+				continue
+			}
+			bd := &baseG.decls[bl[0]]
+			if isTrackedSpecDecl(bd, trackedReq) {
+				continue
+			}
+			detail := fmt.Sprintf("%s (%s): unbound for %s ref %s", bd.FullName, bd.File, srcLabel, rawRef)
+			appendModelChange(&changes, "unbound", bd, bd.File, "", nodeSig(baseG, bl), "", detail)
 		}
 	}
 
@@ -413,7 +836,13 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 		if a.BaseFile != b.BaseFile {
 			return a.BaseFile < b.BaseFile
 		}
-		return a.HeadFile < b.HeadFile
+		if a.HeadFile != b.HeadFile {
+			return a.HeadFile < b.HeadFile
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.Detail < b.Detail
 	})
-	return changes
+	return changes, nil
 }

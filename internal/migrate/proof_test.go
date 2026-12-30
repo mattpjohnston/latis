@@ -1,6 +1,7 @@
 package migrate_test
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1921,6 +1922,15 @@ func TestProofQuintModelChangesVerifyStepAndReceiptReplay(t *testing.T) {
 	if verNoOwnerApproval.ChangeAccepted {
 		t.Fatalf("agent self-approved receipt must be rejected without owner approval on receipt verify: %+v", verNoOwnerApproval)
 	}
+	if verNoOwnerApproval.ScopeCompleteness == receipt.ScopeComplete {
+		t.Fatalf("expected downgraded scope completeness without owner approval, got %q", verNoOwnerApproval.ScopeCompleteness)
+	}
+	if len(verNoOwnerApproval.Obligations) == 0 || verNoOwnerApproval.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected effective obligation outcome unknown without owner approval, got %+v", verNoOwnerApproval.Obligations)
+	}
+	if verNoOwnerApproval.Receipt == nil || len(verNoOwnerApproval.Receipt.Obligations) == 0 || verNoOwnerApproval.Receipt.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected original receipt obligation preserved as proven, got %+v", verNoOwnerApproval.Receipt)
+	}
 	verWithOwnerApproval, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
 		ReceiptPath:         approvedRcptPath,
 		RepoRoot:            dir,
@@ -1996,6 +2006,35 @@ func TestProofQuintModelChangesVerifyStepAndReceiptReplay(t *testing.T) {
 	}
 	if !verClean.ChangeAccepted || verClean.Replay != receipt.ReplayMatched {
 		t.Fatalf("expected unchanged spec receipt accepted, got %+v", verClean)
+	}
+
+	// 4b. Explicit empty model_changes payload ([]) on an otherwise clean receipt is preserved and fails closed.
+	emptyMCRcpt := loadReceiptFromDisk(t, cleanRcptPath)
+	emptyMCRcpt.ModelChanges = json.RawMessage(`[]`)
+	if sealErr := receipt.NormalizeAndSeal(emptyMCRcpt); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal explicit empty model_changes receipt: %v", sealErr)
+	}
+	emptyMCRcptBytes, err := json.MarshalIndent(emptyMCRcpt, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal emptyMCRcpt: %v", err)
+	}
+	emptyMCRcptPath := filepath.Join(t.TempDir(), "empty-mc-receipt.json")
+	if writeErr := os.WriteFile(emptyMCRcptPath, emptyMCRcptBytes, 0o600); writeErr != nil {
+		t.Fatalf("write emptyMCRcpt: %v", writeErr)
+	}
+	verEmptyMC, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: emptyMCRcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   false,
+		LookPath:    lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt explicit empty model_changes: %v", err)
+	}
+	if verEmptyMC.ChangeAccepted || verEmptyMC.Replay != receipt.ReplayMismatch || verEmptyMC.ScopeCompleteness == receipt.ScopeComplete ||
+		len(verEmptyMC.Obligations) == 0 || verEmptyMC.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected explicit [] model_changes rejected with replay mismatch, non-complete scope, and unknown obligation, got %+v", verEmptyMC)
 	}
 
 	// 5. Weakened invariant remains disproven/spec_weakened even with ApproveModelChanges=true.

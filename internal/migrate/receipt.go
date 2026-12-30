@@ -494,7 +494,7 @@ func canonicalModelChanges(raw json.RawMessage, checks []CheckResult) (json.RawM
 			}
 		}
 	}
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) {
+	if len(trimmed) == 0 {
 		return nil, nil
 	}
 	canon, err := receipt.CanonicalJSON(json.RawMessage(trimmed))

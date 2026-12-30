@@ -3239,6 +3239,9 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 	// 2. Receipt carrying model_changes[] fails closed unless explicitly owner-approved, even when signed.
 	withMC := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
 	withMC.TrustedProducer = receipt.ProducerVerified
+	if st, _ := receipt.EvaluateScopeCompleteness(withMC.Receipt, nil); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet for unapproved model_changes even without manifest, got %q", st)
+	}
 	if st, _ := receipt.EvaluateScopeCompleteness(withMC.Receipt, manifest); st != receipt.ScopeManifestUnmet {
 		t.Fatalf("expected ScopeManifestUnmet for unapproved model_changes, got %q", st)
 	}
@@ -3249,6 +3252,15 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 	if rejected.ChangeAccepted {
 		t.Fatalf("expected unapproved model_changes receipt rejected, got %+v", rejected)
 	}
+	if rejected.ScopeCompleteness == receipt.ScopeComplete {
+		t.Fatalf("expected downgraded non-complete scope for unapproved model_changes, got %q", rejected.ScopeCompleteness)
+	}
+	if len(rejected.Obligations) != 1 || rejected.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected effective obligation outcome downgraded to unknown, got %+v", rejected.Obligations)
+	}
+	if rejected.Receipt == nil || len(rejected.Receipt.Obligations) != 1 || rejected.Receipt.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected original signed receipt obligation preserved as proven, got %+v", rejected.Receipt)
+	}
 	rendered := receipt.RenderVerifyText(&rejected)
 	if !strings.Contains(rendered, "model_changes") || !strings.Contains(rendered, "--approve-model-changes") {
 		t.Fatalf("expected RenderVerifyText to explain unapproved model_changes and next hint:\n%s", rendered)
@@ -3256,30 +3268,61 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 
 	// 3. Explicit owner approval permits acceptance when verdict and obligations pass.
 	withMC.ApproveModelChanges = true
-	if accepted := receipt.EvaluateAcceptance(withMC); !accepted.ChangeAccepted {
-		t.Fatalf("expected owner-approved model_changes receipt accepted, got %+v", accepted)
+	accepted := receipt.EvaluateAcceptance(withMC)
+	if !accepted.ChangeAccepted || accepted.ScopeCompleteness != receipt.ScopeComplete ||
+		len(accepted.Obligations) != 1 || accepted.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected owner-approved model_changes receipt accepted with complete/proven summary, got %+v", accepted)
 	}
 
-	// 4. Assumption-only model_changed_since_base (even with omitted model_changes) also fails closed.
+	// 4. Assumption-only model_changed_since_base (even with omitted model_changes) also fails closed
+	// and downgrades effective obligation and scope while preserving original signed evidence.
 	assumpOnly := makeQuintReceipt(t, nil, []string{"checker:quint", receipt.ModelChangedAssumption})
+	assumpOnly.TrustedProducer = receipt.ProducerVerified
+	if st, _ := receipt.EvaluateScopeCompleteness(assumpOnly.Receipt, nil); st != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected ScopeManifestUnmet without manifest for model_changed_since_base assumption, got %q", st)
+	}
 	if st, _ := receipt.EvaluateScopeCompleteness(assumpOnly.Receipt, manifest); st != receipt.ScopeManifestUnmet {
 		t.Fatalf("expected ScopeManifestUnmet for model_changed_since_base assumption, got %q", st)
 	}
-	if got := receipt.EvaluateAcceptance(assumpOnly); got.ChangeAccepted {
-		t.Fatalf("expected assumption-only model_changed_since_base rejected, got %+v", got)
+	gotAssump := receipt.EvaluateAcceptance(assumpOnly)
+	if gotAssump.ChangeAccepted || gotAssump.ScopeCompleteness == receipt.ScopeComplete ||
+		len(gotAssump.Obligations) != 1 || gotAssump.Obligations[0].Outcome != model.OutcomeUnknown ||
+		gotAssump.Receipt.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected assumption-only model_changed_since_base rejected with downgraded effective summary, got %+v", gotAssump)
+	}
+	assumpOnly.ApproveModelChanges = true
+	if gotAssumpApproved := receipt.EvaluateAcceptance(assumpOnly); !gotAssumpApproved.ChangeAccepted ||
+		gotAssumpApproved.ScopeCompleteness != receipt.ScopeComplete ||
+		gotAssumpApproved.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected assumption-only model_changed_since_base accepted with approval, got %+v", gotAssumpApproved)
 	}
 
 	// 5. model_changes[] without the obligation assumption also fails closed.
 	mcOnly := makeQuintReceipt(t, sampleMC, []string{"checker:quint"})
-	if got := receipt.EvaluateAcceptance(mcOnly); got.ChangeAccepted {
-		t.Fatalf("expected model_changes-only receipt rejected, got %+v", got)
+	if got := receipt.EvaluateAcceptance(mcOnly); got.ChangeAccepted || got.ScopeCompleteness == receipt.ScopeComplete ||
+		got.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected model_changes-only receipt rejected with downgraded summary, got %+v", got)
 	}
 
-	// 6. Empty array [] or null in model_changes does not trigger false rejection.
-	for _, emptyRaw := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`null`)} {
+	// 6. Explicit empty model_changes payloads ([], null, {}, [ ]) require approval; only omitted model_changes passes without approval.
+	for _, emptyRaw := range []json.RawMessage{
+		json.RawMessage(`[]`),
+		json.RawMessage(`null`),
+		json.RawMessage(`{}`),
+		json.RawMessage(`[ ]`),
+	} {
 		in := makeQuintReceipt(t, emptyRaw, []string{"checker:quint"})
-		if got := receipt.EvaluateAcceptance(in); !got.ChangeAccepted {
-			t.Fatalf("expected empty model_changes %s accepted, got %+v", string(emptyRaw), got)
+		if st, _ := receipt.EvaluateScopeCompleteness(in.Receipt, nil); st != receipt.ScopeManifestUnmet {
+			t.Fatalf("expected ScopeManifestUnmet for explicit model_changes %s, got %q", string(emptyRaw), st)
+		}
+		got := receipt.EvaluateAcceptance(in)
+		if got.ChangeAccepted || got.ScopeCompleteness == receipt.ScopeComplete ||
+			len(got.Obligations) != 1 || got.Obligations[0].Outcome != model.OutcomeUnknown {
+			t.Fatalf("expected explicit model_changes %s rejected with downgraded summary, got %+v", string(emptyRaw), got)
+		}
+		in.ApproveModelChanges = true
+		if approved := receipt.EvaluateAcceptance(in); !approved.ChangeAccepted {
+			t.Fatalf("expected explicit model_changes %s accepted when approved, got %+v", string(emptyRaw), approved)
 		}
 	}
 }

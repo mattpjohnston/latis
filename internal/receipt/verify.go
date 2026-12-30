@@ -1,6 +1,7 @@
 package receipt
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
@@ -153,27 +154,20 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func receiptHasModelChanges(r *Receipt) bool {
+func receiptHasExplicitModelChanges(r *Receipt) bool {
 	if r == nil {
 		return false
 	}
-	var buf [5]byte
-	n := 0
-	for _, c := range r.ModelChanges {
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			continue
-		}
-		if n == len(buf) {
-			return true
-		}
-		buf[n] = c
-		n++
-	}
-	if s := string(buf[:n]); s != "" && s != "null" && s != "[]" && s != "{}" {
+	return len(bytes.TrimSpace(r.ModelChanges)) > 0 ||
+		slices.Contains(r.ExecutionContext.Assumptions, ModelChangedAssumption)
+}
+
+func receiptHasModelChanges(r *Receipt) bool {
+	if receiptHasExplicitModelChanges(r) {
 		return true
 	}
-	if slices.Contains(r.ExecutionContext.Assumptions, ModelChangedAssumption) {
-		return true
+	if r == nil {
+		return false
 	}
 	for i := range r.Obligations {
 		if slices.Contains(r.Obligations[i].Assumptions, ModelChangedAssumption) {
@@ -532,6 +526,10 @@ func EvaluateScopeCompletenessWithApproval(r *Receipt, manifest *RequiredManifes
 		hasManifestUnmet = true
 		reasons = append(reasons, pdReasons...)
 	}
+	if !approveModelChanges && receiptHasModelChanges(r) {
+		hasManifestUnmet = true
+		reasons = append(reasons, "receipt reports unapproved model_changes; owner review and explicit --approve-model-changes are required")
+	}
 
 	if manifest != nil {
 		for _, reqCheck := range manifest.RequiredChecks {
@@ -660,12 +658,20 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res.BaseSHA = in.Receipt.BaseSHA
 	res.HeadCommitSHA = in.Receipt.HeadCommitSHA
 	res.HeadTreeSHA = in.Receipt.HeadTreeSHA
+	unapprovedModelChanges := receiptHasModelChanges(in.Receipt) && !in.ApproveModelChanges
+	receiptLevelMC := receiptHasExplicitModelChanges(in.Receipt)
 	if len(in.Receipt.Obligations) > 0 {
 		res.Obligations = make([]ObligationSummary, 0, len(in.Receipt.Obligations))
 		for _, ob := range in.Receipt.Obligations {
+			outcome := ob.Outcome
+			if unapprovedModelChanges && outcome.IsSatisfied() && (receiptLevelMC ||
+				slices.Contains(ob.Assumptions, ModelChangedAssumption) ||
+				(!obligationSatisfied(ob, in.Receipt, false) && obligationSatisfied(ob, in.Receipt, true))) {
+				outcome = model.OutcomeUnknown
+			}
 			res.Obligations = append(res.Obligations, ObligationSummary{
 				ID:           ob.ID,
-				Outcome:      ob.Outcome,
+				Outcome:      outcome,
 				EvidenceKind: ob.Evidence.Kind,
 				Enforcement:  ob.Enforcement,
 			})
@@ -709,8 +715,11 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	if in.Receipt.Verdict != model.VerifyVerdictPassed {
 		reject(fmt.Sprintf("receipt verdict is %q", in.Receipt.Verdict))
 	}
-	if receiptHasModelChanges(in.Receipt) && !in.ApproveModelChanges {
+	if unapprovedModelChanges {
 		reject("receipt reports unapproved model_changes; owner review and explicit --approve-model-changes are required")
+		if res.ScopeCompleteness == ScopeComplete {
+			res.ScopeCompleteness = ScopeManifestUnmet
+		}
 	}
 	for _, chk := range in.Receipt.Checks {
 		if !chk.Passed || !chk.Outcome.IsSatisfied() {
@@ -788,8 +797,8 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	} else if res.TrustedProducer == ProducerVerified && in.GitBinding != GitBindingValid {
 		reject("git binding must be verified for a signed receipt to be accepted")
 	}
-	if in.ScopeCompleteness != ScopeComplete {
-		reject(fmt.Sprintf("scope completeness is %q", in.ScopeCompleteness))
+	if res.ScopeCompleteness != ScopeComplete {
+		reject(fmt.Sprintf("scope completeness is %q", res.ScopeCompleteness))
 	}
 	if len(in.SpecDrift) > 0 {
 		reject(fmt.Sprintf("spec anti-drift failed with %d violation(s)", len(in.SpecDrift)))

@@ -4063,6 +4063,14 @@
   (and (= (quint_verify_step_outcome head_outcome model_changes_present owner_approved) pg_proven)
        (=> model_changes_present owner_approved)))
 
+(define-fun quint_effective_receipt_scope
+  ((orig_scope ReceiptScope)
+   (model_changes_present Bool)
+   (owner_approved Bool)) ReceiptScope
+  (ite (and (= orig_scope rs_complete) model_changes_present (not owner_approved))
+       rs_manifest_unmet
+       orig_scope))
+
 (push)
 (declare-const c9d_has_dir Bool)
 (declare-const c9d_engine Bool)
@@ -4078,6 +4086,8 @@
 (assert (not (quint_binding_ok true true true true false true false)))
 (assert (= (quint_verify_step_outcome pg_proven true false) pg_unknown))
 (assert (not (quint_verify_step_complete pg_proven true false)))
+(assert (= (quint_effective_receipt_scope rs_complete true false) rs_manifest_unmet))
+(assert (= (quint_effective_receipt_scope rs_complete true true) rs_complete))
 (echo "OBLIGATION:ctx_9d_quint_binding_witness")
 (check-sat)
 (pop)
@@ -4094,6 +4104,7 @@
 (declare-const p9d_prov ReceiptProvenance)
 (declare-const p9d_complete Bool)
 (declare-const p9d_head_outcome ProofGateOutcome)
+(declare-const p9d_receipt_scope ReceiptScope)
 (assert (not
   (and
     (=> (and (quint_binding_ok p9d_has_dir p9d_engine p9d_scope p9d_solver p9d_cert
@@ -4112,7 +4123,8 @@
         (and (not (quint_binding_ok p9d_has_dir p9d_engine p9d_scope p9d_solver p9d_cert
                                     p9d_model_changed p9d_owner_approved))
              (not (= (quint_verify_step_outcome p9d_head_outcome p9d_model_changed p9d_owner_approved) pg_proven))
-             (not (quint_verify_step_complete p9d_head_outcome p9d_model_changed p9d_owner_approved))))
+             (not (quint_verify_step_complete p9d_head_outcome p9d_model_changed p9d_owner_approved))
+             (not (= (quint_effective_receipt_scope p9d_receipt_scope p9d_model_changed p9d_owner_approved) rs_complete))))
     (= (quint_verify_step_outcome pg_disproven p9d_model_changed p9d_owner_approved) pg_disproven))))
 (echo "OBLIGATION:proof_9d_quint_receipt_binding")
 (check-sat)

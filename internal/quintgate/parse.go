@@ -1168,7 +1168,7 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 			continue
 		}
 
-		if k.name != "_" && len(headList) > len(baseList) {
+		if k.kind != DeclAssume && k.name != "_" && len(headList) > len(baseList) {
 			violations = append(violations, DriftViolation{
 				Kind:          "duplicate_shadow",
 				Name:          name,
@@ -1233,6 +1233,59 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 				BaseSignature: b.SignatureNormalized,
 				HeadSignature: headSig,
 				Detail:        detail,
+			})
+		}
+
+		// Adding assumptions weakens verified requirements, so any extra anonymous
+		// or duplicate assume entries in head fail anti-drift.
+		if k.kind == DeclAssume {
+			for j, h := range headList {
+				if matched[j] {
+					continue
+				}
+				violations = append(violations, DriftViolation{
+					Kind:          "added",
+					Name:          name,
+					DeclKind:      DeclAssume,
+					HeadFile:      h.File,
+					HeadSignature: h.SignatureNormalized,
+					Detail:        fmt.Sprintf("assume %s in %s was added relative to base", name, k.file),
+				})
+			}
+		}
+	}
+
+	var addedAssumeKeys []declKey
+	for k := range headMap {
+		if k.kind != DeclAssume {
+			continue
+		}
+		if _, exists := baseMap[k]; !exists {
+			addedAssumeKeys = append(addedAssumeKeys, k)
+		}
+	}
+	sort.Slice(addedAssumeKeys, func(i, j int) bool {
+		if addedAssumeKeys[i].file != addedAssumeKeys[j].file {
+			return addedAssumeKeys[i].file < addedAssumeKeys[j].file
+		}
+		if addedAssumeKeys[i].module != addedAssumeKeys[j].module {
+			return addedAssumeKeys[i].module < addedAssumeKeys[j].module
+		}
+		if addedAssumeKeys[i].name != addedAssumeKeys[j].name {
+			return addedAssumeKeys[i].name < addedAssumeKeys[j].name
+		}
+		return addedAssumeKeys[i].kind < addedAssumeKeys[j].kind
+	})
+	for _, k := range addedAssumeKeys {
+		name := displayName(k)
+		for _, h := range headMap[k] {
+			violations = append(violations, DriftViolation{
+				Kind:          "added",
+				Name:          name,
+				DeclKind:      DeclAssume,
+				HeadFile:      h.File,
+				HeadSignature: h.SignatureNormalized,
+				Detail:        fmt.Sprintf("assume %s in %s was added relative to base", name, k.file),
 			})
 		}
 	}
