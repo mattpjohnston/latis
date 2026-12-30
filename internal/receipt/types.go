@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/model"
 )
@@ -391,6 +392,28 @@ func (r *Receipt) ValidateInvariants() error {
 	if r.ProofConfig != nil {
 		if err := r.ProofConfig.validateInvariants(); err != nil {
 			return fmt.Errorf("receipt invariant violated: proof_config: %w", err)
+		}
+	}
+	for _, field := range [...]struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"model_changes", r.ModelChanges},
+		{"check_bounds", r.CheckBounds},
+		{"trace_coverage", r.TraceCoverage},
+		{"semantic_relation", r.SemanticRelation},
+	} {
+		if len(field.raw) == 0 {
+			continue
+		}
+		if !utf8.Valid(field.raw) {
+			return fmt.Errorf("receipt invariant violated: %s is not valid UTF-8", field.name)
+		}
+		if err := DecodeStrictJSON(field.raw, new(any)); err != nil {
+			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
+		}
+		if _, err := CanonicalJSON(field.raw); err != nil {
+			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
 		}
 	}
 	return nil
@@ -908,7 +931,11 @@ func ParseReceipt(data []byte) (*Receipt, error) {
 			MediaType   string `json:"mediaType"`
 		}
 		if json.Unmarshal(data, &header) == nil && (header.PayloadType != "" || header.MediaType != "") {
-			return parseAttestation(data, header.MediaType != "")
+			attested, parseErr := parseAttestation(data, header.MediaType != "")
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse receipt: %w", parseErr)
+			}
+			return attested, nil
 		}
 		if hint := classifyWrongKindReceiptJSON(data); hint != "" {
 			return nil, fmt.Errorf("parse receipt: %s", hint)

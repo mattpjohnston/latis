@@ -729,9 +729,23 @@ func TestCLIReceiptExportAndVerify(t *testing.T) {
 			t.Fatalf("expected signed acceptance of %s, got %+v", path, got)
 		}
 	}
+	mapArgs := []string{"map", "--receipt", bundle, "--repo", repo, "--public-key", pub, "--framework", "soc2"}
+	table := run(0, mapArgs...)
+	if !strings.Contains(table, "Signing key: sha256:") || !strings.Contains(table, "| soc2 | CC8.1-attestation | satisfied |") {
+		t.Fatalf("expected a trusted bundle attestation: %s", table)
+	}
+	mapped := run(0, append(mapArgs, "--json")...)
+	var report receipt.ComplianceReport
+	if err := json.Unmarshal([]byte(mapped), &report); err != nil || !report.ChangeAccepted || report.ReceiptID != source.ReceiptID {
+		t.Fatalf("expected mapping for the accepted bundle receipt: %s", mapped)
+	}
 	run(1, "verify", dsse, "--public-key", pub, "--require-verified")
 	badType := writeTestFile(t, dir, "wrong-type.json", strings.Replace(envelope, header.PayloadType, "application/json", 1))
-	run(2, "verify", badType, "--public-key", pub, "--require-signature")
+	invalid := runLatis(t, dir, "receipt", "verify", badType, "--public-key", pub, "--require-signature")
+	assertExitCode(t, invalid, 2)
+	if !strings.Contains(invalid.stderr, "parse receipt "+badType+":") {
+		t.Fatalf("expected the malformed attestation path in stderr: %s", invalid.stderr)
+	}
 	manifest := writeTestFile(t, dir, "required.json", `{"schema":"latis-required-checks/v1","required_obligations":["sat.lrat.unsat"]}`)
 	unmet := verify(1, bundle, "--public-key", pub, "--required-manifest", manifest, "--require-verified")
 	if unmet.SignatureStatus != receipt.SignatureVerified || unmet.ScopeCompleteness != receipt.ScopeManifestUnmet ||

@@ -37,7 +37,7 @@ func attestationKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 func TestReceiptAttestationInterop(t *testing.T) {
 	t.Parallel()
 	r := makeValidSealedReceipt(t)
-	r.Repo = "équipe/解析"
+	r.Repo = "équipe/解析???~~~"
 	if err := receipt.NormalizeAndSeal(r); err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +100,14 @@ func TestReceiptAttestationInterop(t *testing.T) {
 	if want, err := json.Marshal(r); err != nil || !bytes.Equal(want, s.Predicate) {
 		t.Fatalf("statement dropped or changed receipt evidence: %s", s.Predicate)
 	}
+	// The runs of '?' and '~' in the repo name exercise both URL alphabet substitutions.
+	urlEncoded := bytes.Replace(raw, []byte(base64.StdEncoding.EncodeToString(env.Payload)),
+		[]byte(base64.RawURLEncoding.EncodeToString(env.Payload)), 1)
+	sig := env.Signatures[0].Sig
+	urlEncoded = bytes.Replace(urlEncoded, []byte(base64.StdEncoding.EncodeToString(sig)),
+		[]byte(base64.RawURLEncoding.EncodeToString(sig)), 1)
 	other, _ := attestationKey(t)
-	for _, data := range [][]byte{raw, bundled} {
+	for _, data := range [][]byte{raw, bundled, urlEncoded} {
 		got, err := receipt.ParseReceipt(data)
 		if err != nil {
 			t.Fatal(err)
@@ -114,6 +120,12 @@ func TestReceiptAttestationInterop(t *testing.T) {
 		if status, reasons := receipt.VerifySignature(got, keys); status != receipt.ProducerVerified {
 			t.Fatalf("did not find trusted signer: %v", reasons)
 		}
+		if err := receipt.SignReceipt(got, priv); err == nil {
+			t.Fatal("signed an attestation as a native receipt")
+		}
+		if _, err := receipt.ExportAttestation(got, priv, "dsse"); err == nil {
+			t.Fatal("exported a nested attestation")
+		}
 		got.Repo = "elsewhere"
 		if err := receipt.NormalizeAndSeal(got); err != nil {
 			t.Fatal(err)
@@ -121,6 +133,21 @@ func TestReceiptAttestationInterop(t *testing.T) {
 		if status, _ := receipt.VerifySignature(got, keys); status == receipt.ProducerVerified {
 			t.Fatal("re-sealing a modified receipt retained producer trust")
 		}
+	}
+}
+
+func TestReceiptAttestationRejectsInvalidUTF8Evidence(t *testing.T) {
+	t.Parallel()
+	r := makeValidSealedReceipt(t)
+	// The JSON decoder replaces an invalid byte with U+FFFD, preserving this digest.
+	r.ModelChanges = json.RawMessage(`"\ufffd"`)
+	if err := receipt.NormalizeAndSeal(r); err != nil {
+		t.Fatal(err)
+	}
+	r.ModelChanges = json.RawMessage("\"\xff\"")
+	_, priv := attestationKey(t)
+	if _, err := receipt.ExportAttestation(r, priv, "dsse"); err == nil {
+		t.Fatal("exported a DSSE payload with invalid UTF-8")
 	}
 }
 
@@ -164,13 +191,54 @@ func TestReceiptAttestationRejectsMalformedInput(t *testing.T) {
 		}
 		return out
 	}
+	digest := `{"sha256":"` + strings.TrimPrefix(r.ReceiptID, "sha256:") + `"}`
+	short, nonHex := strings.Repeat("a", 40), strings.Repeat("g", 64)
+	for _, tc := range []struct{ name, id, digest string }{
+		{"missing sha256", "sha256:", `{"md5":"abc"}`},
+		{"empty sha256", "sha256:", `{"sha256":""}`},
+		{"short sha256", "sha256:" + short, `{"sha256":"` + short + `"}`},
+		{"non-hex sha256", "sha256:" + nonHex, `{"sha256":"` + nonHex + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := modify(env.Payload, r.ReceiptID, tc.id)
+			payload = modify(payload, digest, tc.digest)
+			if _, parseErr := receipt.ParseReceipt(wrap(payload, true)); parseErr == nil {
+				t.Fatal("parsed malformed receipt subject")
+			}
+		})
+	}
+	envelope, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := base64.StdEncoding.EncodeToString(env.Signatures[0].Sig)
+	// The last sextet before "==" is A, Q, g or w. Set its lowest unused bit.
+	last := len(sig) - 3
+	padBits := sig[:last] + string(sig[last]+1) + "=="
+	for name, data := range map[string][]byte{
+		"carriage return":          modify(raw, sig, sig[:4]+`\r`+sig[4:]),
+		"line feed":                modify(raw, sig, sig[:4]+`\n`+sig[4:]),
+		"mixed alphabets":          modify(raw, sig, "+_"+sig[2:]),
+		"bad padding":              modify(raw, sig, strings.TrimSuffix(sig, "=")),
+		"nonzero pad bits":         modify(raw, sig, padBits),
+		"trailing envelope token":  append(envelope, ` {}`...),
+		"trailing bundle token":    append(bytes.Clone(raw), ` null`...),
+		"trailing statement token": wrap(append(bytes.Clone(env.Payload), ` true`...), true),
+		"invalid UTF-8 payload":    wrap(modify(env.Payload, r.Repo, "\xff"), true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, parseErr := receipt.ParseReceipt(data); parseErr == nil || !strings.HasPrefix(parseErr.Error(), "parse receipt: ") {
+				t.Fatalf("expected receipt parse error, got %v", parseErr)
+			}
+		})
+	}
 	for name, data := range map[string][]byte{
 		"wrong bundle version":      modify(raw, "v0.3+json", "v0.2+json"),
 		"missing key material":      modify(raw, `"publicKey": {}`, `"publicKey": null`),
 		"unknown key":               modify(raw, `"sig":`, `"keyid":"other","sig":`),
 		"unexpected algorithm":      modify(raw, `"sig":`, `"algorithm":"rsa","sig":`),
 		"wrong payload type":        modify(raw, env.PayloadType, "application/json"),
-		"missing signature":         modify(raw, base64.StdEncoding.EncodeToString(env.Signatures[0].Sig), ""),
+		"missing signature":         modify(raw, sig, ""),
 		"second signature":          modify(raw, `"signatures": [`, `"signatures": [{},`),
 		"duplicate envelope key":    modify(raw, `"payload":`, `"payload":"AA==","payload":`),
 		"duplicate signature field": modify(raw, `"sig":`, `"Sig":"","sig":`),
@@ -234,6 +302,15 @@ func TestReceiptAttestationPreservesNativeSignature(t *testing.T) {
 	result := receipt.EvaluateAcceptance(in)
 	if !result.ChangeAccepted || result.SigningKeyID() != receipt.SHA256Digest(outer) {
 		t.Fatalf("expected verified attestation from export key: %+v", result)
+	}
+	report, err := receipt.MapCompliance(in.Receipt, result, nil, "soc2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := complianceControl(t, report, "soc2", "CC8.1-attestation")
+	if !report.ChangeAccepted || control.Status != receipt.ComplianceSatisfied ||
+		control.EvidenceRefs.KeyID != receipt.SHA256Digest(outer) || control.EvidenceRefs.TrustedProducer != receipt.ProducerVerified {
+		t.Fatalf("expected evidence from the DSSE signer: %+v", control)
 	}
 	in.Receipt.Signature = nil
 	if status, _ := receipt.VerifySignature(in.Receipt, keys); status == receipt.ProducerVerified {

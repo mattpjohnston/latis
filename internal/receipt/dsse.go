@@ -165,9 +165,12 @@ func parseAttestation(data []byte, bundled bool) (*Receipt, error) {
 		len(s.Subject[0].Digest) != 1 || s.Subject[0].Digest["gitCommit"] != r.HeadCommitSHA {
 		return nil, errors.New("in-toto subject must match head_commit_sha")
 	}
-	if len(s.Subject) == 2 && (s.Subject[1].Name != "latis-receipt" ||
-		len(s.Subject[1].Digest) != 1 || "sha256:"+s.Subject[1].Digest["sha256"] != r.ReceiptID) {
-		return nil, errors.New("in-toto receipt subject must match receipt_id")
+	if len(s.Subject) == 2 {
+		digest, ok := s.Subject[1].Digest["sha256"]
+		if s.Subject[1].Name != "latis-receipt" || len(s.Subject[1].Digest) != 1 ||
+			!ok || len(digest) != 64 || !isValidGitHexSHA(digest) || "sha256:"+digest != r.ReceiptID {
+			return nil, errors.New("in-toto receipt subject must match receipt_id")
+		}
 	}
 	r.dsse = &attestation{receiptID: r.ReceiptID, native: r.nativeSignature(), message: pae(payload), sig: sig}
 	return r, nil
