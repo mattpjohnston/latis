@@ -2,6 +2,7 @@ package diffgate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -129,9 +130,8 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 
 		// If rel was renamed away and no longer exists in head, evaluate the rename
 		// uniformly when processing newPath = renamedTo[rel] to avoid double reporting —
-		// unless newPath already existed in base (e.g. `git mv -f` overwrite), in which
-		// case newPath compares against its own base content and rel must be evaluated as deleted.
-		if !headExists && !headIsSymlink && renamedTo[rel] != "" {
+		// unless newPath already existed in base or is handled separately as a manifest.
+		if !headExists && !headIsSymlink && renamedTo[rel] != "" && renamedTo[rel] != agentpolicy.MCPManifestPath {
 			if _, destExistedInBase := readRegularTreeFile(baseTree, renamedTo[rel]); !destExistedInBase {
 				continue
 			}
@@ -454,7 +454,8 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	var manifestDiff *model.MCPManifestDiff
 	if runAgentSec || opts.CheckMCPManifest {
 		var manifestRegs []model.Finding
-		manifestDiff, manifestRegs = evaluateMCPManifest(baseTree, headTree, baseTreeID)
+		baseTarget, headTarget := cmp.Or(baseSHA, baseTreeID), cmp.Or(headSHA, headTreeID)
+		manifestDiff, manifestRegs = evaluateMCPManifest(baseTree, headTree, baseTarget, headTarget)
 		regressions = append(regressions, manifestRegs...)
 	}
 

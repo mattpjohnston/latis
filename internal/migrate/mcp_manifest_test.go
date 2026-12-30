@@ -49,3 +49,23 @@ func TestVerifyStepMCPManifest(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyStepMCPManifestAndHardening(t *testing.T) {
+	const path = ".latis/mcp-manifest.json"
+	repo := initGitRepo(t, map[string]string{path: `{"tools":[]}`, "nginx.conf": fixedHardeningNginx})
+	writeRepoFile(t, repo, path, `{"tools":[{"name":"write","inputSchema":{}}]}`)
+	writeRepoFile(t, repo, "nginx.conf", vulnHardeningNginx)
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "commit", "-m", "add tool and remove rate limit")
+	report, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: repo, BaseRef: "HEAD~1", HeadRef: "HEAD", NoExec: true,
+		Policy: hardeningPolicy(t, model.PackHardening),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check, ok := findCheckByName(report.Checks, "latis-diff")
+	if !ok || check.Passed || len(check.Findings) < 2 || !strings.Contains(check.Command, "--pack all --fail-on-compat") {
+		t.Fatalf("expected retry covering manifest and hardening failures: %+v", check)
+	}
+}

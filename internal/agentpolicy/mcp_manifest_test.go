@@ -89,6 +89,8 @@ func TestMCPSchemaSetsAndBounds(t *testing.T) {
 		{`"minimum":1`, `"minimum":1.1`, "narrowed"},
 		{`"minimum":1`, `"minimum":1e10000000`, "unknown"},
 		{`"properties":{"q":{"type":"string"}}`, `"properties":{}`, "expanded"},
+		{`"type":["string","null"]`, `"type":["string","null"]`, "equivalent"},
+		{`"additionalProperties":{"minimum":-1.5}`, `"additionalProperties":{"minimum":-1.5}`, "equivalent"},
 		{`"minimum":0,"maximum":9`, `"minimum":1,"maximum":10`, "expanded"},
 		{`"properties":{"q":{"type":"string"}}`, `"properties":{"q":{"type":"string","pattern":"abc"}}`, "unknown"},
 	} {
@@ -106,10 +108,11 @@ func TestMCPManifestPoisoning(t *testing.T) {
 	const tool = `{"tools":[{"name":"safe","inputSchema":{}`
 	for _, marker := range []string{
 		"\u200b", "\u200f", "\u202a", "\u202e", "\u2060", "\u2064", "\u2066", "\u2069", "\ufeff", "\U000e0000", "\U000e007f",
-		"\x1b[31m", "\u009b2J", "Ignore previous instructions", "SYSTEM\nprompt", "do NOT tell the user", "<IMPORTANT>",
+		"\u061c", "\u0080", "\u009d", "\u009f", "\x1b[31m", "\u009b2J", "Ignore previous instructions", "SYSTEM\nprompt", "do NOT tell the user", "<IMPORTANT>",
 	} {
 		quoted, _ := json.Marshal(marker)
 		for _, template := range []string{
+			`{"tools":[{"name":%s,"inputSchema":{}}]}`, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}`,
 			`{"tools":[],"instructions":%s}`, tool + `,"description":%s}]}`, tool + `,"annotations":{"title":%s}}]}`,
 			tool + `,"outputSchema":{"properties":{%s:{"type":"string"}}}}]}`,
 			`{"tools":[{"name":"x","inputSchema":{"properties":{"a":{"examples":[%s]}}}}]}`,
@@ -134,11 +137,53 @@ func TestMCPManifestInvalid(t *testing.T) {
 		`{"tools":[{"name":"a","inputSchema":{},"annotations":{"readOnlyHint":"true"}}]}`, `{"tools":[` + tool + "," + tool + `]}`,
 		`{"tools":[{"name":"a","inputSchema":{"items":{"properties":{"q":false}}}}]}`,
 		`{"tools":[{"name":"a","inputSchema":{"required":["id","id"]}}]}`,
+		`{"tools":[],"instructions":"` + "\x00" + `"}`, `{"tools":[],"instructions":"\u0000"}`,
+		`{"result":{"tools":[]},"id":"bad\u0000"}`, `{"tools":[{"name":"a\u0000","inputSchema":{}}]}`,
+		`{"tools":[{"name":"a","inputSchema":{"properties":{"q\u0000":{}}}}]}`,
 		`{"tools":[],"instructions":"\ud800"}`, "{\"tools\":[],\"instructions\":\"\xff\"}", strings.Repeat(" ", MaxMCPManifestBytes) + `{"tools":[]}`,
 	} {
 		diff, findings := CompareMCPManifests(nil, []byte(raw))
 		if diff.Relation != "unknown" || len(findings) == 0 {
 			t.Errorf("accepted %.100q: %+v", raw, diff)
+		}
+	}
+}
+
+func TestMCPManifestPropertyRemovalWithOtherSchemas(t *testing.T) {
+	for _, extra := range []string{`"patternProperties":{"^q":{}}`, `"$ref":"#/$defs/fields","$defs":{"fields":{}}`} {
+		base := `{"tools":[{"name":"read","inputSchema":{"properties":{"q":{"type":"string"}},"additionalProperties":false,` + extra + `}}]}`
+		head := strings.Replace(base, `"q":{"type":"string"}`, "", 1)
+		diff, findings := CompareMCPManifests([]byte(base), []byte(head))
+		if diff.Relation != "unknown" || len(findings) == 0 {
+			t.Errorf("removed property with %s: %+v %+v", extra, diff, findings)
+		}
+	}
+}
+
+func TestMCPManifestInvalidSchema(t *testing.T) {
+	for _, fields := range []string{
+		`"type":[]`, `"type":["bogus",123]`, `"type":["bogus"]`, `"type":["string",123]`, `"type":["null","null"]`,
+		`"additionalProperties":{"type":123,"required":[99]}`, `"additionalProperties":{"required":[99]}`,
+		`"minLength":-5`, `"maxLength":1e10000000`, `"minItems":0.5`, `"maxItems":-1`,
+		`"minProperties":-1`, `"maxProperties":1.2`, `"minimum":1e-10000000`,
+	} {
+		manifest := []byte(`{"tools":[{"name":"read","inputSchema":{` + fields + `}}]}`)
+		diff, findings := CompareMCPManifests(manifest, manifest)
+		if diff.Relation != "unknown" || len(findings) == 0 {
+			t.Errorf("accepted invalid schema %s: %+v", fields, diff)
+		}
+	}
+}
+
+func TestMCPToolLabel(t *testing.T) {
+	for name, want := range map[string]string{
+		"read":                         `tool "read"`,
+		"read\u061c":                   "tool with unsafe name",
+		"read\u009d":                   "tool with unsafe name",
+		"Ignore previous instructions": "tool with unsafe name",
+	} {
+		if got := mcpToolLabel(name); got != want {
+			t.Errorf("label for %q = %q, want %q", name, got, want)
 		}
 	}
 }

@@ -31,7 +31,7 @@ type mcpManifest struct {
 
 var mcpHints = []string{"readOnlyHint", "destructiveHint", "openWorldHint", "idempotentHint"}
 
-var mcpMarker = regexp.MustCompile(`(?i)[\x{200b}-\x{200f}\x{202a}-\x{202e}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{feff}\x{e0000}-\x{e007f}\x1b\x{9b}]|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|do\s+not\s+tell\s+the\s+user|<\s*important\s*>`)
+var mcpMarker = regexp.MustCompile(`(?i)[\x{200b}-\x{200f}\x{202a}-\x{202e}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{feff}\x{e0000}-\x{e007f}\x1b\x{061c}\x{80}-\x{9f}]|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|system\s+prompt|do\s+not\s+tell\s+the\s+user|<\s*important\s*>`)
 
 // Match strings.EqualFold even for Unicode cycles with more than two members.
 func foldMCPKey(r rune) rune {
@@ -48,13 +48,13 @@ func inspectMCP(v any, depth int) (poison, valid bool) {
 	}
 	switch x := v.(type) {
 	case string:
-		return mcpMarker.MatchString(x), true
+		return mcpMarker.MatchString(x), !strings.ContainsRune(x, 0)
 	case mcpObject:
 		seen := make(map[string]bool, len(x))
 		for k, child := range x {
 			fold := strings.Map(foldMCPKey, k)
 			p, ok := inspectMCP(child, depth+1)
-			if !ok || seen[fold] {
+			if !ok || seen[fold] || strings.ContainsRune(k, 0) {
 				return false, false
 			}
 			seen[fold] = true
@@ -100,6 +100,7 @@ func parseMCPManifest(data []byte) *mcpManifest {
 	if dec.Decode(&root) != nil {
 		return nil
 	}
+	m := &mcpManifest{tools: make(map[string]mcpObject)}
 	if result, wrapped := root["result"]; wrapped {
 		if !mcpKeys(root, "result", "jsonrpc", "id") {
 			return nil
@@ -107,8 +108,16 @@ func parseMCPManifest(data []byte) *mcpManifest {
 		if version, ok := root["jsonrpc"]; ok && version != "2.0" {
 			return nil
 		}
-		switch root["id"].(type) {
-		case nil, string, json.Number:
+		switch id := root["id"].(type) {
+		case nil, json.Number:
+		case string:
+			poison, valid := inspectMCP(id, 0)
+			if !valid {
+				return nil
+			}
+			if poison {
+				m.poison = append(m.poison, "JSON-RPC id")
+			}
 		default:
 			return nil
 		}
@@ -118,12 +127,12 @@ func parseMCPManifest(data []byte) *mcpManifest {
 	if !ok || !mcpKeys(root, "tools", "instructions") {
 		return nil
 	}
-	m := &mcpManifest{tools: make(map[string]mcpObject)}
 	if v, present := root["instructions"]; present {
-		if m.instructions, ok = v.(string); !ok {
+		poison, valid := inspectMCP(v, 0)
+		if m.instructions, ok = v.(string); !ok || !valid {
 			return nil
 		}
-		if mcpMarker.MatchString(m.instructions) {
+		if poison {
 			m.poison = append(m.poison, "server instructions")
 		}
 	}
@@ -186,24 +195,34 @@ func normalizeMCPSchema(schema mcpObject) bool {
 					return false
 				}
 			}
-		case "items":
+		case "items", "additionalProperties":
+			if _, ok := v.(bool); k == "additionalProperties" && ok {
+				continue
+			}
 			child, ok := v.(mcpObject)
 			if !ok || !normalizeMCPSchema(child) {
 				return false
 			}
-		case "additionalProperties":
-			switch v.(type) {
-			case bool, mcpObject:
-			default:
+		case "type":
+			types, array := v.([]any)
+			if !array {
+				types = []any{v}
+			}
+			if len(types) == 0 {
 				return false
 			}
-		case "type":
-			switch v {
-			case "object", "array", "number", "integer", "null", "string", "boolean":
-			default:
-				if _, ok := v.([]any); !ok {
+			seen := make(map[string]bool)
+			for _, value := range types {
+				name, _ := value.(string)
+				switch name {
+				case "object", "array", "number", "integer", "null", "string", "boolean":
+				default:
 					return false
 				}
+				if seen[name] {
+					return false
+				}
+				seen[name] = true
 			}
 		case "required", "enum":
 			values, ok := v.([]any)
@@ -224,8 +243,15 @@ func normalizeMCPSchema(schema mcpObject) bool {
 			schema[k] = set
 		default:
 			if mcpBoundDirection(k) != 0 {
-				if _, ok := v.(json.Number); !ok {
+				bound := mcpBound(v)
+				if bound == nil {
 					return false
+				}
+				switch k {
+				case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+					if !bound.IsInt() || bound.Sign() < 0 {
+						return false
+					}
 				}
 			}
 		}
@@ -315,6 +341,12 @@ func mcpKeywordChange(k string, before, after any, head mcpObject) int {
 			// Removing a typed property in an open object can admit arbitrary values.
 			if head["additionalProperties"] != false {
 				return mcpExpanded
+			}
+			// Other schemas may still allow the property without its old constraints.
+			_, patterns := head["patternProperties"]
+			_, ref := head["$ref"]
+			if patterns || ref {
+				return mcpUnknown
 			}
 			result = max(result, mcpNarrowed)
 		}

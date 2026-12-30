@@ -1061,3 +1061,16 @@ func TestPresentationManualAssertionsExpiredWaiversAndDirtyCheckout(t *testing.T
 		}
 	}
 }
+
+func TestMCPManifestDiffRendering(t *testing.T) {
+	res := &model.DiffResult{
+		Pack: model.PackAgentSec, GateStatus: model.GatePass, Decision: model.GatePass,
+		MCPManifestDiff: &model.MCPManifestDiff{Relation: "narrowed\n\x1b"},
+	}
+	if text := output.RenderDiffText(res); !strings.Contains(text, `MCP manifest: narrowed\n\x1b`) {
+		t.Errorf("missing escaped terminal relation: %q", text)
+	}
+	if pr := output.RenderPRMarkdown(res); !strings.Contains(pr, "- MCP manifest: `narrowed\\n\\x1b`") {
+		t.Errorf("missing escaped PR relation: %q", pr)
+	}
+}

@@ -232,6 +232,7 @@ def main():
 func TestToolPathConfinement(t *testing.T) {
 	t.Parallel()
 	const rule = policy.RuleAgentSecToolPathTraversal
+	const makePath = "def make_path(name, label):\n    return os.path.join(ROOT, name)\n"
 	checkToolSourceCases(t, []toolSourceCase{
 		{"go read file", "tool.go", goTool("\t_, _ = os.ReadFile(req.GetString(\"path\", \"\"))"), rule},
 		{"go joined read", "tool.go", goTool("\tfull := filepath.Join(root, req.GetString(\"path\", \"\"))\n\t_, _ = os.ReadFile(full)"), rule},
@@ -243,7 +244,13 @@ func TestToolPathConfinement(t *testing.T) {
 		{"go validator error", "tool.go", goTool("\tp := req.GetString(\"path\", \"\")\n\tif err := ValidateConfinedRelPath(p); err != nil {\n\t\treturn nil, err\n\t}\n\t_, _ = os.ReadFile(filepath.Join(root, p))"), ""},
 		{"go sibling argument guarded", "tool.go", goTool("\tp := req.GetString(\"path\", \"\")\n\tif err := ValidateConfinedRelPath(p); err != nil {\n\t\treturn nil, err\n\t}\n\t_, _ = os.ReadFile(req.GetString(\"other\", \"\"))"), rule},
 		{"py open", "tool.py", pyTool("name: str", "with open(name) as fh:\n    return fh.read()"), rule},
+		{"py caller confines helper path", "tool.py", pyTool("name: str", "p = Path(make_path(name, 'first')).resolve()\nif not p.is_relative_to(ROOT):\n    raise ValueError(name)\nreturn p.read_text()") + makePath, ""},
+		{"py helper confines returned path", "tool.py", pyTool("name: str", "return open(make_path(name))") + "def make_path(name):\n    p = Path(os.path.join(ROOT, name)).resolve()\n    if not p.is_relative_to(ROOT):\n        raise ValueError(name)\n    return p\n", ""},
+		{"py repeated path helper", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + makePath, rule},
+		{"py repeated internal join", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + "def make_path(name, label):\n    store(os.path.join(ROOT, name), label)\n", rule},
 		{"py FastMCP file", "tool.py", "from fastmcp.utilities.types import File\n" + pyTool("path: str = 'notes.txt'", "return File(path=path)"), rule},
+		{"py FastMCP positional file", "tool.py", "from fastmcp.utilities.types import File\n" + pyTool("path: str", "return File(path)"), rule},
+		{"py local file class", "tool.py", "class File:\n    def __init__(self, path):\n        self.path = path\n" + pyTool("path: str", "return File(path=path)"), ""},
 		{"py confined file", "tool.py", pyTool("path: str", "p = (ROOT / path).resolve()\nif not p.is_relative_to(ROOT):\n    raise ValueError(path)\nreturn File(path=p)"), ""},
 		{"py file contents", "tool.py", pyTool("data: str", "return File(data=data)"), ""},
 		{"py unrelated file type", "tool.py", "from models import File\n" + pyTool("path: str", "return File(path=path)"), ""},

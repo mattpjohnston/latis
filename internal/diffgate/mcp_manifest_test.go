@@ -96,3 +96,46 @@ func TestCommittedMCPManifest(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPManifestRenameRemovesHardening(t *testing.T) {
+	r := newGitTestRepo(t)
+	r.write("nginx.conf", `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`)
+	r.commitAll("protect nginx")
+	if err := os.Mkdir(filepath.Join(r.dir, ".latis"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	r.git("mv", "nginx.conf", agentpolicy.MCPManifestPath)
+	r.commitAll("move nginx to manifest")
+	got := evalAndValidate(t, r.dir, "HEAD~1..HEAD", policyWithPack(t, model.PackHardening))
+	if got.Decision != model.GateFail || countRegRule(got.Regressions, policy.RuleGateHardeningRegression) == 0 || got.Regressions[0].File != "nginx.conf" {
+		t.Fatalf("expected removal of nginx protection: %+v", got)
+	}
+}
+
+func TestMCPManifestVerifyRange(t *testing.T) {
+	r := newGitTestRepo(t)
+	r.write(agentpolicy.MCPManifestPath, `{"tools":[]}`)
+	r.commitAll("base")
+	r.write(agentpolicy.MCPManifestPath, `{"tools":[{"name":"read","inputSchema":{}}]}`)
+	r.commitAll("add tool")
+	r.write(agentpolicy.MCPManifestPath, `{"tools":[]}`)
+	r.commitAll("restore base")
+	for _, suffix := range []string{"", "^{tree}"} {
+		base, head := "HEAD~2"+suffix, "HEAD~1"+suffix
+		got := evalAndValidate(t, r.dir, base+".."+head, policyWithPack(t, model.PackAgentSec))
+		want := "latis diff . --pack agent-sec --range " + r.gitOutput("rev-parse", base) + ".." + r.gitOutput("rev-parse", head)
+		if len(got.Regressions) != 1 || got.Regressions[0].DriftDetails == nil || got.Regressions[0].Verify != want {
+			t.Errorf("want %q, got %+v", want, got.Regressions)
+		}
+	}
+}

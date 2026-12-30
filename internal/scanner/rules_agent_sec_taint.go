@@ -78,7 +78,8 @@ type flowHandler struct {
 	rpc      bool
 	pending  []flowPending
 	hit      map[flowHit]bool   // sources already reported per rule
-	confined map[*flowNode]bool // path joins consumed by a rooted filesystem or a longer join
+	confined map[*flowNode]bool // joins consumed by a rooted filesystem, longer join or helper return
+	returned *flowVal           // joined paths returned by a direct Python helper
 }
 
 // flowScope records the bindings that declarations in one lexical block shadow.
@@ -104,7 +105,7 @@ type flowEngine struct {
 	interned  map[flowSourceKey]int
 	handlers  int // handlers entered so far; keeps equal parameter names distinct
 	handler   *flowHandler
-	returning bool // return statements belong to the handler, not to a nested callback
+	returning bool // return statements belong to the handler or helper, not a nested callback
 	seen      map[string]int
 	globals   map[string]*flowVal
 	helpers   map[*flowVal]*flowHelper
@@ -490,7 +491,15 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 		}
 	case flowReturn:
 		v := e.evalKids(n)
-		if e.handler != nil && e.returning && v.leaked() != "" {
+		if e.returning && e.handler.returned != nil {
+			if v != nil && v.join != nil && e.live(v, hazardPath) >= 0 {
+				// Defer the joined path to this call site so a caller's guard can cover it.
+				e.handler.confined[v.join] = true
+				e.handler.returned = joinFlowVals(e.handler.returned, &flowVal{
+					srcs: v.srcs, hazard: v.hazard & hazardPath, traits: v.traits & (traitPath | traitResolved),
+				})
+			}
+		} else if e.returning && v.leaked() != "" {
 			e.reportLeak(n.line, "its tool result", v.leaked())
 		}
 	case flowAssert:
@@ -511,9 +520,9 @@ func (e *flowEngine) sequence(n *flowNode) {
 		e.helpers = map[*flowVal]*flowHelper{}
 	}
 	for _, k := range n.kids {
-		if k != nil && k.op == flowFunc && k.name != "" {
+		if k != nil && k.name != "" && (k.op == flowFunc || k.op == flowSeq && k.decl && e.file.isPython) {
 			v := &flowVal{}
-			if module && k.handler == 0 {
+			if module && k.op == flowFunc && k.handler == 0 {
 				e.helpers[v] = &flowHelper{fn: k}
 			}
 			e.bind(flowNamed(flowName, k.line, k.name), v, n.scope)
@@ -533,19 +542,30 @@ func (e *flowEngine) sequence(n *flowNode) {
 
 // Check direct Python helpers with the caller's actual arguments and the module's globals.
 // Bound repeated calls and disable further descent so recursion and fan-out stay linear.
-func (e *flowEngine) checkHelper(h *flowHelper, items []flowItem) {
-	if e.globals == nil || h.calls >= maxFlowSources {
-		return
+func (e *flowEngine) checkHelper(h *flowHelper, items []flowItem) *flowVal {
+	if e.globals == nil || h.calls >= maxFlowSources || !slices.ContainsFunc(items, func(it flowItem) bool {
+		return e.live(it.val, hazardAll) >= 0
+	}) {
+		return nil
 	}
 	h.calls++
 	mark, env, helpers, returning, scope := len(e.journal), e.env, e.helpers, e.returning, e.scope
-	e.env, e.helpers, e.returning, e.scope = e.globals, nil, false, nil
+	caller := e.handler
+	e.handler = &flowHandler{name: caller.name, rpc: caller.rpc, hit: caller.hit, confined: map[*flowNode]bool{}, returned: &flowVal{}}
+	e.env, e.helpers, e.returning, e.scope = e.globals, nil, true, nil
 	for i, p := range h.fn.params {
 		e.bind(p.target, flowItemArg(items, i, p.target.name), false)
 	}
 	e.eval(h.fn.body)
+	e.flushPending()
+	result := e.handler.returned
+	e.handler = caller
 	e.leave(mark, false)
 	e.env, e.helpers, e.returning, e.scope = env, helpers, returning, scope
+	if len(result.srcs) == 0 {
+		return nil
+	}
+	return result
 }
 
 func (e *flowEngine) shortCircuit(n *flowNode) *flowVal {
@@ -866,10 +886,25 @@ func (e *flowEngine) call(n *flowNode) *flowVal {
 			e.eval(a)
 		}
 	}
+	var joined *flowVal
 	if e.handler != nil {
+		if h := e.helpers[callee.val]; h != nil {
+			joined = e.checkHelper(h, flowItems(args))
+		}
 		e.checkSinks(n, ref, recv, args)
 	}
-	return e.result(n, ref, recv, args)
+	if out := e.result(n, ref, recv, args); out != nil {
+		if !isPathJoin(ref) {
+			return out
+		}
+		joined = out
+	}
+	if joined != nil && e.handler != nil {
+		joined.join = n
+		e.confineJoins(args)
+		e.handler.pending = append(e.handler.pending, flowPending{policy.RuleAgentSecToolPathTraversal, n, joined, hazardPath})
+	}
+	return joined
 }
 
 func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flowNode) *flowVal {
@@ -957,9 +992,6 @@ func (e *flowEngine) result(n *flowNode, ref string, recv *flowVal, args []*flow
 		out = e.methodResult(n, recv, in, args)
 	case flowTransparent[lower] || (!e.file.isGo && slices.ContainsFunc(args, func(a *flowNode) bool { return a.op == flowSplat })):
 		out = e.transparentResult(ref, lower, in, first)
-	}
-	if out != nil && isPathJoin(ref) {
-		out.join = n
 	}
 	if strings.Contains(lower, "unmarshal") || strings.Contains(lower, "decode") || strings.Contains(lower, "bind") {
 		for _, a := range args {
@@ -1365,20 +1397,9 @@ func (e *flowEngine) checkSinks(n *flowNode, ref string, recv *flowVal, args []*
 		return
 	}
 	items := flowItems(args)
-	if e.file.isPython {
-		if h := e.helpers[n.kids[0].val]; h != nil {
-			for _, it := range items {
-				if e.live(it.val, hazardAll) >= 0 {
-					e.checkHelper(h, items)
-					break
-				}
-			}
-		}
-		if ref == "File" || (strings.HasSuffix(ref, ".File") && reFlowAgentModule.MatchString(ref)) {
-			path, _ := fieldOf(items, "path")
-			e.reportFlow(policy.RuleAgentSecToolPathTraversal, n, ref, path, hazardPath)
-			return
-		}
+	if e.file.isPython && (ref == "File" || (strings.HasSuffix(ref, ".File") && reFlowAgentModule.MatchString(ref))) {
+		e.reportFlow(policy.RuleAgentSecToolPathTraversal, n, ref, flowItemArg(items, 0, "path"), hazardPath)
+		return
 	}
 	if script := shellScriptArg(ref, items); script != nil {
 		e.reportFlow(policy.RuleAgentSecToolCommandTaint, n, ref, script, hazardCommand)
@@ -1386,11 +1407,6 @@ func (e *flowEngine) checkSinks(n *flowNode, ref string, recv *flowVal, args []*
 	}
 	switch rule, positions := flowSinkFor(ref); rule {
 	case policy.RuleAgentSecToolPathTraversal:
-		if positions == nil {
-			e.confineJoins(args) // this longer join answers for them
-			e.handler.pending = append(e.handler.pending, flowPending{rule: rule, node: n, hazard: hazardPath})
-			return
-		}
 		for _, i := range positions {
 			e.reportFlow(rule, n, ref, flowItemArg(items, i, "file", "path", "name"), hazardPath)
 		}
@@ -1484,9 +1500,6 @@ func requestLeak(it flowItem, taintedHost, options bool) string {
 // sink, which covers values handed to code outside the handler.
 func (e *flowEngine) flushPending() {
 	for _, p := range e.handler.pending {
-		if p.val == nil {
-			p.val = p.node.val // a join's own value, known once the call returned
-		}
 		if p.val == nil || e.handler.confined[p.node] {
 			continue
 		}
@@ -1541,8 +1554,7 @@ func (h *flowHandler) label() string {
 	return h.name
 }
 
-// flowSinkFor classifies a canonical callee and the argument positions that reach the sink. Path
-// joins return no positions because they only matter when nothing later confines the result.
+// flowSinkFor classifies a canonical callee and the argument positions that reach the sink.
 func flowSinkFor(ref string) (model.RuleID, []int) {
 	if _, unsent := flowRequests[ref]; unsent {
 		return "", nil
@@ -1571,10 +1583,6 @@ func flowSinkFor(ref string) (model.RuleID, []int) {
 			return policy.RuleAgentSecToolPathTraversal, []int{0}
 		case "rename", "copyFile", "cp":
 			return policy.RuleAgentSecToolPathTraversal, []int{0, 1}
-		}
-	case "path", "path/filepath", "os.path":
-		if isPathJoin(ref) {
-			return policy.RuleAgentSecToolPathTraversal, nil
 		}
 	case "requests", "httpx", "aiohttp", "axios", "got", "undici", "http", "https", "urllib.request", "net/http", "net/http.DefaultClient":
 		switch strings.ToLower(fn) {

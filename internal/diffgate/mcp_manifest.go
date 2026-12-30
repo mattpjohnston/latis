@@ -9,7 +9,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 )
 
-func evaluateMCPManifest(base, head *gitutil.SSHTree, baseID string) (*model.MCPManifestDiff, []model.Finding) {
+func evaluateMCPManifest(base, head *gitutil.SSHTree, baseTarget, headTarget string) (*model.MCPManifestDiff, []model.Finding) {
 	const rel = agentpolicy.MCPManifestPath
 	read := func(tree *gitutil.SSHTree) []byte {
 		raw, link, _, err := tree.ReadEntryBounded(rel, agentpolicy.MaxMCPManifestBytes)
@@ -28,7 +28,7 @@ func evaluateMCPManifest(base, head *gitutil.SSHTree, baseID string) (*model.MCP
 	summary, findings := agentpolicy.CompareMCPManifests(b, h)
 	for i := range findings {
 		f := &findings[i]
-		f.Verify += " --range " + baseID + "..HEAD"
+		f.Verify += " --range " + baseTarget + ".." + headTarget
 		f.RuleID = policy.RuleGateAgentSecRegression
 		f.File, f.Line = rel, 1
 		f.Fingerprint = policy.Fingerprint(f.RuleID, rel, f.Message)

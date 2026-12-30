@@ -133,8 +133,8 @@ type Finding struct {
 	Severity          Severity       `json:"severity"`
 	Posture           Posture        `json:"posture"`
 	Exempted          bool           `json:"exempted"`
-	IsTest            bool           `json:"is_test"`
 	ExemptNote        string         `json:"exempt_note,omitempty"`
+	IsTest            bool           `json:"is_test"`
 	Feedback          FeedbackStatus `json:"feedback,omitempty"`
 	ExpiredWaiverDate string         `json:"expired_waiver_date,omitempty"`
 	AuditStatus       AuditStatus    `json:"audit_status,omitempty"`
