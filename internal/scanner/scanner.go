@@ -210,6 +210,9 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 	res.NonRegularSkipped = nonRegularSkipped
 	res.CommitSHA = gitHeadSHA(ctx, absRoot)
 	res.WorkingTreeDirty = gitWorkingTreeDirty(ctx, absRoot)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	policy.AssignOccurrenceIDs(res.CommitSHA, res.ActiveFindings)
 
 	if opts.SaveAuditState {
@@ -236,6 +239,9 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 		}
 
 		if _, updateErr := policy.UpdateAuditState(absRoot, func(latest *policy.AuditStateLedger) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			for rel := range latest.Files {
 				if _, ok := files[rel]; !ok {
 					if !pol.IncludesPack(model.PackSupplyChain) && supplyChainOnlyPath(rel) {
@@ -293,6 +299,9 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 				staticFindings = append(staticFindings, f)
 			}
 			latest.RecordFindings(staticFindings, pol.AuditScopeKey(), res.CommitSHA, now)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return nil
 		}); updateErr != nil {
 			return nil, updateErr
@@ -434,7 +443,11 @@ func evaluateFilesWithAuditState(
 
 	var wafIdx *hardeningWAFIndex
 	if runHardening {
-		wafIdx = collectRepoWAFAssociations(files)
+		var wafErr error
+		wafIdx, wafErr = collectRepoWAFAssociations(ctx, files)
+		if wafErr != nil {
+			return nil, nil, wafErr
+		}
 	}
 
 	// Stage 1: evaluate audit-state skip eligibility serially before spawning workers
@@ -485,6 +498,9 @@ func evaluateFilesWithAuditState(
 		scannedMeta = make([]scannedFileMeta, 0, len(jobs))
 	}
 	for i, job := range jobs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		out := outputs[i]
 		certsInspected += out.certsInspected
 		postures = append(postures, out.posture)
@@ -538,6 +554,9 @@ func evaluateFilesWithAuditState(
 		expiredWaivers int
 	)
 	for _, f := range allFindings {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if !runAgentSec && agentSecRules[f.RuleID] {
 			continue
 		}
@@ -634,6 +653,9 @@ func evaluateFilesWithAuditState(
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	parseErrors, parseErrorFiles := model.CapDisclosedPaths(parseErrorPaths)
 	return &model.ScanResult{
 		Repo:              repoLabel,
@@ -720,7 +742,7 @@ func ScanFileBytesWithTree(relPath string, data []byte, pol policy.Policy, asset
 func ScanFileBytesInModule(relPath string, moduleFiles map[string][]byte, pol policy.Policy, assets *[]model.Asset) (model.FilePosture, int) {
 	var wafIdx *hardeningWAFIndex
 	if pol.IncludesPack(model.PackHardening) && len(moduleFiles) > 0 {
-		wafIdx = collectRepoWAFAssociations(moduleFiles)
+		wafIdx, _ = collectRepoWAFAssociations(context.Background(), moduleFiles)
 	}
 	data := moduleFiles[filepath.ToSlash(relPath)]
 	return scanFileBytesWithContext(relPath, data, pol, assets, nil, wafIdx)
@@ -735,7 +757,7 @@ func ScanModuleFiles(moduleFiles map[string][]byte, pol policy.Policy) map[strin
 	}
 	var wafIdx *hardeningWAFIndex
 	if pol.IncludesPack(model.PackHardening) {
-		wafIdx = collectRepoWAFAssociations(moduleFiles)
+		wafIdx, _ = collectRepoWAFAssociations(context.Background(), moduleFiles)
 	}
 	paths := make([]string, 0, len(moduleFiles))
 	for p := range moduleFiles {

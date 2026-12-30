@@ -285,6 +285,50 @@ func marshalScanResultJSON(t *testing.T, res *model.ScanResult) []byte {
 	return raw
 }
 
+func assertScanResultsIdentical(t *testing.T, label string, seqRes, parRes *model.ScanResult) {
+	t.Helper()
+	seqJSON := marshalScanResultJSON(t, seqRes)
+	parJSON := marshalScanResultJSON(t, parRes)
+	if !bytes.Equal(seqJSON, parJSON) {
+		t.Fatalf("%s: ScanResult JSON diverged between 1 worker and 8 workers\n1w: %s\n8w: %s",
+			label, seqJSON, parJSON)
+	}
+	if !reflect.DeepEqual(seqRes.HardeningControls, parRes.HardeningControls) {
+		t.Fatalf("%s: HardeningControls diverged between 1 worker and 8 workers\n1w: %#v\n8w: %#v",
+			label, seqRes.HardeningControls, parRes.HardeningControls)
+	}
+}
+
+func normalizeAuditStateLedger(l *policy.AuditStateLedger) *policy.AuditStateLedger {
+	if l == nil {
+		return nil
+	}
+	norm := &policy.AuditStateLedger{
+		Version:   l.Version,
+		Policy:    l.Policy,
+		CommitSHA: l.CommitSHA,
+		Files:     make(map[string]policy.AuditedFileRecord, len(l.Files)),
+		Findings:  make(map[model.Fingerprint]policy.AuditFindingRecord, len(l.Findings)),
+	}
+	for k, rec := range l.Files {
+		rec.AuditedAt = ""
+		if rec.Scopes != nil {
+			scopes := make(map[string]policy.AuditedScopeState, len(rec.Scopes))
+			for sk, sv := range rec.Scopes {
+				sv.AuditedAt = ""
+				scopes[sk] = sv
+			}
+			rec.Scopes = scopes
+		}
+		norm.Files[k] = rec
+	}
+	for fp, rec := range l.Findings {
+		rec.UpdatedAt = ""
+		norm.Findings[fp] = rec
+	}
+	return norm
+}
+
 func writeFixtureMap(t *testing.T, root string, files map[string][]byte) {
 	t.Helper()
 	for rel, data := range files {
@@ -357,6 +401,9 @@ func TestParallelScanMatchesSequentialAcrossPacks(t *testing.T) {
 			if len(seqRes.ActiveFindings) == 0 {
 				t.Fatalf("pack %s emitted zero active findings; fixture must exercise every pack", pack)
 			}
+			if (pack == model.PackHardening || pack == model.PackAll) && len(seqRes.HardeningControls) == 0 {
+				t.Fatalf("pack %s emitted empty HardeningControls; fixture must exercise hardening controls", pack)
+			}
 			if pack == model.PackAll {
 				if seqRes.CertsInspected != 1 || seqRes.ExemptedCount < 1 || seqRes.TestSuppressed < 1 || seqRes.ParseErrors < 1 || len(seqRes.HardeningControls) == 0 {
 					t.Fatalf("PackAll fixture counters unexpectedly low: certs=%d exempted=%d test=%d parseErr=%d controls=%d",
@@ -392,7 +439,6 @@ func TestParallelScanMatchesSequentialAcrossPacks(t *testing.T) {
 					}
 				}
 			}
-			seqJSON := marshalScanResultJSON(t, seqRes)
 
 			for run := range 3 {
 				parRes, _, parErr := evaluateFilesWithAuditState(
@@ -401,11 +447,7 @@ func TestParallelScanMatchesSequentialAcrossPacks(t *testing.T) {
 				if parErr != nil {
 					t.Fatalf("parallel evaluate (%s, run %d): %v", pack, run, parErr)
 				}
-				parJSON := marshalScanResultJSON(t, parRes)
-				if !bytes.Equal(seqJSON, parJSON) {
-					t.Fatalf("pack %s run %d: ScanResult JSON diverged between 1 worker and 8 workers\n1w: %s\n8w: %s",
-						pack, run, seqJSON, parJSON)
-				}
+				assertScanResultsIdentical(t, string(pack), seqRes, parRes)
 			}
 		})
 	}
@@ -431,9 +473,7 @@ func TestParallelScanAuditStateDeterminismAndRaceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed 8w: %v", err)
 	}
-	if !bytes.Equal(marshalScanResultJSON(t, seedRes1), marshalScanResultJSON(t, seedRes8)) {
-		t.Fatal("SaveAuditState ScanResult JSON diverged between 1w and 8w")
-	}
+	assertScanResultsIdentical(t, "SaveAuditState in-memory", seedRes1, seedRes8)
 	if !reflect.DeepEqual(seedRecs1, seedRecs8) {
 		t.Fatalf("AuditedFileRecords diverged between 1w and 8w:\n1w: %+v\n8w: %+v", seedRecs1, seedRecs8)
 	}
@@ -465,9 +505,7 @@ func TestParallelScanAuditStateDeterminismAndRaceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cached 8w: %v", err)
 	}
-	if !bytes.Equal(marshalScanResultJSON(t, cachedRes1), marshalScanResultJSON(t, cachedRes8)) {
-		t.Fatal("UseAuditState ScanResult JSON diverged between 1w and 8w")
-	}
+	assertScanResultsIdentical(t, "UseAuditState in-memory", cachedRes1, cachedRes8)
 	if !reflect.DeepEqual(cachedRecs1, cachedRecs8) {
 		t.Fatalf("UseAuditState AuditedFileRecords diverged between 1w and 8w")
 	}
@@ -488,9 +526,7 @@ func TestParallelScanAuditStateDeterminismAndRaceSafety(t *testing.T) {
 	}
 	diskSeed1.Repo, diskSeed8.Repo = "repo", "repo"
 	diskSeed1.ElapsedMS, diskSeed8.ElapsedMS = 0, 0
-	if !bytes.Equal(marshalScanResultJSON(t, diskSeed1), marshalScanResultJSON(t, diskSeed8)) {
-		t.Fatal("on-disk SaveAuditState ScanResult JSON diverged between 1w and 8w")
-	}
+	assertScanResultsIdentical(t, "on-disk SaveAuditState", diskSeed1, diskSeed8)
 
 	diskCached1, err := scanRepoWithOptionsWorkers(t.Context(), dirSeq, pol, ScanOptions{UseAuditState: true, SaveAuditState: true}, 1)
 	if err != nil {
@@ -505,8 +541,22 @@ func TestParallelScanAuditStateDeterminismAndRaceSafety(t *testing.T) {
 	}
 	diskCached1.Repo, diskCached8.Repo = "repo", "repo"
 	diskCached1.ElapsedMS, diskCached8.ElapsedMS = 0, 0
-	if !bytes.Equal(marshalScanResultJSON(t, diskCached1), marshalScanResultJSON(t, diskCached8)) {
-		t.Fatal("on-disk UseAuditState ScanResult JSON diverged between 1w and 8w")
+	assertScanResultsIdentical(t, "on-disk UseAuditState", diskCached1, diskCached8)
+
+	seqLedger, err := policy.LoadAuditState(dirSeq)
+	if err != nil {
+		t.Fatalf("LoadAuditState(dirSeq): %v", err)
+	}
+	parLedger, err := policy.LoadAuditState(dirPar)
+	if err != nil {
+		t.Fatalf("LoadAuditState(dirPar): %v", err)
+	}
+	if len(seqLedger.Files) == 0 || len(seqLedger.Findings) == 0 {
+		t.Fatalf("expected non-empty sequential ledger, got files=%d findings=%d", len(seqLedger.Files), len(seqLedger.Findings))
+	}
+	wantLedger := normalizeAuditStateLedger(seqLedger)
+	if !reflect.DeepEqual(wantLedger, normalizeAuditStateLedger(parLedger)) {
+		t.Fatalf("persisted audit ledger diverged between 1w and 8w")
 	}
 
 	// 3. Concurrent 8-worker scans with audit-state reads/writes under -race.
@@ -531,6 +581,16 @@ func TestParallelScanAuditStateDeterminismAndRaceSafety(t *testing.T) {
 	for scanErr := range errCh {
 		t.Fatalf("concurrent parallel audit-state scan failed: %v", scanErr)
 	}
+
+	finalLedger, err := policy.LoadAuditState(dirPar)
+	if err != nil {
+		t.Fatalf("LoadAuditState(dirPar final): %v", err)
+	}
+	gotFinal := normalizeAuditStateLedger(finalLedger)
+	if !reflect.DeepEqual(wantLedger, gotFinal) {
+		t.Fatalf("final persisted ledger after concurrent 8w scans diverged from sequential baseline:\nwant files=%d findings=%d\ngot  files=%d findings=%d",
+			len(wantLedger.Files), len(wantLedger.Findings), len(gotFinal.Files), len(gotFinal.Findings))
+	}
 }
 
 func TestParallelScanEdgeCases(t *testing.T) {
@@ -554,9 +614,7 @@ func TestParallelScanEdgeCases(t *testing.T) {
 			t.Fatalf("expected 0 files scanned, got 1w=%d 8w=%d", res1.FilesScanned, res8.FilesScanned)
 		}
 		res1.ElapsedMS, res8.ElapsedMS = 0, 0
-		if !bytes.Equal(marshalScanResultJSON(t, res1), marshalScanResultJSON(t, res8)) {
-			t.Fatal("empty repo JSON diverged between 1w and 8w")
-		}
+		assertScanResultsIdentical(t, "empty repo", res1, res8)
 	})
 
 	t.Run("single_file", func(t *testing.T) {
@@ -575,9 +633,7 @@ func TestParallelScanEdgeCases(t *testing.T) {
 		if res1.FilesScanned != 1 || len(res1.ActiveFindings) == 0 {
 			t.Fatalf("expected 1 file scanned with finding, got files=%d findings=%d", res1.FilesScanned, len(res1.ActiveFindings))
 		}
-		if !bytes.Equal(marshalScanResultJSON(t, res1), marshalScanResultJSON(t, res8)) {
-			t.Fatal("single file JSON diverged between 1w and 8w")
-		}
+		assertScanResultsIdentical(t, "single file", res1, res8)
 	})
 
 	t.Run("parse_errors", func(t *testing.T) {
@@ -599,9 +655,7 @@ func TestParallelScanEdgeCases(t *testing.T) {
 		if res1.ParseErrors != 3 {
 			t.Fatalf("expected 3 parse errors, got %d (%v)", res1.ParseErrors, res1.ParseErrorFiles)
 		}
-		if !bytes.Equal(marshalScanResultJSON(t, res1), marshalScanResultJSON(t, res8)) {
-			t.Fatal("parse error JSON diverged between 1w and 8w")
-		}
+		assertScanResultsIdentical(t, "parse errors", res1, res8)
 	})
 
 	t.Run("size_skipped_files", func(t *testing.T) {
@@ -626,9 +680,62 @@ func TestParallelScanEdgeCases(t *testing.T) {
 			t.Fatalf("expected 2 size-skipped files, got 1w=%d 8w=%d", res1.SizeSkipped, res8.SizeSkipped)
 		}
 		res1.ElapsedMS, res8.ElapsedMS = 0, 0
-		if !bytes.Equal(marshalScanResultJSON(t, res1), marshalScanResultJSON(t, res8)) {
-			t.Fatal("size-skipped JSON diverged between 1w and 8w")
+		assertScanResultsIdentical(t, "size-skipped files", res1, res8)
+	})
+
+	t.Run("symlinks", func(t *testing.T) {
+		t.Parallel()
+		outside := t.TempDir()
+		outsideGo := filepath.Join(outside, "external.go")
+		outsideSSH := filepath.Join(outside, "external.conf")
+		if err := os.WriteFile(outsideGo, []byte("package ext\nimport \"crypto/tls\"\nfunc c() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n"), 0o600); err != nil {
+			t.Fatalf("write external.go: %v", err)
 		}
+		if err := os.WriteFile(outsideSSH, []byte("KexAlgorithms diffie-hellman-group14-sha256\n"), 0o600); err != nil {
+			t.Fatalf("write external.conf: %v", err)
+		}
+
+		dir := t.TempDir()
+		writeFixtureMap(t, dir, map[string][]byte{
+			"small/legacy.go":                   []byte("package small\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n"),
+			"infra/edge.tf":                     []byte("resource \"aws_lb\" \"exposed\" {\n  name               = \"exposed-alb\"\n  load_balancer_type = \"application\"\n}\n"),
+			"etc/ssh/sshd_config":               []byte("Port 22\nInclude sshd_config.d/*.conf\nHostKeyAlgorithms ssh-rsa\n"),
+			"etc/ssh/sshd_config.d/10-kex.conf": []byte("KexAlgorithms diffie-hellman-group14-sha256\n"),
+		})
+		if err := os.MkdirAll(filepath.Join(dir, "links"), 0o750); err != nil {
+			t.Fatalf("mkdir links: %v", err)
+		}
+		if err := os.Symlink(filepath.Join("..", "small", "legacy.go"), filepath.Join(dir, "links", "inside.go")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := os.Symlink(outsideGo, filepath.Join(dir, "links", "outside.go")); err != nil {
+			t.Fatalf("symlink outside.go: %v", err)
+		}
+		if err := os.Symlink(filepath.Join("..", "small"), filepath.Join(dir, "links", "dirlink")); err != nil {
+			t.Fatalf("symlink dirlink: %v", err)
+		}
+		if err := os.Symlink(outsideSSH, filepath.Join(dir, "etc", "ssh", "sshd_config.d", "20-escape.conf")); err != nil {
+			t.Fatalf("symlink 20-escape.conf: %v", err)
+		}
+
+		res1, err := scanRepoWithOptionsWorkers(t.Context(), dir, polAll, ScanOptions{}, 1)
+		if err != nil {
+			t.Fatalf("symlinks 1w: %v", err)
+		}
+		res8, err := scanRepoWithOptionsWorkers(t.Context(), dir, polAll, ScanOptions{}, 8)
+		if err != nil {
+			t.Fatalf("symlinks 8w: %v", err)
+		}
+		if res1.FilesScanned != 4 {
+			t.Fatalf("expected only 4 regular files scanned (symlinks ignored), got %d", res1.FilesScanned)
+		}
+		for _, f := range res1.ActiveFindings {
+			if strings.HasPrefix(f.File, "links/") {
+				t.Fatalf("unexpected finding from symlinked path %s", f.File)
+			}
+		}
+		res1.ElapsedMS, res8.ElapsedMS = 0, 0
+		assertScanResultsIdentical(t, "symlinks", res1, res8)
 	})
 }
 
@@ -649,10 +756,56 @@ func (c *cancelingSSHTree) ReadEntry(rel string) ([]byte, bool, string, error) {
 	return c.base.ReadEntry(rel)
 }
 
+type cancelOnErrCountContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int64
+	calls    atomic.Int64
+}
+
+func newCancelOnErrCountContext(parent context.Context, cancelAt int64) (*cancelOnErrCountContext, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	return &cancelOnErrCountContext{
+		Context:  ctx,
+		cancel:   cancel,
+		cancelAt: cancelAt,
+	}, cancel
+}
+
+func (c *cancelOnErrCountContext) Err() error {
+	n := c.calls.Add(1)
+	if c.cancelAt > 0 && n >= c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+type cancelOnDoneContext struct {
+	context.Context
+	cancel  context.CancelFunc
+	tripped atomic.Bool
+}
+
+func newCancelOnDoneContext(parent context.Context) (*cancelOnDoneContext, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	return &cancelOnDoneContext{
+		Context: ctx,
+		cancel:  cancel,
+	}, cancel
+}
+
+func (c *cancelOnDoneContext) Done() <-chan struct{} {
+	if c.tripped.CompareAndSwap(false, true) {
+		c.cancel()
+	}
+	return c.Context.Done()
+}
+
 func TestParallelScanContextCancellation(t *testing.T) {
 	t.Parallel()
 
 	polAll := parallelPolicyForPack(t, model.PackAll)
+	polHardening := parallelPolicyForPack(t, model.PackHardening)
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 
 	t.Run("precanceled_context", func(t *testing.T) {
@@ -696,6 +849,114 @@ func TestParallelScanContextCancellation(t *testing.T) {
 		_, _, err := evaluateFilesWithAuditState(ctx, "mid-cancel", files, polAll, nil, nil, ScanOptions{}, now, tree, 8)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled on mid-scan cancel, got %v", err)
+		}
+	})
+
+	t.Run("late_cancellation_preserves_audit_ledger", func(t *testing.T) {
+		t.Parallel()
+		initialFiles := map[string][]byte{
+			"pkg/orig.go": []byte("package pkg\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n"),
+		}
+		addedFiles := map[string][]byte{
+			"pkg/added.go": []byte("package pkg\nimport \"crypto/tls\"\nfunc added() *tls.Config { return &tls.Config{MinVersion: tls.VersionTLS12} }\n"),
+			"pkg/clean.go": []byte("package pkg\nfunc clean(x int) int { return x + 1 }\n"),
+		}
+
+		// Measure exact Err() checkpoints across a single-worker SaveAuditState scan on an identical repo.
+		measureDir := t.TempDir()
+		writeFixtureMap(t, measureDir, initialFiles)
+		if _, err := scanRepoWithOptionsWorkers(t.Context(), measureDir, polAll, ScanOptions{SaveAuditState: true}, 1); err != nil {
+			t.Fatalf("seed measure repo: %v", err)
+		}
+		writeFixtureMap(t, measureDir, addedFiles)
+		probeCtx, probeCancel := newCancelOnErrCountContext(t.Context(), 0)
+		defer probeCancel()
+		if _, err := scanRepoWithOptionsWorkers(probeCtx, measureDir, polAll, ScanOptions{SaveAuditState: true}, 1); err != nil {
+			t.Fatalf("measure scan: %v", err)
+		}
+		totalChecks := probeCtx.calls.Load()
+		if totalChecks < 6 {
+			t.Fatalf("expected at least 6 ctx.Err checkpoints across late stages, got %d", totalChecks)
+		}
+
+		// Seed the target repo, record its ledger bytes, then add new files that would alter the ledger if persisted.
+		targetDir := t.TempDir()
+		writeFixtureMap(t, targetDir, initialFiles)
+		if _, err := scanRepoWithOptionsWorkers(t.Context(), targetDir, polAll, ScanOptions{SaveAuditState: true}, 1); err != nil {
+			t.Fatalf("seed target repo: %v", err)
+		}
+		ledgerPath := policy.AuditStatePath(targetDir)
+		beforeBytes, err := os.ReadFile(ledgerPath)
+		if err != nil {
+			t.Fatalf("read initial ledger: %v", err)
+		}
+		writeFixtureMap(t, targetDir, addedFiles)
+
+		// Cancel deterministically at every late checkpoint (aggregation, post-eval, post-git, audit callback entry & pre-commit).
+		for cancelAt := totalChecks - 5; cancelAt <= totalChecks; cancelAt++ {
+			ctx, cancel := newCancelOnErrCountContext(t.Context(), cancelAt)
+			res, scanErr := scanRepoWithOptionsWorkers(ctx, targetDir, polAll, ScanOptions{SaveAuditState: true}, 1)
+			cancel()
+			if !errors.Is(scanErr, context.Canceled) {
+				t.Fatalf("cancelAt=%d/%d: expected context.Canceled, got res=%v err=%v", cancelAt, totalChecks, res != nil, scanErr)
+			}
+			afterBytes, readErr := os.ReadFile(ledgerPath)
+			if readErr != nil {
+				t.Fatalf("cancelAt=%d: read ledger after cancel: %v", cancelAt, readErr)
+			}
+			if !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("cancelAt=%d/%d: canceled scan modified persisted audit ledger", cancelAt, totalChecks)
+			}
+		}
+
+		// Also verify 8-worker parallel scan canceling during git metadata collection (strictly after worker pool finishes).
+		doneCtx, doneCancel := newCancelOnDoneContext(t.Context())
+		defer doneCancel()
+		if _, scanErr := scanRepoWithOptionsWorkers(doneCtx, targetDir, polAll, ScanOptions{SaveAuditState: true}, 8); !errors.Is(scanErr, context.Canceled) {
+			t.Fatalf("8w late git-stage cancel: expected context.Canceled, got %v", scanErr)
+		}
+		afterParallelBytes, readErr := os.ReadFile(ledgerPath)
+		if readErr != nil {
+			t.Fatalf("read ledger after 8w late cancel: %v", readErr)
+		}
+		if !bytes.Equal(beforeBytes, afterParallelBytes) {
+			t.Fatal("8w late-canceled scan modified persisted audit ledger")
+		}
+	})
+
+	t.Run("terraform_preprocessing_cancellation", func(t *testing.T) {
+		t.Parallel()
+		tfFiles := map[string][]byte{
+			"infra/vars.tf": []byte("variable \"env\" {\n  default = \"prod\"\n}\nlocals {\n  alb_arn = aws_lb.a.arn\n}\n"),
+			"infra/waf.tf":  []byte("resource \"aws_wafv2_web_acl\" \"edge\" {\n  name = \"edge\"\n  scope = \"REGIONAL\"\n  default_action { block {} }\n}\nresource \"aws_wafv2_web_acl_association\" \"a\" {\n  resource_arn = local.alb_arn\n  web_acl_arn = aws_wafv2_web_acl.edge.arn\n}\n"),
+			"infra/edge.tf": []byte("resource \"aws_lb\" \"a\" {\n  name = \"a\"\n  load_balancer_type = \"application\"\n}\n"),
+		}
+
+		probeCtx, probeCancel := newCancelOnErrCountContext(t.Context(), 0)
+		defer probeCancel()
+		if _, err := collectRepoWAFAssociations(probeCtx, tfFiles); err != nil {
+			t.Fatalf("probe collectRepoWAFAssociations: %v", err)
+		}
+		totalChecks := probeCtx.calls.Load()
+		// Expect entry (1) + parse loop (3) + pass 1 (3) + pass 2 (3) = 10 checks.
+		if totalChecks < 10 {
+			t.Fatalf("expected at least 10 ctx.Err checks across terraform passes, got %d", totalChecks)
+		}
+
+		for cancelAt := int64(1); cancelAt <= totalChecks; cancelAt++ {
+			ctx, cancel := newCancelOnErrCountContext(t.Context(), cancelAt)
+			_, err := collectRepoWAFAssociations(ctx, tfFiles)
+			cancel()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("collectRepoWAFAssociations cancelAt=%d/%d: expected context.Canceled, got %v", cancelAt, totalChecks, err)
+			}
+		}
+
+		// Verify cancellation during Terraform preprocessing propagates cleanly out of evaluateFilesWithAuditState.
+		ctx, cancel := newCancelOnErrCountContext(t.Context(), totalChecks)
+		defer cancel()
+		if _, _, err := evaluateFilesWithAuditState(ctx, "tf-cancel", tfFiles, polHardening, nil, nil, ScanOptions{}, now, NewMapSSHTree(tfFiles), 8); !errors.Is(err, context.Canceled) {
+			t.Fatalf("evaluateFilesWithAuditState terraform cancel: expected context.Canceled, got %v", err)
 		}
 	})
 }

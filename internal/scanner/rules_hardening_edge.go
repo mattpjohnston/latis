@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -229,7 +230,13 @@ type parsedTFWAFFile struct {
 	src      []byte
 }
 
-func collectRepoWAFAssociations(files map[string][]byte) *hardeningWAFIndex {
+func collectRepoWAFAssociations(ctx context.Context, files map[string][]byte) (*hardeningWAFIndex, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	idx := newHardeningWAFIndex()
 	keys := make([]string, 0, len(files))
 	for rel := range files {
@@ -238,6 +245,9 @@ func collectRepoWAFAssociations(files map[string][]byte) *hardeningWAFIndex {
 	sort.Strings(keys)
 	var parsed []parsedTFWAFFile
 	for _, rel := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		data := files[rel]
 		relSlash := filepath.ToSlash(rel)
 		if strings.ToLower(filepath.Ext(relSlash)) != ".tf" {
@@ -260,14 +270,20 @@ func collectRepoWAFAssociations(files map[string][]byte) *hardeningWAFIndex {
 	// azurerm_web_application_firewall_policy definitions before resolving associations
 	// so cross-file vars/locals and decoy ACLs/policies resolve regardless of file order.
 	for _, pf := range parsed {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		collectTFModuleVarsAndLocalsFromRoot(pf.relSlash, pf.tree, pf.root, pf.lang, pf.src, idx)
 		collectTFWAFACLsFromRoot(pf.relSlash, pf.root, pf.lang, pf.src, idx)
 	}
 	// Pass 2: index WAF associations and API Gateway throttling targets.
 	for _, pf := range parsed {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		collectTFWAFAssociationsOnlyFromRoot(pf.relSlash, pf.root, pf.lang, pf.src, idx)
 	}
-	return idx
+	return idx, nil
 }
 
 func collectTFWAFAssociationsFromRoot(relPath string, root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, idx *hardeningWAFIndex) {
