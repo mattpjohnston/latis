@@ -4,14 +4,14 @@ package quintgate
 // starting from every (file, module) containing checked properties (or
 // init/step if none are discovered), Latis computes the transitive module
 // import/export closure across both base and head and compares all non-spec
-// declarations (val, def, action, const, var, type) and all module directives
-// (import, export, module =) within that closure. Comments, whitespace, run
-// tests, and unimported modules emit zero model_changes; requirement
-// anti-drift (invariant, temporal, assume, invariant-named val, and explicitly
-// requested properties) remains enforced separately by CompareSpecDeclarations.
+// declarations (val, def, action, const, var, type, observation) and all
+// module directives (import, export, module =) within that closure. Comments,
+// whitespace, run tests, and unimported modules emit zero model_changes;
+// requirement anti-drift (invariant, temporal, assume, invariant-named val,
+// and explicitly requested properties) stays in CompareSpecDeclarations.
 
 import (
-	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -21,11 +21,22 @@ import (
 
 const maxModelSummaryBytes = 160
 
+func appendUniqueStrings(dst, add []string) []string {
+	for _, s := range add {
+		if !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	return dst
+}
+
 func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bool) map[string]bool {
+	present := make(map[string]bool, len(proj.files))
 	idx := make(map[string][]string) // "f\x00file", "n\x00mod", "i\x00file\x00owner"
 	exists := make(map[string]bool)
 	for fi := range proj.files {
 		f := &proj.files[fi]
+		present[f.relPath] = true
 		for _, mod := range f.parsed.modules {
 			mk := f.relPath + "\x00" + mod
 			exists[mk] = true
@@ -42,8 +53,26 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			idx["i\x00"+f.relPath+"\x00"+owner] = append(idx["i\x00"+f.relPath+"\x00"+owner], rest)
 		}
 	}
+	fileDeps := make(map[string][]string, len(proj.files))
+	for fi := range proj.files {
+		f := &proj.files[fi]
+		for _, imp := range f.parsed.Imports {
+			if tf, err := resolveSnapshotImportPath(f.relPath, imp, present); err == nil {
+				fileDeps[f.relPath] = appendUniqueStrings(fileDeps[f.relPath], []string{tf})
+			}
+		}
+	}
 
 	var queue []string
+	enqueued := make(map[string]bool)
+	enqueue := func(mks ...string) {
+		for _, mk := range mks {
+			if !enqueued[mk] {
+				enqueued[mk] = true
+				queue = append(queue, mk)
+			}
+		}
+	}
 	for i := range proj.decls {
 		d := &proj.decls[i]
 		sel := d.Kind == DeclInvariant || d.Kind == DeclTemporal || (d.Kind == DeclVal && IsInvariantNamedVal(d.Name))
@@ -51,33 +80,28 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			sel = matchesRequestedInvariant(d, trackedReq)
 		}
 		if sel {
-			queue = append(queue, d.File+"\x00"+d.Module)
+			enqueue(d.File + "\x00" + d.Module)
 		}
 	}
 	if len(queue) == 0 {
 		for i := range proj.decls {
 			if d := &proj.decls[i]; d.Name == "init" || d.Name == "step" {
-				queue = append(queue, d.File+"\x00"+d.Module)
+				enqueue(d.File + "\x00" + d.Module)
 			}
 		}
 	}
-	visited := make(map[string]bool, len(queue))
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if visited[cur] {
-			continue
-		}
-		visited[cur] = true
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
 		curFile, owner, _ := strings.Cut(cur, "\x00")
 		if owner != "" {
 			for _, mk := range idx["f\x00"+curFile] {
 				if strings.HasPrefix(mk, cur+".") {
-					queue = append(queue, mk)
+					enqueue(mk)
 				}
 			}
 			if len(idx["i\x00"+curFile+"\x00"]) > 0 {
-				queue = append(queue, curFile+"\x00")
+				enqueue(curFile + "\x00")
 			}
 		}
 		aliases := make(map[string][]string)
@@ -89,37 +113,70 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 				continue
 			}
 			first, _, hasQual := strings.Cut(src, "::")
-			names, nLen := [2]string{src, first}, 1
-			if hasQual {
-				nLen = 2
-			}
 			var targets []string
 			if fromPath != "" {
-				tf := path.Clean(path.Join(path.Dir(curFile), fromPath))
-				if !strings.HasSuffix(tf, ".qnt") {
-					tf += ".qnt"
-				}
-				for _, n := range names[:nLen] {
-					if exists[tf+"\x00"+n] {
-						targets = append(targets, tf+"\x00"+n)
+				if tf, err := resolveSnapshotImportPath(curFile, fromPath, present); err == nil {
+					seenF := map[string]bool{tf: true}
+					files := []string{tf}
+					for fi := 0; fi < len(files); fi++ {
+						for _, next := range fileDeps[files[fi]] {
+							if !seenF[next] {
+								seenF[next] = true
+								files = append(files, next)
+							}
+						}
 					}
-				}
-				if len(targets) == 0 {
-					targets = idx["f\x00"+tf]
+					for _, ff := range files {
+						if exists[ff+"\x00"+src] {
+							targets = appendUniqueStrings(targets, []string{ff + "\x00" + src})
+							if ff == tf {
+								break
+							}
+						}
+					}
+					if len(targets) == 0 && hasQual {
+						for _, ff := range files {
+							if exists[ff+"\x00"+first] {
+								targets = appendUniqueStrings(targets, []string{ff + "\x00" + first})
+								if ff == tf {
+									break
+								}
+							}
+						}
+					}
+					if len(targets) == 0 {
+						for _, ff := range files {
+							targets = appendUniqueStrings(targets, idx["f\x00"+ff])
+						}
+					}
 				}
 			} else {
-				for _, n := range names[:nLen] {
-					targets = append(targets, aliases[n]...)
-					if exists[curFile+"\x00"+n] {
-						targets = append(targets, curFile+"\x00"+n)
+				// Prefer explicit aliases, then exact same-file/project module names,
+				// falling back to prefix segment only when exact resolution finds nothing.
+				targets = appendUniqueStrings(targets, aliases[src])
+				if len(targets) == 0 {
+					if exists[curFile+"\x00"+src] {
+						targets = append(targets, curFile+"\x00"+src)
 					}
-					if owner != "" && exists[cur+"."+n] {
-						targets = append(targets, cur+"."+n)
+					if owner != "" && exists[cur+"."+src] {
+						targets = appendUniqueStrings(targets, []string{cur + "." + src})
 					}
 				}
 				if len(targets) == 0 {
-					for _, n := range names[:nLen] {
-						targets = append(targets, idx["n\x00"+n]...)
+					targets = appendUniqueStrings(targets, idx["n\x00"+src])
+				}
+				if len(targets) == 0 && hasQual {
+					targets = appendUniqueStrings(targets, aliases[first])
+					if len(targets) == 0 {
+						if exists[curFile+"\x00"+first] {
+							targets = append(targets, curFile+"\x00"+first)
+						}
+						if owner != "" && exists[cur+"."+first] {
+							targets = appendUniqueStrings(targets, []string{cur + "." + first})
+						}
+					}
+					if len(targets) == 0 {
+						targets = appendUniqueStrings(targets, idx["n\x00"+first])
 					}
 				}
 				if len(targets) == 0 {
@@ -128,19 +185,16 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			}
 			if len(targets) > 0 {
 				if fromPath != "" {
-					aliases[src] = append(aliases[src], targets...)
+					aliases[src] = appendUniqueStrings(aliases[src], targets)
 				}
 				if alias != "" {
-					aliases[alias] = append(aliases[alias], targets...)
-					if aFirst, _, ok := strings.Cut(alias, "::"); ok {
-						aliases[aFirst] = append(aliases[aFirst], targets...)
-					}
+					aliases[alias] = appendUniqueStrings(aliases[alias], targets)
 				}
-				queue = append(queue, targets...)
+				enqueue(targets...)
 			}
 		}
 	}
-	return visited
+	return enqueued
 }
 
 func collectClosureEntries(proj *loadedProject, closure map[string]bool, trackedReq []string) map[string][]string {

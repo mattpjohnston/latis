@@ -3394,4 +3394,18 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 	if !strings.Contains(unsatObText, wantRegenHint) {
 		t.Fatalf("expected regenerate hint for unsatisfied-obligation receipt, got:\n%s", unsatObText)
 	}
+
+	// Passing/proven obligation with complete_for_scope=false also requires regeneration,
+	// not just --approve-model-changes on receipt verify.
+	incompleteScopeOb := makeQuintReceipt(t, sampleMC, []string{"checker:quint", receipt.ModelChangedAssumption})
+	incompleteScopeOb.TrustedProducer = receipt.ProducerVerified
+	incompleteScopeOb.Receipt.Obligations[0].Coverage.CompleteForScope = false
+	if err := receipt.NormalizeAndSeal(incompleteScopeOb.Receipt); err != nil {
+		t.Fatalf("NormalizeAndSeal incomplete-scope obligation receipt: %v", err)
+	}
+	incompleteScopeRes := receipt.EvaluateAcceptance(incompleteScopeOb)
+	incompleteScopeText := receipt.RenderVerifyText(&incompleteScopeRes)
+	if !strings.Contains(incompleteScopeText, wantRegenHint) {
+		t.Fatalf("expected regenerate hint for passed/proven obligation with complete_for_scope=false, got:\n%s", incompleteScopeText)
+	}
 }

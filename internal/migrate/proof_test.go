@@ -2056,3 +2056,169 @@ func TestProofQuintModelChangesVerifyStepAndReceiptReplay(t *testing.T) {
 		t.Fatalf("weakened invariant must stay disproven/spec_weakened even with ApproveModelChanges, got verdict=%q chk=%+v", weakRep.Verdict, weakChk)
 	}
 }
+
+func TestProofMixedLRATQuintReplayWithoutAndWithApproval(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake quint requires POSIX sh")
+	}
+
+	dir := initGitRepo(t, map[string]string{
+		"proof/unsat.cnf":  proofPHP32CNF,
+		"proof/unsat.lrat": proofPHP32LRAT,
+		"specs/Fleet.qnt": `module Fleet {
+  var clock: int
+  action init = clock' = 0
+  action step = clock' = clock + 1
+  invariant safetyInv = clock >= 0
+}
+`,
+	})
+	commitFile(t, dir, "model-edit", "specs/Fleet.qnt", `module Fleet {
+  var clock: int
+  action init = clock' = 0
+  action step = clock' = clock
+  invariant safetyInv = clock >= 0
+}
+`, "gut step")
+	mustGit(t, dir, "checkout", "main")
+
+	fakeQuintOK := filepath.Join(t.TempDir(), "quint-ok")
+	scriptOK := "#!/bin/sh\nif [ \"$1\" = \"typecheck\" ]; then\n  echo \"typecheck ok\"\n  exit 0\nfi\necho \"[ok] No violation found (10ms).\"\nexit 0\n"
+	if err := os.WriteFile(fakeQuintOK, []byte(scriptOK), 0o700); err != nil {
+		t.Fatalf("write fake quint-ok: %v", err)
+	}
+	lookOK := func(name string) (string, error) {
+		if name == "quint" {
+			return fakeQuintOK, nil
+		}
+		return exec.LookPath(name)
+	}
+
+	fakeQuintFail := filepath.Join(t.TempDir(), "quint-fail")
+	scriptFail := "#!/bin/sh\nif [ \"$1\" = \"typecheck\" ]; then\n  echo \"typecheck ok\"\n  exit 0\nfi\necho \"[violation] Found an issue (10ms).\"\necho \"[State 0] { clock: 0 }\"\nexit 1\n"
+	if err := os.WriteFile(fakeQuintFail, []byte(scriptFail), 0o700); err != nil {
+		t.Fatalf("write fake quint-fail: %v", err)
+	}
+	lookFail := func(name string) (string, error) {
+		if name == "quint" {
+			return fakeQuintFail, nil
+		}
+		return exec.LookPath(name)
+	}
+
+	pol := defaultPolicy(t)
+	rcptPath := filepath.Join(t.TempDir(), "mixed.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:            dir,
+		Policy:              pol,
+		BaseRef:             "main",
+		HeadRef:             "model-edit",
+		ReceiptPath:         rcptPath,
+		LRATCNFPath:         "proof/unsat.cnf",
+		LRATProofPath:       "proof/unsat.lrat",
+		QuintDir:            "specs",
+		QuintInvariants:     []string{"safetyInv"},
+		ApproveModelChanges: true,
+		LookPath:            lookOK,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep mixed LRAT+Quint: %v", err)
+	}
+	if rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected passing mixed receipt with verify-step approval, got %q (checks=%+v)", rep.Verdict, rep.Checks)
+	}
+
+	// 1. Replay without owner approval reproduces evidence (ReplayMatched) while failing closed on acceptance.
+	verUnapproved, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookOK,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt mixed unapproved: %v", err)
+	}
+	if verUnapproved.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected ReplayMatched when recorded proof reproduces without owner approval, got %+v", verUnapproved)
+	}
+	if verUnapproved.ChangeAccepted || verUnapproved.ScopeCompleteness != receipt.ScopeManifestUnmet {
+		t.Fatalf("expected rejected change with ScopeManifestUnmet without owner approval, got %+v", verUnapproved)
+	}
+	var lratOut, quintOut model.CheckOutcome
+	for _, ob := range verUnapproved.Obligations {
+		switch ob.ID {
+		case "sat.lrat.unsat":
+			lratOut = ob.Outcome
+		case "quint.spec.verify":
+			quintOut = ob.Outcome
+		}
+	}
+	if lratOut != model.OutcomeProven || quintOut != model.OutcomeUnknown {
+		t.Fatalf("expected LRAT=proven and Quint=unknown without approval, got lrat=%q quint=%q", lratOut, quintOut)
+	}
+	rendered := receipt.RenderVerifyText(verUnapproved)
+	if !strings.Contains(rendered, "review model_changes and re-run with --approve-model-changes if authorized") {
+		t.Fatalf("expected non-empty approval hint on ReplayMatched unapproved receipt:\n%s", rendered)
+	}
+
+	// 2. Replay with owner approval accepts the change.
+	verApproved, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         rcptPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           true,
+		ApproveModelChanges: true,
+		LookPath:            lookOK,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt mixed approved: %v", err)
+	}
+	if !verApproved.ChangeAccepted || verApproved.Replay != receipt.ReplayMatched || verApproved.ScopeCompleteness != receipt.ScopeComplete {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=true with approval, got %+v", verApproved)
+	}
+
+	// 3. Tampered model_changes triggers ReplayMismatch.
+	tampered := loadReceiptFromDisk(t, rcptPath)
+	tampered.ModelChanges = json.RawMessage(`[]`)
+	if sealErr := receipt.NormalizeAndSeal(tampered); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal tampered: %v", sealErr)
+	}
+	tamperedBytes, err := json.MarshalIndent(tampered, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal tampered: %v", err)
+	}
+	tamperedPath := filepath.Join(t.TempDir(), "tampered-mixed.receipt.json")
+	if writeErr := os.WriteFile(tamperedPath, tamperedBytes, 0o600); writeErr != nil {
+		t.Fatalf("write tampered: %v", writeErr)
+	}
+	verTampered, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: tamperedPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookOK,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt tampered: %v", err)
+	}
+	if verTampered.Replay != receipt.ReplayMismatch || verTampered.ChangeAccepted {
+		t.Fatalf("expected ReplayMismatch on tampered model_changes, got %+v", verTampered)
+	}
+
+	// 4. Broken Quint proof during replay triggers ReplayMismatch.
+	verBroken, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: rcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookFail,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt broken proof: %v", err)
+	}
+	if verBroken.Replay != receipt.ReplayMismatch || verBroken.ChangeAccepted {
+		t.Fatalf("expected ReplayMismatch when Quint proof fails on replay, got %+v", verBroken)
+	}
+}

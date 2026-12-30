@@ -714,4 +714,229 @@ module Main {
 			}
 		}
 	})
+
+	t.Run("inc_qnt_prefers_double_qnt_suffix_when_present", func(t *testing.T) {
+		t.Parallel()
+		oldSrc := "module Old {\n  pure val delta: int = 99\n}\n"
+		aBase := "module A {\n  pure val delta: int = 2\n}\n"
+		aHead := "module A {\n  pure val delta: int = 1\n}\n"
+		mainSrc := `module Main {
+  import A.* from "./inc.qnt"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+  val safetyInv = n >= 0
+}
+`
+		res := runModelChangeCase(t,
+			map[string]string{"specs/inc.qnt": oldSrc, "specs/inc.qnt.qnt": aBase, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/inc.qnt": oldSrc, "specs/inc.qnt.qnt": aHead, "specs/Main.qnt": mainSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if res.Outcome != model.OutcomeProven {
+			t.Fatalf("expected PROVEN with valid inc.qnt.qnt import, got %+v", res)
+		}
+		if !hasModelChange(res.ModelChanges, "modified", "A.delta") {
+			t.Fatalf("expected modified A.delta from inc.qnt.qnt, got %+v", res.ModelChanges)
+		}
+		if res.ModelChanges[0].HeadFile != "inc.qnt.qnt" {
+			t.Fatalf("expected head_file=inc.qnt.qnt, got %+v", res.ModelChanges[0])
+		}
+	})
+
+	t.Run("transitive_source_file_loading_finds_module_in_imported_file", func(t *testing.T) {
+		t.Parallel()
+		facadeSrc := `module Facade {
+  import B from "./lib"
+}
+`
+		libBase := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 2
+}
+`
+		libHead := strings.Replace(libBase, "pure val delta: int = 2", "pure val delta: int = 1", 1)
+		mainSrc := `module Main {
+  import A.* from "./facade"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+  val safetyInv = n >= 0
+}
+`
+		res := runModelChangeCase(t,
+			map[string]string{"specs/facade.qnt": facadeSrc, "specs/lib.qnt": libBase, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/facade.qnt": facadeSrc, "specs/lib.qnt": libHead, "specs/Main.qnt": mainSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "A.delta") {
+			t.Fatalf("expected modified A.delta via transitive source-file closure facade -> lib, got %+v", res.ModelChanges)
+		}
+	})
+
+	t.Run("observation_declarations_captured_at_start_after_import_and_after_run", func(t *testing.T) {
+		t.Parallel()
+		helperSrc := "module Helper {\n  pure val k: int = 1\n}\n"
+		mainBase := `module Main {
+  observation obsStart = count
+  import Helper.* from "./Helper"
+  observation obsAfterImport = count + k
+  var count: int
+  action init = count' = 0
+  action step = count' = count + 1
+  run smoke = init.then(step)
+  observation obsAfterRun = count + 2
+  val safetyInv = count >= 0
+}
+`
+		mainHead := strings.Replace(mainBase, "observation obsStart = count", "observation obsStart = count + 10", 1)
+		mainHead = strings.Replace(mainHead, "observation obsAfterImport = count + k", "observation obsAfterImport = count + k + 1", 1)
+		mainHead = strings.Replace(mainHead, "observation obsAfterRun = count + 2", "observation obsAfterRun = count + 20", 1)
+
+		res := runModelChangeCase(t,
+			map[string]string{"specs/Helper.qnt": helperSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/Helper.qnt": helperSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		for _, want := range []string{"Main.obsStart", "Main.obsAfterImport", "Main.obsAfterRun"} {
+			found := false
+			for _, mc := range res.ModelChanges {
+				if mc.Kind == "modified" && mc.QualifiedName == want && mc.DeclKind == quintgate.DeclarationKind("observation") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected modified observation %s, got %+v", want, res.ModelChanges)
+			}
+		}
+	})
+
+	t.Run("repeated_imports_deduplicated_linear_time_and_memory", func(t *testing.T) {
+		t.Parallel()
+		aBase := "module A {\n  pure val delta: int = 1\n}\n"
+		aHead := "module A {\n  pure val delta: int = 2\n}\n"
+		var b strings.Builder
+		b.WriteString("module Main {\n")
+		b.WriteString("  import A from \"./A\"\n")
+		for range 32 {
+			b.WriteString("  import A\n")
+		}
+		b.WriteString("  var n: int\n  action init = n' = 0\n  action step = n' = n + A::delta\n  val safetyInv = n >= 0\n}\n")
+		mainSrc := b.String()
+
+		res := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": aBase, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/A.qnt": aHead, "specs/Main.qnt": mainSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "A.delta") {
+			t.Fatalf("expected modified A.delta with 32 repeated imports, got %+v", res.ModelChanges)
+		}
+	})
+
+	t.Run("run_unbraced_local_bindings_ignored_while_following_module_val_detected", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + helper
+  run smokeLocal = val k = 1; init.then(n' = n + k)
+  run smokePlain = init.then(step)
+  val helper = 1
+  val safetyInv = n >= 0
+}
+`
+		editRunOnly := strings.Replace(baseSrc, "val k = 1;", "val k = 99;", 1)
+		resRunOnly := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseSrc},
+			map[string]string{"specs/Main.qnt": editRunOnly},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if len(resRunOnly.ModelChanges) != 0 {
+			t.Fatalf("expected zero model_changes for editing unbraced local binding in run, got %+v", resRunOnly.ModelChanges)
+		}
+
+		editHelper := strings.Replace(baseSrc, "  val helper = 1", "  val helper = 5", 1)
+		resHelper := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseSrc},
+			map[string]string{"specs/Main.qnt": editHelper},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resHelper.ModelChanges, "modified", "Main.helper") {
+			t.Fatalf("expected modified Main.helper following run declaration, got %+v", resHelper.ModelChanges)
+		}
+	})
+
+	t.Run("exact_qualified_name_and_explicit_alias_shadowing_precision", func(t *testing.T) {
+		t.Parallel()
+		// (a) module A + module A::B with `import A::B.*`: editing A.unused emits 0 model_changes.
+		qualBase := `module A {
+  pure val unused: int = 1
+}
+module A::B {
+  pure val delta: int = 1
+}
+module Main {
+  import A::B.*
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+  val safetyInv = n >= 0
+}
+`
+		qualHead := strings.Replace(qualBase, "pure val unused: int = 1", "pure val unused: int = 99", 1)
+		resQual := runModelChangeCase(t,
+			map[string]string{"specs/Spec.qnt": qualBase},
+			map[string]string{"specs/Spec.qnt": qualHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if len(resQual.ModelChanges) != 0 {
+			t.Fatalf("expected zero model_changes for prefix module A when only A::B is imported, got %+v", resQual.ModelChanges)
+		}
+
+		// (b) local module X shadowed by `import A as X; export X.*`: editing local X emits 0, editing A emits model_changes.
+		aBase := "module A {\n  pure val delta: int = 1\n}\n"
+		aHead := "module A {\n  pure val delta: int = 2\n}\n"
+		shadowBase := `module X {
+  pure val localOnly: int = 1
+}
+module Main {
+  import A as X from "./A"
+  export X.*
+  var n: int
+  action init = n' = 0
+  action step = n' = n + X::delta
+  val safetyInv = n >= 0
+}
+`
+		shadowEditLocal := strings.Replace(shadowBase, "pure val localOnly: int = 1", "pure val localOnly: int = 99", 1)
+		resLocal := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": aBase, "specs/Main.qnt": shadowBase},
+			map[string]string{"specs/A.qnt": aBase, "specs/Main.qnt": shadowEditLocal},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if len(resLocal.ModelChanges) != 0 {
+			t.Fatalf("expected zero model_changes when editing shadowed local module X, got %+v", resLocal.ModelChanges)
+		}
+		resAlias := runModelChangeCase(t,
+			map[string]string{"specs/A.qnt": aBase, "specs/Main.qnt": shadowBase},
+			map[string]string{"specs/A.qnt": aHead, "specs/Main.qnt": shadowBase},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resAlias.ModelChanges, "modified", "A.delta") {
+			t.Fatalf("expected modified A.delta through shadowed alias X, got %+v", resAlias.ModelChanges)
+		}
+	})
 }

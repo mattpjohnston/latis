@@ -1063,9 +1063,24 @@ func replayReceiptChecks(
 		}
 	}
 
+	// Separate replay evidence reproduction from independent owner approval:
+	// if the receipt recorded a passing proof with disclosed model_changes,
+	// replay verifies whether the proof and model_changes still reproduce,
+	// while EvaluateAcceptance and EvaluateScopeCompletenessWithApproval
+	// strictly enforce the caller's actual approveModelChanges flag.
+	receiptRecordedApproved := false
+	if r.Verdict == model.VerifyVerdictPassed && receipt.HasModelChanges(r) {
+		for _, chk := range r.Checks {
+			if chk.Name == "quint-gate" && chk.Passed && chk.Outcome == model.OutcomeProven {
+				receiptRecordedApproved = true
+				break
+			}
+		}
+	}
+
 	replayedChecks, replayedChanged, _ := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
 		noExec:              !allowExec,
-		approveModelChanges: approveModelChanges,
+		approveModelChanges: approveModelChanges || receiptRecordedApproved,
 		evalNow:             evalTS,
 		requiredManifest:    explicitManifest,
 		proofConfig:         cloneProofConfig(r.ProofConfig),

@@ -381,29 +381,40 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	)
 }
 
+// resolveSnapshotImportPath validates confinement and resolves a Quint import
+// path against present snapshot files, preferring clean+".qnt" (matching Quint's
+// unconditional .qnt suffix append) and falling back to clean when clean already
+// ends with ".qnt" and clean+".qnt" does not exist.
+func resolveSnapshotImportPath(fromFile, imp string, present map[string]bool) (string, error) {
+	if strings.ContainsRune(imp, 0) || strings.ContainsRune(imp, '\\') || path.IsAbs(imp) {
+		return "", fmt.Errorf("quint spec %s imports disallowed path %q", fromFile, imp)
+	}
+	baseDir := path.Dir(fromFile)
+	clean := path.Clean(path.Join(baseDir, imp))
+	if baseDir == "." {
+		clean = path.Clean(imp)
+	}
+	if _, err := receipt.ValidateConfinedRelPath(clean); err != nil {
+		return "", fmt.Errorf("quint spec %s import %q escapes snapshot: %w", fromFile, imp, err)
+	}
+	if withExt := clean + ".qnt"; present[withExt] {
+		return withExt, nil
+	}
+	if strings.HasSuffix(clean, ".qnt") && present[clean] {
+		return clean, nil
+	}
+	return "", fmt.Errorf("quint spec %s imports missing snapshot file %q", fromFile, imp)
+}
+
 func validateSnapshotImports(proj loadedProject) error {
 	present := make(map[string]bool, len(proj.files))
 	for _, f := range proj.files {
 		present[f.relPath] = true
 	}
 	for _, f := range proj.files {
-		baseDir := path.Dir(f.relPath)
 		for _, imp := range f.parsed.Imports {
-			if strings.ContainsRune(imp, 0) || strings.ContainsRune(imp, '\\') || path.IsAbs(imp) {
-				return fmt.Errorf("quint spec %s imports disallowed path %q", f.relPath, imp)
-			}
-			target := path.Clean(path.Join(baseDir, imp))
-			if baseDir == "." {
-				target = path.Clean(imp)
-			}
-			if _, err := receipt.ValidateConfinedRelPath(target); err != nil {
-				return fmt.Errorf("quint spec %s import %q escapes snapshot: %w", f.relPath, imp, err)
-			}
-			if !strings.HasSuffix(target, ".qnt") {
-				target += ".qnt"
-			}
-			if !present[target] {
-				return fmt.Errorf("quint spec %s imports missing snapshot file %q", f.relPath, imp)
+			if _, err := resolveSnapshotImportPath(f.relPath, imp, present); err != nil {
+				return err
 			}
 		}
 	}

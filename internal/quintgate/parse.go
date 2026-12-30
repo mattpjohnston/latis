@@ -32,19 +32,20 @@ type moduleFrame struct {
 }
 
 var quintDeclStarters = map[string]bool{
-	"module":    true,
-	"import":    true,
-	"export":    true,
-	"type":      true,
-	"const":     true,
-	"var":       true,
-	"val":       true,
-	"invariant": true,
-	"def":       true,
-	"action":    true,
-	"temporal":  true,
-	"assume":    true,
-	"run":       true,
+	"module":      true,
+	"import":      true,
+	"export":      true,
+	"type":        true,
+	"const":       true,
+	"var":         true,
+	"val":         true,
+	"invariant":   true,
+	"def":         true,
+	"action":      true,
+	"temporal":    true,
+	"assume":      true,
+	"run":         true,
+	"observation": true,
 }
 
 // ParseSpec tokenizes a Quint (.qnt) source file, validates comment, string, and
@@ -453,6 +454,43 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 	return strings.Join(parts, "::"), i, true
 }
 
+// hasLocalBindingSemicolon checks whether a local-capable binding (`val`, `def`,
+// `pure val`, `pure def`) starting at kwIdx inside an unbraced `run` expression
+// ends with a top-level `;` before the next module declaration boundary or `}`.
+func hasLocalBindingSemicolon(tokens []qntToken, kwIdx int) (int, bool) {
+	k := kwIdx + 1
+	if tokens[kwIdx].text == "pure" {
+		k++
+	}
+	for d := 0; k < len(tokens); k++ {
+		t := tokens[k]
+		if d == 0 {
+			if t.kind == tokPunct && t.text == ";" {
+				return k, true
+			}
+			if t.kind == tokPunct && t.text == "}" {
+				return 0, false
+			}
+			if isModuleDeclBoundary(tokens, k) {
+				prev := tokens[k-1]
+				nestedRHS := (prev.kind == tokPunct && (prev.text == "=" || prev.text == "=>")) ||
+					(prev.kind == tokIdent && prev.text == "else")
+				if !nestedRHS {
+					return 0, false
+				}
+			}
+		}
+		if t.kind == tokPunct {
+			if t.text == "{" || t.text == "(" || t.text == "[" {
+				d++
+			} else if (t.text == "}" || t.text == ")" || t.text == "]") && d > 0 {
+				d--
+			}
+		}
+	}
+	return 0, false
+}
+
 func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, error) {
 	var decls []Declaration
 	var imports, rawImports, declaredModules, modelExtras []string
@@ -500,7 +538,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 			}
 
 			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module" ||
-				tok.text == "run" || tok.text == "const" || tok.text == "var" || tok.text == "type") {
+				tok.text == "run" || tok.text == "const" || tok.text == "var" || tok.text == "type" || tok.text == "observation") {
 				j := i + 1
 				brDepth := 0
 				fromPath := ""
@@ -514,6 +552,13 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 				for j < len(tokens) {
 					t := tokens[j]
 					if brDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
+						if tok.text == "run" && t.kind == tokIdent &&
+							(t.text == "val" || t.text == "def" || t.text == "pure") {
+							if semiIdx, ok := hasLocalBindingSemicolon(tokens, j); ok {
+								j = semiIdx + 1
+								continue
+							}
+						}
 						break
 					}
 					if t.kind == tokPunct {

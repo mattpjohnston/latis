@@ -154,7 +154,9 @@ func VerifyIntegrity(r *Receipt) (IntegrityStatus, []string) {
 	return IntegrityValid, nil
 }
 
-func receiptHasModelChanges(r *Receipt) bool {
+// HasModelChanges reports whether r explicitly carries a model_changes payload
+// or a model_changed_since_base assumption on the receipt or any obligation.
+func HasModelChanges(r *Receipt) bool {
 	if r == nil {
 		return false
 	}
@@ -213,7 +215,7 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt, approveMode
 		return ob.Engine.Name == "lean4" &&
 			ob.Scope == "lean4-project/v1"
 	case ob.ID == "quint.spec.verify" || ob.ID == "quint.spec.anti_drift":
-		if !approveModelChanges && (receiptHasModelChanges(r) || slices.Contains(ob.Assumptions, ModelChangedAssumption)) {
+		if !approveModelChanges && (HasModelChanges(r) || slices.Contains(ob.Assumptions, ModelChangedAssumption)) {
 			return false
 		}
 		return r != nil &&
@@ -519,7 +521,7 @@ func EvaluateScopeCompletenessWithApproval(r *Receipt, manifest *RequiredManifes
 		hasManifestUnmet = true
 		reasons = append(reasons, pdReasons...)
 	}
-	if !approveModelChanges && receiptHasModelChanges(r) {
+	if !approveModelChanges && HasModelChanges(r) {
 		hasManifestUnmet = true
 		reasons = append(reasons, "receipt reports unapproved model_changes; owner review and explicit --approve-model-changes are required")
 	}
@@ -651,7 +653,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 	res.BaseSHA = in.Receipt.BaseSHA
 	res.HeadCommitSHA = in.Receipt.HeadCommitSHA
 	res.HeadTreeSHA = in.Receipt.HeadTreeSHA
-	unapprovedModelChanges := receiptHasModelChanges(in.Receipt) && !in.ApproveModelChanges
+	unapprovedModelChanges := HasModelChanges(in.Receipt) && !in.ApproveModelChanges
 	if len(in.Receipt.Obligations) > 0 {
 		res.Obligations = make([]ObligationSummary, 0, len(in.Receipt.Obligations))
 		for _, ob := range in.Receipt.Obligations {
@@ -1008,11 +1010,11 @@ func verifyNextHint(res *VerifyResult) string {
 		}
 	default:
 	}
-	if res.GitBinding != GitBindingInvalid && res.Replay != ReplayMismatch && len(res.SpecDrift) == 0 && receiptHasModelChanges(res.Receipt) {
+	if res.GitBinding != GitBindingInvalid && res.Replay != ReplayMismatch && len(res.SpecDrift) == 0 && HasModelChanges(res.Receipt) {
 		needsRegen := res.Receipt.Verdict != model.VerifyVerdictPassed
 		if !needsRegen {
 			for i := range res.Receipt.Obligations {
-				if !res.Receipt.Obligations[i].Outcome.IsSatisfied() {
+				if !obligationSatisfied(res.Receipt.Obligations[i], res.Receipt, true) {
 					needsRegen = true
 					break
 				}
