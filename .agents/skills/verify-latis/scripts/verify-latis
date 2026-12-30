@@ -18,10 +18,10 @@ REQUIRED_FIXTURE_KEYS = (
     "fleet_manifest", "fleet_live_manifest",
 )
 SSH_BANNER = "SSH-2.0-OpenSSH_9.9p1-LatisFixture"
-GRAMMAR_TAGS = (
+BUILD_TAGS = (
     "grammar_subset,grammar_subset_python,grammar_subset_java,"
     "grammar_subset_kotlin,grammar_subset_rust,grammar_subset_javascript,"
-    "grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl"
+    "grammar_subset_typescript,grammar_subset_tsx,grammar_subset_hcl,nethttpomithttp2"
 )
 
 
@@ -575,7 +575,11 @@ def cmd_build(args: argparse.Namespace) -> NoReturn:
     out_path = Path(args.out).resolve() if args.out else default_cache_bin().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_bin = out_path.with_suffix(".tmp")
-    cmd = ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", f"-tags={GRAMMAR_TAGS}", "-o", str(tmp_bin), "./cmd/latis"]
+    cmd = [
+        "go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=",
+        f"-tags={BUILD_TAGS}", "-gcflags=github.com/mattpjohnston/latis/...=-l",
+        "-o", str(tmp_bin), "./cmd/latis",
+    ]
     proc = subprocess.run(cmd, cwd=REPO_ROOT, env={**clean_git_env(), "CGO_ENABLED": "0"}, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         tmp_bin.unlink(missing_ok=True)
