@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"io/fs"
 	"path"
 	"regexp"
 	"strconv"
@@ -18,10 +19,16 @@ var (
 	scDigest = regexp.MustCompile(`@sha256:[0-9a-fA-F]{64}$`)
 )
 
+type remoteExecLocation struct {
+	line int
+	key  string
+}
+
 type supplyChainScan struct {
 	fp         *model.FilePosture
 	exempts    *fileExemptionCache
 	dockerLine int
+	seenExec   map[remoteExecLocation]bool
 }
 
 func (s supplyChainScan) emit(rule model.RuleID, line int, key, msg, remedy string) {
@@ -49,7 +56,7 @@ func isSupplyDockerfile(base string) bool {
 func scanSupplyChain(data []byte, lines []string, fp *model.FilePosture) {
 	file := strings.ToLower(path.Clean(fp.File))
 	base := path.Base(file)
-	s := supplyChainScan{fp: fp, exempts: newFileExemptionCache(lines)}
+	s := supplyChainScan{fp: fp, exempts: newFileExemptionCache(lines), seenExec: make(map[remoteExecLocation]bool)}
 	switch {
 	case isSupplyDockerfile(base) && !isCIWorkflowPath(file):
 		s.dockerfile(lines)
@@ -186,7 +193,11 @@ func (s supplyChainScan) podImages(n *yaml.Node) {
 		case "spec", "template", "jobTemplate", "items":
 			s.podImages(pair[1])
 		case "containers", "initContainers", "ephemeralContainers":
-			for _, item := range pair[1].Content {
+			containers := resolveYAMLAlias(pair[1])
+			if containers.Kind != yaml.SequenceNode {
+				continue
+			}
+			for _, item := range containers.Content {
 				c := resolveYAMLAlias(item)
 				s.imageNode(pair[0].Value+":"+yamlScalarText(yamlMappingValue(c, "name")), yamlMappingValue(c, "image"))
 			}
@@ -243,12 +254,16 @@ func (s supplyChainScan) github(root *yaml.Node) {
 			if ref == "" || strings.HasPrefix(ref, "./") {
 				return
 			}
+			local, self := strings.CutPrefix(ref, "$/")
+			if self && local != "." && fs.ValidPath(local) && !strings.ContainsAny(local, "@\\:$ \t\r\n") {
+				return
+			}
 			key := id + ":" + yamlScalarText(yamlMappingValue(step, "id"))
 			if strings.HasPrefix(ref, "docker://") {
 				s.image(key, strings.TrimPrefix(ref, "docker://"), n.Line)
 			} else {
 				_, rev, _ := strings.Cut(ref, "@")
-				s.action(key, ref, n.Line, scCommit.MatchString(rev))
+				s.action(key, ref, n.Line, !self && scCommit.MatchString(rev))
 			}
 			if !explicit && !restricted && !jobScope.UnscopedAction {
 				s.emit(policy.RuleSupplyChainExcessiveTokenScope, n.Line, id+":implicit", "External CI code runs with unspecified token permissions.", "Declare permissions at workflow or job scope, for example permissions: { contents: read }.")
@@ -447,11 +462,24 @@ func (s supplyChainScan) command(cmd string, line int) {
 	}
 	s.credentials(cmd, line, false)
 	const remedy = "Download the artifact separately and verify its digest before execution, or pin the dependency to a full commit SHA."
+	emit := func(key, message string) {
+		// Pip can install several packages from one mutable Git revision.
+		// Keep the first URL's fingerprint for existing feedback and diff baselines.
+		source := key
+		if strings.HasPrefix(key, "git+") {
+			source, _, _ = strings.Cut(key, "#subdirectory=")
+		}
+		loc := remoteExecLocation{line, source}
+		if !s.seenExec[loc] {
+			s.seenExec[loc] = true
+			s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, key, message, remedy)
+		}
+	}
 	for _, pipe := range scPipe.FindAllString(cmd, -1) {
-		s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, pipe, "A downloaded script is piped directly to a shell.", remedy)
+		emit(pipe, "A downloaded script is piped directly to a shell.")
 	}
 	for _, sub := range scShellSub.FindAllString(cmd, -1) {
-		s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, sub, "A shell executes a downloaded script directly.", remedy)
+		emit(sub, "A shell executes a downloaded script directly.")
 	}
 	for _, install := range scInstall.FindAllStringSubmatch(cmd, -1) {
 		npm := strings.HasPrefix(install[0], "npm")
@@ -476,7 +504,7 @@ func (s supplyChainScan) command(cmd string, line int) {
 				continue
 			}
 			if url := scRemote.FindString(arg); url != "" && !scURLPin.MatchString(url) {
-				s.emit(policy.RuleSupplyChainUnsafeRemoteExec, line, url, "Remote package install lacks a commit or hash pin.", remedy)
+				emit(url, "Remote package install lacks a commit or hash pin.")
 			}
 		}
 	}

@@ -28,7 +28,7 @@ var (
 	reAgentSecretRefExpr = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}`)
 	reAgentCISecretName  = regexp.MustCompile(`(?i)(?:ANTHROPIC|OPENAI|CLAUDE|CODEX|GEMINI|OPENROUTER|COPILOT)`)
 	reAgentUnsafeYolo    = regexp.MustCompile(`(?i)\b(?:claude|codex|copilot|opencode|agy|gemini|aider)\b[^\n]*(?:--yolo\b|--approval-policy(?:=|\s+)never\b|--ask-for-approval(?:=|\s+)never\b|-a\s+never\b)`)
-	reAgentPlaceholder   = regexp.MustCompile(`(?i)^(?:replace[-_]?me|your[-_]?(?:api[-_]?)?(?:key|token|secret|password)(?:[-_]?here)?|change[-_]?me|example(?:[-_]?(?:key|token|secret))?|dummy(?:[-_]?(?:key|token|secret))?|placeholder|todo|redacted|test[-_]?(?:key|token|secret)|fake[-_]?(?:key|token|secret)|sample[-_]?(?:key|token|secret)|none|null|true|false|[xX*._-]+)$`)
+	reAgentPlaceholder   = regexp.MustCompile(`(?i)^(?:token|secret|key|password|api_?key|passwd|pwd|replace[-_]?me|your[-_]?(?:api[-_]?)?(?:key|token|secret|password)(?:[-_]?here)?|change[-_]?me|example(?:[-_]?(?:key|token|secret))?|dummy(?:[-_]?(?:key|token|secret))?|placeholder|todo|redacted|test[-_]?(?:key|token|secret)|fake[-_]?(?:key|token|secret)|sample[-_]?(?:key|token|secret)|none|null|true|false|[xX*._-]+)$`)
 )
 
 func scanAgentSecFile(relPath string, data []byte, lines []string, pol policy.Policy, fp *model.FilePosture) {
@@ -122,7 +122,7 @@ func isCodexConfigPath(norm string) bool {
 
 func isCIWorkflowPath(norm string) bool {
 	lower := strings.ToLower(norm)
-	if strings.HasPrefix(lower, ".github/workflows/") && (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")) {
+	if path.Dir(lower) == ".github/workflows" && (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml")) {
 		return true
 	}
 	return lower == ".gitlab-ci.yml" || lower == ".gitlab-ci.yaml"

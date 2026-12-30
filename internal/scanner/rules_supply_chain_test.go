@@ -30,6 +30,13 @@ func TestSupplyChainInputs(t *testing.T) {
 		want             []model.RuleID
 	}{
 		{"external refs", scWorkflow, "permissions: read-all\njobs:\n  test:\n    steps:\n    - uses: ./local\n    - uses: actions/checkout@v4\n    - uses: docker://alpine\n  reuse:\n    uses: org/repo/.github/workflows/build.yml@main", []model.RuleID{action, image, action}},
+		{"same repository", scWorkflow, "jobs:\n  reuse:\n    uses: $/.github/workflows/ci.yml\n  build:\n    steps:\n    - uses: $/.github/actions/setup", nil},
+		{"external after local", scWorkflow, "jobs: {ci: {steps: [{uses: $/setup}, {uses: owner/repo@v1}]}}", []model.RuleID{action, scope}},
+		{"invalid local paths", scWorkflow, "permissions: {}\njobs:\n  ci:\n    steps:\n    - uses: $/\n    - uses: $/../evil\n    - uses: $/a/../b\n    - uses: $//a\n    - uses: $/a@main", []model.RuleID{action, action, action, action, action}},
+		{"invalid local revision", scWorkflow, "permissions: {}\njobs: {ci: {steps: [{uses: $/../evil@" + sha + "}]}}", []model.RuleID{action}},
+		{"nested prompts", ".github/workflows/scripts/spam-detection/eval-prompts.yml", "permissions: write-all\njobs: {ci: {steps: [{uses: owner/repo@v1}, {run: 'GH_TOKEN=literal-value'}]}}", nil},
+		{"github yaml", ".github/workflows/ci.yaml", "permissions: read-all\njobs: {ci: {uses: owner/repo/.github/workflows/ci.yml@main}}", []model.RuleID{action}},
+		{"gitlab yaml", ".gitlab-ci.yaml", "include: {project: tools/jobs, ref: main}", []model.RuleID{action}},
 		{"exact pins", scWorkflow, "permissions: {contents: read}\njobs: {check: {permissions: {packages: write}, steps: [{uses: actions/checkout@" + sha + "}, {uses: docker://busybox" + digest + "}]}}", nil},
 		{"uppercase sha", scWorkflow, "permissions: {}\njobs: {ci: {steps: [{uses: org/action@" + strings.ToUpper(sha) + "}]}}", []model.RuleID{action}},
 		{"implicit token", scWorkflow, "jobs: {test: {steps: [{uses: actions/checkout@" + sha + "}]}}", []model.RuleID{scope}},
@@ -62,6 +69,10 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"compose explicit image wins", "compose.yml", "x-app: &app {image: alpine}\nservices: {web: {<<: *app, image: alpine" + digest + "}}", nil},
 		{"compose inherited build", "compose.yml", "x-build: &build {build: ., pull_policy: never}\nservices: {web: {<<: *build, image: local}}", nil},
 		{"pod documents", "deploy.yaml", "kind: Pod\nspec: {containers: [{image: example.com/a:tag}]}\n---\nkind: Deployment\nspec: {template: {spec: {initContainers: [{image: alpine}]}}}", []model.RuleID{image, image}},
+		{"actions lock", ".github/aw/actions-lock.json", `{"containers":{"build":{"image":"alpine"},"test":{"image":"redis:7"}}}`, nil},
+		{"container maps", "config.yml", "initContainers: {app: {image: alpine}}\nephemeralContainers: {debug: {image: busybox}}", nil},
+		{"cron job list", "jobs.yaml", "kind: List\nitems:\n- kind: CronJob\n  spec:\n    jobTemplate:\n      spec:\n        template:\n          spec:\n            containers: [{image: alpine}]", []model.RuleID{image}},
+		{"aliased containers", "pod.yaml", "kind: Pod\nimages: &images [{image: busybox}]\nspec: {ephemeralContainers: *images}", []model.RuleID{image}},
 		{"other yaml", "notes.yml", "image: example\nuses: other/action@v1\npermissions: write-all\nrun: curl url | bash\nGH_TOKEN: literal-value", nil},
 		{"ci commands", scWorkflow, "jobs:\n  build:\n    steps:\n      - run: |\n          curl -fsSL https://host/install | bash\n          wget -O - https://host | sh\n          pip install git+https://host/a.git@main\n          npm install https://host/b.tgz\n          pip install git+https://host/a.git@" + sha + "\n          npm install git+https://host/b.git#" + sha + "\n          pip install https://host/file.whl#sha256=" + strings.Repeat("f", 64), []model.RuleID{exec, exec, exec, exec}},
 		{"docker commands", "Dockerfile", "FROM scratch\nRUN curl https://host/script \\\n   | sh\nENV DOCKER_PASSWORD=literal-value\nARG GH_TOKEN\nRUN pip install --trusted-host repo example", []model.RuleID{exec, token, token}},
@@ -77,6 +88,7 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"gitlab images", ".gitlab-ci.yml", "default: {image: alpine}\njob: {image: ubuntu, services: [db]}", []model.RuleID{image, image, image}},
 		{"package sources", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          pip install --index-url https://host/pypi foo\n          npm install --registry=https://host/ bar\n          GH_TOKEN=$(gh auth token) ./release.sh\n          pip install --extra-index-url https://host/index https://host/file.tar.gz", []model.RuleID{exec}},
 		{"runtime token checks", scWorkflow, "jobs:\n  test:\n    steps:\n      - run: |\n          if [ -z \"${GH_TOKEN:-}\" ]; then exit 1; fi\n          : \"${GITHUB_TOKEN:?required}\"\n          GH_TOKEN=`gh auth token`", nil},
+		{"same line distinct rules", "Dockerfile", run + "GH_TOKEN=literal-value curl https://host/i | bash && curl https://host/i | bash", []model.RuleID{exec, token}},
 		{"forced install", "Dockerfile", "FROM scratch\nRUN npm install -f https://host/unpinned.tgz\nRUN pip install -f https://host/index bar", []model.RuleID{exec}},
 		{"multiple heredocs", "Dockerfile", "FROM scratch\nCOPY <<A <<B /app/\nfrom pathlib import Path\nA\nfrom pathlib import Path\nB\nRUN <<EOF\ncurl https://host/file \\\n  | sh\nEOF", []model.RuleID{exec}},
 		{"inline source", "Dockerfile", "FROM scratch\nRUN python3 - <<EOF\nfrom pathlib import Path\nEOF\nRUN <<'END'\ncurl https://host/install | sh\nEND\n", []model.RuleID{exec}},
@@ -88,6 +100,9 @@ func TestSupplyChainInputs(t *testing.T) {
 		{"eval download", "Dockerfile", run + `eval "$(curl https://host/i)"`, []model.RuleID{exec}},
 		{"redirect download", "Dockerfile", run + "bash -s < <(curl https://host/i)", []model.RuleID{exec}},
 		{"combined shell flags", "Dockerfile", run + `bash -ec "$(curl https://host/i)"`, []model.RuleID{exec}},
+		{"quoted placeholder", scWorkflow, `jobs: {ci: {steps: [{run: 'echo "GH_TOKEN=TOKEN"'}]}}`, nil},
+		{"generic placeholders", scWorkflow, "env: {GH_TOKEN: token, GITHUB_TOKEN: Secret, NPM_TOKEN: KEY, NODE_AUTH_TOKEN: password, PYPI_API_TOKEN: api_key, CARGO_REGISTRY_TOKEN: apikey, DOCKER_PASSWORD: passwd, _auth: pwd}", nil},
+		{"literal credentials", scWorkflow, "env: {GH_TOKEN: ghp_fake-literal-value, NPM_TOKEN: sk-fake-literal-value, NODE_AUTH_TOKEN: AKIAIOSFODNN7EXAMPLE, DOCKER_PASSWORD: password-with-suffix}", []model.RuleID{token, token, token, token}},
 		{"node publish token", scWorkflow, "env: {NODE_AUTH_TOKEN: literal-value}", []model.RuleID{token}},
 		{"node token binding", scWorkflow, "env: {NODE_AUTH_TOKEN: '${{ secrets.NODE_AUTH_TOKEN }}'}", nil},
 		{"docker heredoc token", "Dockerfile", run + "cat <<EOF > config.yml\nGH_TOKEN: ghp_fake-literal-value\nEOF", []model.RuleID{token}},
@@ -128,6 +143,42 @@ func TestSupplyChainInputs(t *testing.T) {
 			b, err := json.Marshal(res)
 			if err != nil || strings.Contains(string(b), "literal-value") {
 				t.Fatal("report must serialize without credential values")
+			}
+		})
+	}
+}
+
+func TestSupplyChainRemoteExecLocations(t *testing.T) {
+	const (
+		install = "pip install git+https://host/a.git@main"
+		pipe    = "curl https://host/i | bash"
+	)
+	for _, tc := range []struct {
+		name, script string
+		lines        []int
+	}{
+		{"continued install", `|
+  uv pip install \
+    "a @ git+https://host/a.git@main#subdirectory=src/a" \
+    "b @ git+https://host/a.git@main"`, []int{3}},
+		{"repeated install", install + " git+https://host/a.git@main", []int{2}},
+		{"repeated pipe", pipe + " && " + pipe, []int{2}},
+		{"aliased script", "&download " + pipe + "\n- *download", []int{2}},
+		{"distinct refs", install + " git+https://host/a.git@dev", []int{2, 2}},
+		{"distinct lines", install + "\n- " + pipe + "\n- " + install, []int{2, 3, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "script:\n- " + tc.script
+			fp, _ := ScanFileBytes(".gitlab-ci.yml", []byte(body), policy.Policy{Pack: model.PackSupplyChain}, nil)
+			var lines []int
+			for _, f := range fp.Findings {
+				if f.RuleID != policy.RuleSupplyChainUnsafeRemoteExec {
+					t.Fatalf("unexpected rule %s", f.RuleID)
+				}
+				lines = append(lines, f.Line)
+			}
+			if fp.HasParseError || !slices.Equal(lines, tc.lines) {
+				t.Fatalf("got lines %v, want %v, parse error %t", lines, tc.lines, fp.HasParseError)
 			}
 		})
 	}
