@@ -105,6 +105,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		b.WriteString("\n")
 	}
 
+	repoDiff := policy.DiffCommand(res.Repo, "", "", "")
 	if len(res.Regressions) > 0 {
 		if unknownOnly {
 			b.WriteString("#### Manual review required (fail-closed)\n\n")
@@ -112,7 +113,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			b.WriteString("#### Regressions\n\n")
 		}
 		for _, r := range res.Regressions {
-			writePRFindingDetail(&b, r)
+			writePRFindingDetail(&b, r, repoDiff)
 		}
 		b.WriteString("\n")
 	}
@@ -123,7 +124,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			b.WriteString("Non-blocking; pass `--fail-on-compat` to enforce.\n\n")
 		}
 		for _, c := range res.CompatIssues {
-			writePRFindingDetail(&b, c)
+			writePRFindingDetail(&b, c, repoDiff)
 		}
 		b.WriteString("\n")
 	}
@@ -277,7 +278,7 @@ func writePRIndexRow(b *strings.Builder, kind string, f model.Finding) {
 		fpCell)
 }
 
-func writePRFindingDetail(b *strings.Builder, f model.Finding) {
+func writePRFindingDetail(b *strings.Builder, f model.Finding, repoDiff string) {
 	loc := formatLocation(f.File, f.Line)
 	if f.Fingerprint != "" {
 		fmt.Fprintf(b, "- **%s** %s (%s)\n", safePRSpan(string(f.RuleID)), safePRSpan(loc), safePRSpan(string(f.Fingerprint)))
@@ -304,9 +305,23 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 		}
 	}
 	fmt.Fprintf(b, "  - Finding: %s\n", safePRLine(f.Message))
-	if f.DriftDetails != nil {
-		fmt.Fprintf(b, "  - Triage: %s\n  - Fix: %s\n  - Breaks: %s\n  - Verify: %s\n",
-			safePRSpan(string(f.Triage)), safePRLine(f.Fix), safePRLine(f.Breaks), safePRSpan(f.Verify))
+	if f.DriftDetails != nil && f.RepairHints != (model.RepairHints{}) {
+		if f.Triage != "" {
+			fmt.Fprintf(b, "  - Triage: %s\n", safePRSpan(string(f.Triage)))
+		}
+		if f.Fix != "" {
+			fmt.Fprintf(b, "  - Fix: %s\n", safePRLine(f.Fix))
+		}
+		if f.Breaks != "" {
+			fmt.Fprintf(b, "  - Breaks: %s\n", safePRLine(f.Breaks))
+		}
+		if verify := f.Verify; verify != "" {
+			// Replace only the runner's checkout path, keeping the finding's own flags and range.
+			if flags, ok := strings.CutPrefix(verify, repoDiff); ok && (flags == "" || strings.HasPrefix(flags, " ")) {
+				verify = "latis diff ." + flags
+			}
+			fmt.Fprintf(b, "  - Verify: %s\n", safePRSpan(verify))
+		}
 	} else if f.Remediation != "" {
 		fmt.Fprintf(b, "  - Next: %s\n", safePRLine(f.Remediation))
 	}

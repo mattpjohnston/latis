@@ -510,6 +510,59 @@ func TestPresentationPacksCleanCompatAndEmptyFingerprint(t *testing.T) {
 	}
 }
 
+func TestPRDiffRerun(t *testing.T) {
+	res := &model.DiffResult{
+		Repo: "/ci/repo", Range: "main..HEAD", GateStatus: model.GateFail,
+		Regressions: []model.Finding{{
+			RuleID: policy.RuleGateTLSDowngrade, File: "nginx.conf", Message: "TLS downgrade.",
+			DriftDetails: &model.DriftDetails{RepairHints: model.RepairHints{Verify: "latis diff /ci/repo"}},
+		}},
+	}
+	if pr := output.RenderPRMarkdown(res); !strings.Contains(pr, "Verify: `latis diff .`") {
+		t.Errorf("expected a checkout-relative rerun without flags:\n%s", pr)
+	}
+	if text := output.RenderDiffText(res); !strings.Contains(text, "Verify: latis diff /ci/repo\n") {
+		t.Errorf("PR rendering changed the local rerun:\n%s", text)
+	}
+}
+
+func TestDiffRepairHints(t *testing.T) {
+	const manifestRerun = "latis diff . --pack agent-sec --range abc123..def456"
+	for _, tc := range []struct {
+		name   string
+		hints  model.RepairHints
+		want   string
+		absent []string
+	}{
+		{"fix only", model.RepairHints{Fix: "Remove the tool."}, "Fix: Remove the tool.", []string{"Triage:", "Breaks:", "Verify:", "Next:"}},
+		{"manifest rerun", model.RepairHints{Verify: manifestRerun}, "Verify: " + manifestRerun, []string{"Triage:", "Fix:", "Breaks:", "Next:"}},
+		{"relation only", model.RepairHints{}, "Next: Review the change.", []string{"Triage:", "Fix:", "Breaks:", "Verify:"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &model.DiffResult{
+				Repo: "/ci/repo", Pack: model.PackAll, Range: "main..HEAD", GateStatus: model.GateFail,
+				Regressions: []model.Finding{{
+					RuleID: policy.RuleGateAgentSecRegression, File: ".latis/mcp-manifest.json",
+					Message: "New tool.", Remediation: "Review the change.",
+					DriftDetails: &model.DriftDetails{Relation: "expanded", RepairHints: tc.hints},
+				}},
+			}
+			pr := output.RenderPRMarkdown(res)
+			assertNoEmptyCodeSpan(t, "PR comment", pr)
+			for _, got := range []string{strings.ReplaceAll(pr, "`", ""), output.RenderDiffText(res)} {
+				if !strings.Contains(got, tc.want+"\n") {
+					t.Errorf("missing %q in:\n%s", tc.want, got)
+				}
+				for _, label := range tc.absent {
+					if strings.Contains(got, label) {
+						t.Errorf("unexpected %q in:\n%s", label, got)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestPresentationDiffSHAsDecisionAndSourceFingerprint(t *testing.T) {
 	baseSHA := "1111111111111111111111111111111111111111"
 	headSHA := "2222222222222222222222222222222222222222"

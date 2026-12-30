@@ -62,6 +62,24 @@ func TestParseFormat(t *testing.T) {
 	}
 }
 
+func TestRepairHintsCheckerName(t *testing.T) {
+	var opts smtcert.VerifyOptions
+	for _, tc := range []struct {
+		format  smtcert.Format
+		checker string
+	}{
+		{"", "the SMT proof checker"},
+		{smtcert.FormatAuto, "the SMT proof checker"},
+		{smtcert.FormatAlethe, "carcara"},
+		{smtcert.FormatCPC, "ethos"},
+	} {
+		hints := opts.RepairHints(model.OutcomeUnknown, model.ReasonCheckerUnavailable, tc.format)
+		if !strings.HasPrefix(hints.Fix, "Run "+tc.checker+" in ") {
+			t.Errorf("format %q: expected %q in fix %q", tc.format, tc.checker, hints.Fix)
+		}
+	}
+}
+
 func TestVerifySexpTokenizerAndProblemValidation(t *testing.T) {
 	t.Parallel()
 

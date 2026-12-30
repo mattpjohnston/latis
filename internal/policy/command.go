@@ -10,6 +10,9 @@ import (
 func DiffCommand(repo, pol string, pack model.PackID, gitRange string) string {
 	target := "."
 	if strings.TrimSpace(repo) != "" {
+		if repo == "help" || strings.HasPrefix(repo, "-") {
+			repo = "./" + repo
+		}
 		target = model.ShellArg(repo)
 	}
 	parts := []string{"latis", "diff", target}

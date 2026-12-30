@@ -169,7 +169,8 @@ func (opts *VerifyOptions) RepairHints(outcome model.CheckOutcome, reason model.
 		h.Fix = "Check the SMT-LIB input and regenerate a complete proof without trusted steps."
 		h.Breaks = "A fully checked derivation may be larger and slower to verify."
 	case model.ReasonCheckerUnavailable, model.ReasonExecDisabled:
-		h.Fix = "Run " + checkerNameForFormat(format) + " in a trusted environment with execution enabled."
+		checker := cmp.Or(checkerNameForFormat(format), "the SMT proof checker")
+		h.Fix = "Run " + checker + " in a trusted environment with execution enabled."
 		h.Breaks = "This runs an external checker on the supplied files."
 	default:
 		h.Fix = "Check the input syntax and reduce the certificate to fit the checker limits."

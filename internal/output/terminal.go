@@ -413,7 +413,7 @@ func writeTextFinding(b *strings.Builder, f model.Finding) {
 		}
 	}
 	fmt.Fprintf(b, "  Finding: %s\n", model.SanitizeDisplayText(f.Message))
-	if f.DriftDetails != nil {
+	if f.DriftDetails != nil && f.RepairHints != (model.RepairHints{}) {
 		f.WriteRepairText(b)
 	} else if f.Remediation != "" {
 		b.WriteString(WrapText(model.SanitizeDisplayText(f.Remediation), TextWidth, "  Next: ", "    ") + "\n")
