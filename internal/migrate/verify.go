@@ -2302,8 +2302,9 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 		cmdLabel = fmt.Sprintf("latis diff . --range %s%s --fail-on-compat", gitRange, policyArg)
 	}
 	res, err := diffgate.EvaluateRangeWithOptions(ctx, repoRoot, gitRange, pol, model.DiffEvalOptions{
-		FailOnCompat: true,
-		Now:          evalNow,
+		FailOnCompat:     true,
+		CheckMCPManifest: true,
+		Now:              evalNow,
 	})
 	if err != nil {
 		return CheckResult{
@@ -2316,6 +2317,15 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 		}
 	}
 
+	// A standalone diff needs an explicit pack to reproduce a manifest failure.
+	if res.MCPManifestDiff != nil && !pack.Includes(model.PackAgentSec) {
+		for _, f := range res.Regressions {
+			if f.File == agentpolicy.MCPManifestPath {
+				cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack agent-sec", gitRange, policyArg)
+				break
+			}
+		}
+	}
 	compatIssues := res.CompatIssues
 	if preExistingCompat != nil && len(compatIssues) > 0 {
 		filtered := make([]model.Finding, 0, len(compatIssues))

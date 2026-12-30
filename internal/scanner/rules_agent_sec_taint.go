@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -87,7 +88,12 @@ type flowScope struct {
 	names    map[string]bool
 }
 
-// flowEngine interprets each lowered node once, so cost stays linear in file size.
+type flowHelper struct {
+	fn    *flowNode
+	calls int
+}
+
+// flowEngine interprets each lowered node a bounded number of times.
 type flowEngine struct {
 	em        *agentSecEmitter
 	file      *flowFile
@@ -100,6 +106,8 @@ type flowEngine struct {
 	handler   *flowHandler
 	returning bool // return statements belong to the handler, not to a nested callback
 	seen      map[string]int
+	globals   map[string]*flowVal
+	helpers   map[*flowVal]*flowHelper
 }
 
 var (
@@ -142,6 +150,7 @@ var (
 	flowClients = map[string]string{
 		"os.OpenRoot": "os.Root", "os.Root.OpenRoot": "os.Root", "os.Root.FS": "os.Root",
 		"httpx.AsyncClient": "httpx", "httpx.Client": "httpx", "requests.Session": "requests", "requests.session": "requests",
+		"httpx2.AsyncClient": "httpx", "httpx2.Client": "httpx",
 		"aiohttp.ClientSession": "aiohttp", "axios.create": "axios", "net/http.Client": "net/http.DefaultClient",
 	}
 	// flowRequests maps request constructors to the position of their URL.
@@ -497,18 +506,46 @@ func (e *flowEngine) evalNode(n *flowNode) *flowVal {
 
 // sequence defers declarations so handlers see every constant of the enclosing scope.
 func (e *flowEngine) sequence(n *flowNode) {
+	module := e.file.isPython && n == e.file.root.body
+	if module {
+		e.helpers = map[*flowVal]*flowHelper{}
+	}
 	for _, k := range n.kids {
 		if k != nil && k.op == flowFunc && k.name != "" {
-			e.bind(flowNamed(flowName, k.line, k.name), &flowVal{}, n.scope)
+			v := &flowVal{}
+			if module && k.handler == 0 {
+				e.helpers[v] = &flowHelper{fn: k}
+			}
+			e.bind(flowNamed(flowName, k.line, k.name), v, n.scope)
 		}
 	}
 	for _, deferred := range []bool{false, true} {
+		if deferred && module {
+			e.globals = maps.Clone(e.env)
+		}
 		for _, k := range n.kids {
 			if k != nil && k.decl == deferred {
 				e.eval(k)
 			}
 		}
 	}
+}
+
+// Check direct Python helpers with the caller's actual arguments and the module's globals.
+// Bound repeated calls and disable further descent so recursion and fan-out stay linear.
+func (e *flowEngine) checkHelper(h *flowHelper, items []flowItem) {
+	if e.globals == nil || h.calls >= maxFlowSources {
+		return
+	}
+	h.calls++
+	mark, env, helpers, returning, scope := len(e.journal), e.env, e.helpers, e.returning, e.scope
+	e.env, e.helpers, e.returning, e.scope = e.globals, nil, false, nil
+	for i, p := range h.fn.params {
+		e.bind(p.target, flowItemArg(items, i, p.target.name), false)
+	}
+	e.eval(h.fn.body)
+	e.leave(mark, false)
+	e.env, e.helpers, e.returning, e.scope = env, helpers, returning, scope
 }
 
 func (e *flowEngine) shortCircuit(n *flowNode) *flowVal {
@@ -1328,6 +1365,21 @@ func (e *flowEngine) checkSinks(n *flowNode, ref string, recv *flowVal, args []*
 		return
 	}
 	items := flowItems(args)
+	if e.file.isPython {
+		if h := e.helpers[n.kids[0].val]; h != nil {
+			for _, it := range items {
+				if e.live(it.val, hazardAll) >= 0 {
+					e.checkHelper(h, items)
+					break
+				}
+			}
+		}
+		if ref == "File" || (strings.HasSuffix(ref, ".File") && reFlowAgentModule.MatchString(ref)) {
+			path, _ := fieldOf(items, "path")
+			e.reportFlow(policy.RuleAgentSecToolPathTraversal, n, ref, path, hazardPath)
+			return
+		}
+	}
 	if script := shellScriptArg(ref, items); script != nil {
 		e.reportFlow(policy.RuleAgentSecToolCommandTaint, n, ref, script, hazardCommand)
 		return

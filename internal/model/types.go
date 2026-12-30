@@ -112,6 +112,13 @@ const (
 	ExposurePrivate ExposureClass = "private"
 )
 
+// DriftDetails describe the comparison and how to correct and recheck it.
+type DriftDetails struct {
+	Relation string `json:"relation"`
+	Fix      string `json:"fix"`
+	Verify   string `json:"verify"`
+}
+
 // Finding represents a single deterministic PQC issue or PR regression.
 type Finding struct {
 	Fingerprint       Fingerprint    `json:"fingerprint"`
@@ -126,8 +133,8 @@ type Finding struct {
 	Severity          Severity       `json:"severity"`
 	Posture           Posture        `json:"posture"`
 	Exempted          bool           `json:"exempted"`
-	ExemptNote        string         `json:"exempt_note,omitempty"`
 	IsTest            bool           `json:"is_test"`
+	ExemptNote        string         `json:"exempt_note,omitempty"`
 	Feedback          FeedbackStatus `json:"feedback,omitempty"`
 	ExpiredWaiverDate string         `json:"expired_waiver_date,omitempty"`
 	AuditStatus       AuditStatus    `json:"audit_status,omitempty"`
@@ -136,6 +143,7 @@ type Finding struct {
 	Origin            string         `json:"origin,omitempty"`
 	EvidenceCommitSHA string         `json:"evidence_commit_sha,omitempty"`
 	Subkind           FindingSubkind `json:"-"`
+	*DriftDetails
 }
 
 // CertDetails holds X.509-specific asset fields when AssetType is "certificate".
@@ -332,8 +340,14 @@ type ScanResult struct {
 
 // DiffEvalOptions records the gate options applied when computing DiffResult.Decision.
 type DiffEvalOptions struct {
-	FailOnCompat bool      `json:"fail_on_compat"`
-	Now          time.Time `json:"-"`
+	FailOnCompat     bool      `json:"fail_on_compat"`
+	Now              time.Time `json:"-"`
+	CheckMCPManifest bool      `json:"-"` // Step verification also protects manifests outside the selected pack.
+}
+
+// MCPManifestDiff records metadata drift independently of poisoning in the head.
+type MCPManifestDiff struct {
+	Relation string `json:"relation"`
 }
 
 // AgentPolicyDiffSummary records semantic non-expansion verification results for .latis/agent-policy.json.
@@ -360,6 +374,7 @@ type DiffResult struct {
 	BlockingReasons  []string                `json:"blocking_reasons,omitempty"`
 	EvaluatedOptions *DiffEvalOptions        `json:"evaluated_options,omitempty"`
 	AgentPolicyDiff  *AgentPolicyDiffSummary `json:"agent_policy_diff,omitempty"`
+	MCPManifestDiff  *MCPManifestDiff        `json:"mcp_manifest_diff,omitempty"`
 	SizeSkipped      int                     `json:"size_skipped,omitempty"`
 	SizeSkippedFiles []string                `json:"size_skipped_files,omitempty"`
 	ParseErrors      int                     `json:"parse_errors,omitempty"`

@@ -243,6 +243,9 @@ func RenderDiffText(res *model.DiffResult) string {
 	if res.AgentPolicyDiff != nil {
 		writeTextAgentPolicyVerification(&b, res.AgentPolicyDiff)
 	}
+	if res.MCPManifestDiff != nil {
+		fmt.Fprintf(&b, "MCP manifest: %s\n", res.MCPManifestDiff.Relation)
+	}
 
 	unknownOnly := isUnknownAgentPolicyOnlyDiff(res)
 	if len(res.Regressions) > 0 {

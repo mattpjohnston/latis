@@ -28,20 +28,6 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 	} else {
 		now = now.UTC()
 	}
-	res, err := evaluateRangeAt(ctx, repoRoot, gitRange, pol, now)
-	if err != nil {
-		return nil, err
-	}
-	res.ComputeDecision(opts.FailOnCompat)
-	return res, nil
-}
-
-// EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
-func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Policy) (*model.DiffResult, error) {
-	return evaluateRangeAt(ctx, repoRoot, gitRange, pol, time.Now().UTC())
-}
-
-func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.Policy, now time.Time) (*model.DiffResult, error) {
 	if pol.Pack != "" && !pol.Pack.IsValid() {
 		return nil, fmt.Errorf("unknown rule pack %q (valid: %s, %s, %s, %s, %s)", pol.Pack, model.PackPQC, model.PackHardening, model.PackAgentSec, model.PackSupplyChain, model.PackAll)
 	}
@@ -123,7 +109,6 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 	}
 
 	regressions := []model.Finding{}
-	now = now.UTC()
 
 	evalTargets := slices.Clone(changed)
 	if runPQC {
@@ -136,6 +121,9 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 
 	for _, rel := range evalTargets {
 		rel = strings.TrimPrefix(filepath.ToSlash(rel), "./")
+		if rel == agentpolicy.MCPManifestPath {
+			continue // The bounded comparison below also covers unchanged manifests.
+		}
 		baseBytes, baseExists := readRegularTreeFile(baseTree, rel)
 		headBytes, headExists, headIsSymlink := readTreeFileOrSymlink(headTree, rel)
 
@@ -463,6 +451,12 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		agentPolicyDiff, policyRegs = evaluateAgentPolicyDiff(baseTree, headTree)
 		regressions = append(regressions, policyRegs...)
 	}
+	var manifestDiff *model.MCPManifestDiff
+	if runAgentSec || opts.CheckMCPManifest {
+		var manifestRegs []model.Finding
+		manifestDiff, manifestRegs = evaluateMCPManifest(baseTree, headTree, baseTreeID)
+		regressions = append(regressions, manifestRegs...)
+	}
 
 	regressions = dedupeRegressions(regressions)
 
@@ -493,6 +487,7 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		ElapsedMS:        float64(time.Since(start).Microseconds()) / 1000.0,
 		GateStatus:       status,
 		AgentPolicyDiff:  agentPolicyDiff,
+		MCPManifestDiff:  manifestDiff,
 		SizeSkipped:      sizeSkipped,
 		SizeSkippedFiles: sizeSkippedFiles,
 		ParseErrors:      parseErrors,
@@ -501,8 +496,13 @@ func evaluateRangeAt(ctx context.Context, repoRoot, gitRange string, pol policy.
 		CompatIssues:     compatIssues,
 		ChangedFiles:     resultChanged,
 	}
-	res.ComputeDecision(false)
+	res.ComputeDecision(opts.FailOnCompat)
 	return res, nil
+}
+
+// EvaluateRange runs deterministic posture-delta PR downgrade gating across base..head.
+func EvaluateRange(ctx context.Context, repoRoot, gitRange string, pol policy.Policy) (*model.DiffResult, error) {
+	return EvaluateRangeWithOptions(ctx, repoRoot, gitRange, pol, model.DiffEvalOptions{})
 }
 
 type hardeningRemovedPillars struct {
