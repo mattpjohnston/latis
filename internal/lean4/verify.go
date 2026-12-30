@@ -24,8 +24,11 @@ import (
 
 const (
 	maxCapturedCmdBytes = 4 * 1024 * 1024
-	cmdWaitDelay        = 500 * time.Millisecond
+	cmdWaitDelay        = 5 * time.Second
+	maxErrorLineBytes   = 512
 )
+
+var newlineNormalizer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 type loadedLeanFile struct {
 	relPath string
@@ -279,26 +282,19 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	buildOut, buildSawSorry, buildErr := runBoundedCombined(runCtx, workDir, lakePath, "build")
-	if buildErr != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
-				fmt.Sprintf("lake build timed out after %s", timeout),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"lake_build_timeout"}, "",
-			)
-		}
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				"lean4 verification canceled",
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
-			)
-		}
+	buildOut, buildTruncated, buildSawSorry, buildErr := runBoundedCombined(runCtx, workDir, lakePath, "build")
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid,
-			fmt.Sprintf("lake build failed: %v", buildErr),
+			model.OutcomeError, model.ReasonIncompleteInputs,
+			"lean4 verification canceled",
 			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
+			fmt.Sprintf("lake build timed out after %s", timeout),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"lake_build_timeout"}, "",
 		)
 	}
 
@@ -306,6 +302,35 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return finalize(
 			model.OutcomeFailed, model.ReasonCertificateInvalid,
 			"lake build output reported declaration uses 'sorry' or 'admit'",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+
+	if errLine := firstLeanErrorLine(buildOut); errLine != "" {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			errorLineSummary("lake build", buildErr, errLine),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+	if errors.Is(buildErr, exec.ErrWaitDelay) {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			"lake build exited 0 but output pipes remained open past wait delay",
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"incomplete_checker_output"}, "",
+		)
+	}
+	if buildErr != nil {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("lake build failed: %v", buildErr),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
+	if buildTruncated {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("lake build output exceeded max capture size of %d bytes", maxCapturedCmdBytes),
 			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
 		)
 	}
@@ -322,27 +347,20 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	parsedAxioms := map[string][]string{}
 	if publicCount > 0 {
-		stdout, stderr, outTruncated, sawSorry, leanErr := runBoundedStdio(runCtx, workDir, script, lakePath, "env", "lean", "--stdin")
+		stdout, stderr, ioTruncated, sawSorry, leanErr := runBoundedStdio(runCtx, workDir, script, lakePath, "env", "lean", "--stdin")
 		combinedAxiomOut := joinNonEmpty(buildOut, stdout, stderr)
-		if leanErr != nil {
-			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-				return finalize(
-					model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
-					fmt.Sprintf("lake env lean axiom check timed out after %s", timeout),
-					headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, []string{"lean_axiom_timeout"}, "",
-				)
-			}
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return finalize(
-					model.OutcomeError, model.ReasonIncompleteInputs,
-					"lean4 verification canceled during axiom check",
-					headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
-				)
-			}
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("lake env lean axiom check failed: %v", leanErr),
+				model.OutcomeError, model.ReasonIncompleteInputs,
+				"lean4 verification canceled during axiom check",
 				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return finalize(
+				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
+				fmt.Sprintf("lake env lean axiom check timed out after %s", timeout),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, []string{"lean_axiom_timeout"}, "",
 			)
 		}
 		if sawSorry || containsDeclarationUsesSorry(stdout) || containsDeclarationUsesSorry(stderr) {
@@ -352,17 +370,39 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
 			)
 		}
-		if outTruncated {
+		// Lean writes diagnostics to stdout as well as stderr.
+		if errLine := firstLeanErrorLine(joinNonEmpty(stderr, stdout)); errLine != "" {
 			return finalize(
 				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("#print axioms stdout exceeded max capture size of %d bytes", maxCapturedCmdBytes),
+				errorLineSummary("lean axiom check", leanErr, errLine),
 				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
 			)
 		}
-		if hasLeanErrorLine(stderr) {
+		if errors.Is(leanErr, exec.ErrWaitDelay) {
+			if captured := capturedAxiomViolations(stdout, approvedAxioms); len(captured) > 0 {
+				return finalize(
+					model.OutcomeFailed, model.ReasonCertificateInvalid,
+					fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(captured), captured[0].Detail),
+					headProj.toolchain, len(headProj.files), 0, nil, captured, nil, combinedAxiomOut, false, nil, "",
+				)
+			}
+			return finalize(
+				model.OutcomeUnknown, model.ReasonIncompleteInputs,
+				"lake env lean axiom check exited 0 but output pipes remained open past wait delay",
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, []string{"incomplete_checker_output"}, "",
+			)
+		}
+		if leanErr != nil {
 			return finalize(
 				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("lean axiom check emitted error on stderr: %s", firstNonEmptyLine(stderr)),
+				fmt.Sprintf("lake env lean axiom check failed: %v", leanErr),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
+			)
+		}
+		if ioTruncated {
+			return finalize(
+				model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("#print axioms output exceeded max capture size of %d bytes", maxCapturedCmdBytes),
 				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, combinedAxiomOut, false, nil, "",
 			)
 		}
@@ -827,18 +867,23 @@ func moduleNameFromRelPath(relPath string) (string, error) {
 	return mod, nil
 }
 
-type boundedBuffer struct {
+// captureBudget is a captured-byte limit that several streams can share.
+type captureBudget struct {
 	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
+	remaining int
 	truncated bool
-	tail      string
-	sawSorry  bool
+}
+
+type boundedBuffer struct {
+	budget   *captureBudget
+	buf      bytes.Buffer
+	tail     string
+	sawSorry bool
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.budget.mu.Lock()
+	defer b.budget.mu.Unlock()
 
 	origLen := len(p)
 	if !b.sawSorry {
@@ -853,67 +898,63 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 			b.tail = window
 		}
 	}
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return origLen, nil
+	if origLen > b.budget.remaining {
+		b.budget.truncated = true
+		p = p[:b.budget.remaining]
 	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		b.truncated = true
-		return origLen, nil
-	}
+	b.budget.remaining -= len(p)
 	_, _ = b.buf.Write(p)
 	return origLen, nil
 }
 
 func (b *boundedBuffer) snapshot() (text string, truncated, sawSorry bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String(), b.truncated, b.sawSorry
+	b.budget.mu.Lock()
+	defer b.budget.mu.Unlock()
+	return b.buf.String(), b.budget.truncated, b.sawSorry
 }
 
-func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (outStr string, sawSorry bool, err error) {
+func newLakeCmd(ctx context.Context, workDir, exe string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = workDir
-	cmd.WaitDelay = cmdWaitDelay
-	out := &boundedBuffer{limit: maxCapturedCmdBytes}
-	cmd.Stdout = out
-	cmd.Stderr = out
-	runErr := cmd.Run()
-	text, _, saw := out.snapshot()
-	return text, saw, runErr
+	procGroup{}.configure(cmd)
+	return cmd
 }
 
-func runBoundedStdio(ctx context.Context, workDir, stdin, exe string, args ...string) (stdout, stderr string, outTruncated, sawSorry bool, err error) {
-	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Dir = workDir
-	cmd.WaitDelay = cmdWaitDelay
-	cmd.Stdin = strings.NewReader(stdin)
-	outBuf := &boundedBuffer{limit: maxCapturedCmdBytes}
-	errBuf := &boundedBuffer{limit: maxCapturedCmdBytes}
-	cmd.Stdout = outBuf
-	cmd.Stderr = errBuf
-	runErr := cmd.Run()
-	outText, outTrunc, outSorry := outBuf.snapshot()
+// runBoundedCombined joins stdout and stderr on separate lines, so unterminated
+// stdout cannot hide a line-anchored diagnostic on stderr.
+func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (outStr string, truncated, sawSorry bool, err error) {
+	cmd := newLakeCmd(ctx, workDir, exe, args...)
+	budget := &captureBudget{remaining: maxCapturedCmdBytes}
+	outBuf, errBuf := &boundedBuffer{budget: budget}, &boundedBuffer{budget: budget}
+	runErr := supervisedRunner{}.run(ctx, cmd, outBuf, errBuf)
+	outText, trunc, outSorry := outBuf.snapshot()
 	errText, _, errSorry := errBuf.snapshot()
-	return outText, errText, outTrunc, outSorry || errSorry, runErr
+	return joinNonEmpty(outText, errText), trunc, outSorry || errSorry, runErr
 }
 
-func hasLeanErrorLine(stderr string) bool {
-	for _, line := range strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && isLeanDiagnosticErrorLine(trimmed) {
-			return true
-		}
+func runBoundedStdio(ctx context.Context, workDir, stdin, exe string, args ...string) (stdout, stderr string, truncated, sawSorry bool, err error) {
+	cmd := newLakeCmd(ctx, workDir, exe, args...)
+	cmd.Stdin = strings.NewReader(stdin)
+	outBuf := &boundedBuffer{budget: &captureBudget{remaining: maxCapturedCmdBytes}}
+	errBuf := &boundedBuffer{budget: &captureBudget{remaining: maxCapturedCmdBytes}}
+	runErr := supervisedRunner{}.run(ctx, cmd, outBuf, errBuf)
+	outText, outTrunc, outSorry := outBuf.snapshot()
+	errText, errTrunc, errSorry := errBuf.snapshot()
+	return outText, errText, outTrunc || errTrunc, outSorry || errSorry, runErr
+}
+
+func errorLineSummary(step string, runErr error, errLine string) string {
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+		return fmt.Sprintf("%s failed (%v): output reported an error: %s", step, runErr, errLine)
 	}
-	return false
+	return fmt.Sprintf("%s output reported an error: %s", step, errLine)
 }
 
-func firstNonEmptyLine(s string) string {
-	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			return trimmed
+func firstLeanErrorLine(output string) string {
+	for _, line := range strings.Split(normalizeOutput(output), "\n") {
+		if trimmed := strings.TrimSpace(line); isLeanDiagnosticErrorLine(trimmed) {
+			const ellipsis = "..."
+			return model.TruncateUTF8(trimmed, maxErrorLineBytes-len(ellipsis), ellipsis)
 		}
 	}
 	return ""

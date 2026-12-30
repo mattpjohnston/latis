@@ -16,7 +16,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 )
 
-const cmdWaitDelay = 500 * time.Millisecond
+const cmdWaitDelay = 5 * time.Second
 
 func checkerNameForFormat(f Format) string {
 	switch f {
@@ -119,6 +119,17 @@ func runIndependentChecker(
 		return model.OutcomeFailed, model.ReasonCertificateInvalid,
 			fmt.Sprintf("%s output exceeded max capture size of %d bytes", checkerName, MaxCapturedOutputBytes),
 			"", combined, nil
+	}
+
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		if findDisqualifyingMarker(combined) != "" || hasNegatedConfirmation(tokenizeStatusWords(combined)) {
+			return model.OutcomeFailed, model.ReasonCertificateInvalid,
+				fmt.Sprintf("%s rejected proof before its output pipes closed", checkerName),
+				"", combined, nil
+		}
+		return model.OutcomeUnknown, model.ReasonIncompleteInputs,
+			fmt.Sprintf("%s exited 0 but output pipes remained open past wait delay", checkerName),
+			"", combined, []string{"incomplete_checker_output"}
 	}
 
 	outcome, reason, detail := classifyCheckerOutput(format, checkerName, stdout, stderr, runErr)
@@ -286,15 +297,13 @@ func (b *boundedBuffer) snapshot() (string, bool) {
 
 func defaultExecCmd(ctx context.Context, exe string, args ...string) (stdout, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.WaitDelay = cmdWaitDelay
+	procGroup{}.configure(cmd)
 	outBuf := &boundedBuffer{limit: MaxCapturedOutputBytes}
 	errBuf := &boundedBuffer{limit: MaxCapturedOutputBytes}
-	cmd.Stdout = outBuf
-	cmd.Stderr = errBuf
-	runErr := cmd.Run()
+	runErr := supervisedRunner{}.run(ctx, cmd, outBuf, errBuf)
 	outStr, outTrunc := outBuf.snapshot()
 	errStr, errTrunc := errBuf.snapshot()
-	if outTrunc || errTrunc {
+	if (outTrunc || errTrunc) && (runErr == nil || errors.Is(runErr, exec.ErrWaitDelay)) {
 		return outStr, errStr, errOutputTruncated
 	}
 	return outStr, errStr, runErr

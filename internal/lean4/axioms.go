@@ -3,6 +3,7 @@ package lean4
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -11,6 +12,21 @@ import (
 )
 
 const sorryAxiomName = "sorryAx"
+
+// leanErrorRe matches anywhere on a line, because a diagnostic can follow
+// unterminated progress text. It allows no space before the colon, which tells a
+// diagnostic from a signature such as "Foo.error : True".
+var leanErrorRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])error(?:\[[^\]]+\])?:`)
+
+// ansiEscapeRe matches CSI, OSC and charset-selection sequences. OSC stops at a
+// line break so an unterminated one cannot swallow later diagnostics.
+var ansiEscapeRe = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b\r\n]*(?:\x07|\x1b\\\\)|[ -/]+[0-~])")
+
+// normalizeOutput strips terminal styling and turns every line break into "\n",
+// so neither can hide a marker from the output checks.
+func normalizeOutput(output string) string {
+	return newlineNormalizer.Replace(ansiEscapeRe.ReplaceAllString(output, ""))
+}
 
 // DefaultApprovedAxioms returns the standard Lean 4 foundational axioms permitted
 // in verified proofs (propext, Classical.choice, and Quot.sound).
@@ -190,11 +206,7 @@ func stripLeanInfoPrefix(trimmed string) string {
 }
 
 func isLeanDiagnosticErrorLine(trimmed string) bool {
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "error:") {
-		return true
-	}
-	return strings.Contains(lower, ": error:")
+	return leanErrorRe.MatchString(trimmed)
 }
 
 func containsDeclarationUsesSorry(s string) bool {
@@ -236,13 +248,7 @@ func isSafeLeanQualifiedName(name string) bool {
 }
 
 func validateAxioms(decls []Declaration, parsed map[string][]string, approved []string) (violations []AxiomViolation, hasHardFailure bool, unsupportedPrivate []string) {
-	approvedSet := make(map[string]bool, len(approved))
-	for _, ax := range approved {
-		if !isSorryAxiom(ax) {
-			approvedSet[ax] = true
-		}
-	}
-
+	approvedSet := approvedAxiomSet(approved)
 	seen := make(map[string]bool)
 	var theorems []Declaration
 	for _, d := range decls {
@@ -279,27 +285,87 @@ func validateAxioms(decls []Declaration, parsed map[string][]string, approved []
 			})
 			continue
 		}
-		for _, ax := range axioms {
-			if isSorryAxiom(ax) {
-				hasHardFailure = true
-				violations = append(violations, AxiomViolation{
-					Theorem: thm.FullName,
-					Axiom:   ax,
-					Kind:    "sorry_axiom",
-					Detail:  fmt.Sprintf("theorem %q depends on forbidden axiom %q", thm.FullName, ax),
-				})
-				continue
-			}
-			if !approvedSet[ax] {
-				hasHardFailure = true
-				violations = append(violations, AxiomViolation{
-					Theorem: thm.FullName,
-					Axiom:   ax,
-					Kind:    "unapproved_axiom",
-					Detail:  fmt.Sprintf("theorem %q depends on unapproved axiom %q", thm.FullName, ax),
-				})
-			}
+		if forbidden := forbiddenAxioms(thm.FullName, axioms, approvedSet); len(forbidden) > 0 {
+			hasHardFailure = true
+			violations = append(violations, forbidden...)
 		}
 	}
 	return violations, hasHardFailure, unsupportedPrivate
+}
+
+func approvedAxiomSet(approved []string) map[string]bool {
+	approvedSet := make(map[string]bool, len(approved))
+	for _, ax := range approved {
+		if !isSorryAxiom(ax) {
+			approvedSet[ax] = true
+		}
+	}
+	return approvedSet
+}
+
+func forbiddenAxioms(theorem string, axioms []string, approvedSet map[string]bool) []AxiomViolation {
+	var violations []AxiomViolation
+	for _, ax := range axioms {
+		if isSorryAxiom(ax) {
+			violations = append(violations, AxiomViolation{
+				Theorem: theorem,
+				Axiom:   ax,
+				Kind:    "sorry_axiom",
+				Detail:  fmt.Sprintf("theorem %q depends on forbidden axiom %q", theorem, ax),
+			})
+			continue
+		}
+		if !approvedSet[ax] {
+			violations = append(violations, AxiomViolation{
+				Theorem: theorem,
+				Axiom:   ax,
+				Kind:    "unapproved_axiom",
+				Detail:  fmt.Sprintf("theorem %q depends on unapproved axiom %q", theorem, ax),
+			})
+		}
+	}
+	return violations
+}
+
+// capturedAxiomViolations reports forbidden axioms in a `#print axioms` report
+// that was cut short. Unlike ParsePrintAxiomsOutput it skips anything it cannot
+// parse, because missing entries prove nothing. On a final line without a
+// newline it ignores the last name unless ',' or ']' ends it, since the name may
+// be incomplete.
+func capturedAxiomViolations(stdout string, approved []string) []AxiomViolation {
+	lines := strings.Split(normalizeOutput(stdout), "\n")
+	approvedSet := approvedAxiomSet(approved)
+	var violations []AxiomViolation
+	theorem := ""
+	for i, line := range lines {
+		list := stripLeanInfoPrefix(strings.TrimSpace(line))
+		if strings.HasPrefix(list, "'") {
+			name, rest, found := strings.Cut(list[1:], "' depends on axioms:")
+			if !found || !isSafeLeanQualifiedName(name) {
+				theorem = ""
+				continue
+			}
+			theorem, list = name, strings.TrimSpace(rest)
+		}
+		if theorem == "" || list == "" {
+			continue
+		}
+		names, _, closed := strings.Cut(strings.TrimPrefix(list, "["), "]")
+		parts := strings.Split(names, ",")
+		if !closed && i == len(lines)-1 {
+			parts = parts[:len(parts)-1]
+		}
+		var axioms []string
+		for _, part := range parts {
+			if ax := strings.TrimSpace(part); isSafeLeanQualifiedName(ax) {
+				axioms = append(axioms, ax)
+			}
+		}
+		violations = append(violations, forbiddenAxioms(theorem, axioms, approvedSet)...)
+		// Lean wraps a list only after '[' or a comma; anything else ends it.
+		if closed || (!strings.HasSuffix(list, ",") && list != "[") {
+			theorem = ""
+		}
+	}
+	return violations
 }
