@@ -2288,22 +2288,18 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	if pol.Profile != "" && pol.Profile != policy.ProfileNSAHybrid2026 {
 		policyArg = " --policy " + string(pol.Profile)
 	}
-	var cmdLabel string
-	switch pack {
-	case model.PackHardening, model.PackAgentSec, model.PackSupplyChain:
-		if pol.IncludesPack(model.PackPQC) {
-			cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s --fail-on-compat", gitRange, policyArg, pack)
-		} else {
-			cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s", gitRange, policyArg, pack)
-		}
-	case model.PackAll:
-		cmdLabel = fmt.Sprintf("latis diff . --range %s%s --pack %s --fail-on-compat", gitRange, policyArg, pack)
-	default:
-		cmdLabel = fmt.Sprintf("latis diff . --range %s%s --fail-on-compat", gitRange, policyArg)
+	diffCmd := "latis diff . --range " + gitRange + policyArg
+	cmdLabel := diffCmd
+	if pack != model.PackPQC {
+		cmdLabel += " --pack " + string(pack)
+	}
+	if pol.IncludesPack(model.PackPQC) {
+		cmdLabel += " --fail-on-compat"
 	}
 	res, err := diffgate.EvaluateRangeWithOptions(ctx, repoRoot, gitRange, pol, model.DiffEvalOptions{
-		FailOnCompat: true,
-		Now:          evalNow,
+		FailOnCompat:     true,
+		CheckMCPManifest: true,
+		Now:              evalNow,
 	})
 	if err != nil {
 		return CheckResult{
@@ -2330,6 +2326,23 @@ func checkDiffGateAtCommit(ctx context.Context, repoRoot, baseSHA, headCommitSHA
 	combined := make([]model.Finding, 0, len(res.Regressions)+len(compatIssues))
 	combined = append(combined, res.Regressions...)
 	combined = append(combined, compatIssues...)
+
+	// Standalone diff only checks manifests under agent-sec or all. Preserve
+	// the other failing checks when suggesting a command to reproduce them.
+	if res.MCPManifestDiff != nil && pack != model.PackAll {
+		manifestFailures := 0
+		for _, f := range res.Regressions {
+			if f.File == agentpolicy.MCPManifestPath {
+				manifestFailures++
+			}
+		}
+		switch {
+		case manifestFailures > 0 && (manifestFailures < len(combined) || res.SizeSkipped > 0):
+			cmdLabel = diffCmd + " --pack all --fail-on-compat"
+		case manifestFailures > 0 && pack != model.PackAgentSec:
+			cmdLabel = diffCmd + " --pack agent-sec"
+		}
+	}
 
 	if isMalformedBaseAgentPolicyOnlyFailure(res, compatIssues) {
 		detail := fmt.Sprintf("agent policy non-expansion returned unknown (%s); human review required", res.AgentPolicyDiff.ReasonCode)

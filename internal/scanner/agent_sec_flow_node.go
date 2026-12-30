@@ -443,6 +443,9 @@ func (f *flowFile) call(line int, callee *flowNode, args []*flowNode) *flowNode 
 		}
 	}
 	for _, a := range args {
+		if f.isPython && a.op == flowKeyword && a.name == "on_call_tool" && f.provenance(callee) == "mcp.server.Server" {
+			f.register(a, &flowNode{handler: handlerStrong}, 0)
+		}
 		if (a.op == flowMember || a.op == flowIndex) && strings.EqualFold(a.key(), "arguments") {
 			f.dispatched[callee.name] = f.current
 		}

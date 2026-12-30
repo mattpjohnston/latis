@@ -193,9 +193,47 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 	})
 }
 
+func TestPythonToolHelperRequests(t *testing.T) {
+	t.Parallel()
+	const sdk = `import httpx2
+import mcp.types as types
+from mcp.server import Server, ServerRequestContext
+
+async def load_page(url):
+    async with httpx2.AsyncClient() as client:
+        return await client.get(url)
+
+async def dispatch(ctx: ServerRequestContext, params: types.CallToolRequestParams):
+    arguments = params.arguments or {}
+    return await load_page(arguments["url"])
+
+def main():
+    app = Server("example", on_call_tool=dispatch)
+`
+	const request = "def load_page(url, query):\n    return requests.get(url, params=query)\n"
+	const rule = policy.RuleAgentSecToolSSRF
+	untyped := strings.Replace(sdk, ": types.CallToolRequestParams", "", 1)
+	checkToolSourceCases(t, []toolSourceCase{
+		{"SDK callback", "tool.py", sdk, rule},
+		{"SDK callback without type annotation", "tool.py", untyped, rule},
+		{"unrelated callback", "tool.py", strings.Replace(untyped, "app = Server(", "app = other.Server(", 1), ""},
+		{"host allowlist in helper", "tool.py", strings.Replace(sdk, "    async with", "    if urlparse(url).hostname not in ALLOWED_HOSTS:\n        raise ValueError(url)\n    async with", 1), ""},
+		{"URL validated in helper", "tool.py", strings.Replace(sdk, "    async with", "    validate_url(url)\n    async with", 1), ""},
+		{"host allowlist in caller", "tool.py", pyTool("url: str", "if urlparse(url).hostname not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn load_page(url, {})") + request, ""},
+		{"keyword URL", "tool.py", pyTool("url: str", "return load_page(query={}, url=url)") + request, rule},
+		{"constant URL", "tool.py", pyTool("text: str", "return load_page('https://api.example.com', text)") + request, ""},
+		{"repeated helper", "tool.py", pyTool("text: str", "load_page('https://api.example.com', text)\nreturn load_page(text, {})") + request, rule},
+		{"caller shadows module constant", "tool.py", pyTool("target: str", "return load_page(target)") + "target = 'https://api.example.com'\ndef load_page(q):\n    return requests.get(target, params=q)\n", ""},
+		{"shadowed helper", "tool.py", pyTool("url: str", "load_page = other\nreturn load_page(url, {})") + request, ""},
+		{"unknown helper", "tool.py", pyTool("url: str", "return requests.get(select_destination(url))"), ""},
+	})
+}
+
 func TestToolPathConfinement(t *testing.T) {
 	t.Parallel()
 	const rule = policy.RuleAgentSecToolPathTraversal
+	const makePath = "def make_path(name, label):\n    return os.path.join(ROOT, name)\n"
+	const resolve = "ROOT = str(ROOT)\ndef resolve(name):\n    return os.path.join(ROOT, name)\n"
 	checkToolSourceCases(t, []toolSourceCase{
 		{"go read file", "tool.go", goTool("\t_, _ = os.ReadFile(req.GetString(\"path\", \"\"))"), rule},
 		{"go joined read", "tool.go", goTool("\tfull := filepath.Join(root, req.GetString(\"path\", \"\"))\n\t_, _ = os.ReadFile(full)"), rule},
@@ -207,6 +245,21 @@ func TestToolPathConfinement(t *testing.T) {
 		{"go validator error", "tool.go", goTool("\tp := req.GetString(\"path\", \"\")\n\tif err := ValidateConfinedRelPath(p); err != nil {\n\t\treturn nil, err\n\t}\n\t_, _ = os.ReadFile(filepath.Join(root, p))"), ""},
 		{"go sibling argument guarded", "tool.go", goTool("\tp := req.GetString(\"path\", \"\")\n\tif err := ValidateConfinedRelPath(p); err != nil {\n\t\treturn nil, err\n\t}\n\t_, _ = os.ReadFile(req.GetString(\"other\", \"\"))"), rule},
 		{"py open", "tool.py", pyTool("name: str", "with open(name) as fh:\n    return fh.read()"), rule},
+		{"py caller confines helper path", "tool.py", pyTool("name: str", "p = Path(make_path(name, 'first')).resolve()\nif not p.is_relative_to(ROOT):\n    raise ValueError(name)\nreturn p.read_text()") + makePath, ""},
+		{"py helper confines returned path", "tool.py", pyTool("name: str", "return open(make_path(name))") + "def make_path(name):\n    p = Path(os.path.join(ROOT, name)).resolve()\n    if not p.is_relative_to(ROOT):\n        raise ValueError(name)\n    return p\n", ""},
+		{"py resolve returns raw join", "tool.py", pyTool("name: str", "return resolve(name)") + resolve, rule},
+		{"py resolve prefix on raw join", "tool.py", pyTool("name: str", "p = resolve(name)\nif not p.startswith(ROOT + \"/\"):\n    raise ValueError(name)\nreturn open(p).read()") + resolve, rule},
+		{"py resolve confines realpath", "tool.py", pyTool("name: str", "return open(resolve(name)).read()") + "def resolve(name):\n    p = os.path.realpath(os.path.join(ROOT, name))\n    if not p.startswith(str(ROOT) + \"/\"):\n        raise ValueError(name)\n    return p\n", ""},
+		{"py joined path with splat", "tool.py", pyTool("name: str, extra: list[str]", "return make_path(name, *extra)") + makePath, rule},
+		{"py result wrapper returns joined path", "tool.py", pyTool("name: str", "result_path(name, os.environ['API_TOKEN'])") + "def result_path(name, token):\n    return os.path.join(ROOT, name)\n", rule},
+		{"py repeated path helper", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + makePath, rule},
+		{"py repeated internal join", "tool.py", pyTool("name: str", "make_path(name, 'first')\nmake_path('safe.txt', name)") + "def make_path(name, label):\n    store(os.path.join(ROOT, name), label)\n", rule},
+		{"py FastMCP file", "tool.py", "from fastmcp.utilities.types import File\n" + pyTool("path: str = 'notes.txt'", "return File(path=path)"), rule},
+		{"py FastMCP positional file", "tool.py", "from fastmcp.utilities.types import File\n" + pyTool("path: str", "return File(path)"), rule},
+		{"py local file class", "tool.py", "class File:\n    def __init__(self, path):\n        self.path = path\n" + pyTool("path: str", "return File(path=path)"), ""},
+		{"py confined file", "tool.py", pyTool("path: str", "p = (ROOT / path).resolve()\nif not p.is_relative_to(ROOT):\n    raise ValueError(path)\nreturn File(path=p)"), ""},
+		{"py file contents", "tool.py", pyTool("data: str", "return File(data=data)"), ""},
+		{"py unrelated file type", "tool.py", "from models import File\n" + pyTool("path: str", "return File(path=path)"), ""},
 		{"py path object", "tool.py", pyTool("name: str", "return (ROOT / name).read_text()"), rule},
 		{"py is_relative_to", "tool.py", pyTool("name: str", "target = (ROOT / name).resolve()\nif not target.is_relative_to(ROOT):\n    raise ValueError(name)\nreturn target.read_text()"), ""},
 		{"py unresolved is_relative_to", "tool.py", pyTool("name: str", "target = ROOT / name\nif not target.is_relative_to(ROOT):\n    raise ValueError(name)\nreturn target.read_text()"), rule},

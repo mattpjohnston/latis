@@ -200,6 +200,9 @@ func writePRAgentPolicyVerification(b *strings.Builder, apd *model.AgentPolicyDi
 }
 
 func writeDiffMarkdownMeta(b *strings.Builder, res *model.DiffResult) {
+	if res.MCPManifestDiff != nil {
+		fmt.Fprintf(b, "- MCP manifest: %s\n", safePRSpan(res.MCPManifestDiff.Relation))
+	}
 	if res.Repo != "" {
 		fmt.Fprintf(b, "- Target: %s\n", safePRSpan(res.Repo))
 	}

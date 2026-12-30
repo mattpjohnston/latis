@@ -157,6 +157,14 @@ cosign verify-blob-attestation --bundle bundle.json --key "$HOME/.latis/producer
 
 `latis mcp` serves newline-delimited JSON-RPC 2.0 over stdin and stdout with `os.OpenRoot` confinement to `--repo`. It exposes seven passive tools (`latis_scan`, `latis_diff`, `latis_plan`, `latis_verify_step`, `latis_probe`, `latis_audit_status`, `latis_receipt_verify`) and no ambient file-write tools. Both command execution and live network probing stay off by default (`--allow-exec=false`, `--allow-probe=false`, passive mode), so passive MCP refuses live `latis_probe` (`discover_only: false`) with `error_code: "network_disabled"`. Pass `--allow-probe=true` (or `--allow-exec=true`, which also authorizes executing repository verify commands) only when live probing is authorized; note that enabling live probing lets callers request `vantage: "internal"` for loopback/RFC 1918 targets, while default `vantage: "external"` blocks loopback/RFC 1918/CGNAT/DNS64 and cloud IMDS/link-local/multicast/unspecified remain unconditionally blocked (`latis_receipt_verify` remains strictly passive in all modes).
 
+### Review an MCP tool manifest
+
+Commit a complete `tools/list` capture at `.latis/mcp-manifest.json` (up to 1 MiB). Use the result object or its JSON-RPC wrapper. Include optional server `instructions` alongside `tools`. Each tool needs a unique name and an `inputSchema` object.
+
+Run `latis diff . --pack agent-sec --range main..HEAD` or use `--pack all`. The gate compares committed snapshots offline. The base defines the approved tools, so the first nonempty capture and subsequent expansions require review. To retire every tool, commit `{"tools":[]}` and retain the manifest.
+
+The JSON field `mcp_manifest_diff.relation` distinguishes `equivalent` reordering, `narrowed` access, `expanded` access or rewritten metadata, and `unknown` changes outside the supported schema subset. The last two block the gate. Latis also checks the head for OWASP MCP03 markers even when the manifest is unchanged. Each regression includes `fix` and `verify` hints. `latis verify-step` applies the same check across packs, including under `--no-exec`.
+
 ### Required-checks manifest (`.latis/required-checks.json`)
 
 `--required-manifest` takes a strict JSON file. Unknown keys are rejected.

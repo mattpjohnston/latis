@@ -804,7 +804,8 @@ func TestMCPAgentSecScanAndDiff(t *testing.T) {
 
 	runGit("checkout", "-b", "expand", "main")
 	writeFile(".latis/agent-policy.json", expandPolicy)
-	runGit("add", ".latis/agent-policy.json")
+	writeFile(".latis/mcp-manifest.json", `{"tools":[{"name":"write","inputSchema":{}}]}`)
+	runGit("add", ".latis/agent-policy.json", ".latis/mcp-manifest.json")
 	runGit("commit", "-m", "expand agent policy")
 	runGit("checkout", "main")
 
@@ -857,6 +858,10 @@ func TestMCPAgentSecScanAndDiff(t *testing.T) {
 	diffExpand, isErr := toolJSON(t, replies[4])
 	if isErr || diffExpand["decision"] != "FAIL" {
 		t.Fatalf("expected expanded policy diff FAIL, got err=%v payload=%+v", isErr, diffExpand)
+	}
+	manifest, _ := diffExpand["mcp_manifest_diff"].(map[string]any)
+	if manifest["relation"] != "expanded" || diffNarrow["mcp_manifest_diff"] != nil {
+		t.Fatalf("unexpected manifest projection: expand=%v narrow=%v", manifest, diffNarrow["mcp_manifest_diff"])
 	}
 	expandPolDiff, _ := diffExpand["agent_policy_diff"].(map[string]any)
 	if expandPolDiff["outcome"] != "disproven" || expandPolDiff["counterexample"] == nil {

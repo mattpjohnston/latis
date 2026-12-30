@@ -231,6 +231,7 @@ func (l *appFlowLowerer) node(n *gotreesitter.Node) *flowNode {
 	case "class_definition":
 		out := l.enclose(true, func() *flowNode { return l.node(l.field(n, "body")) })
 		if out != nil {
+			out.name = l.text(l.field(n, "name"))
 			out.decl, out.scope = true, true
 			for _, k := range out.kids {
 				k.local = k.local || k.op == flowAssign

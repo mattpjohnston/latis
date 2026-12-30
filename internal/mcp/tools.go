@@ -888,6 +888,9 @@ func (s *Server) handleDiff(ctx context.Context, raw json.RawMessage) (any, erro
 	if res.AgentPolicyDiff != nil {
 		out["agent_policy_diff"] = res.AgentPolicyDiff
 	}
+	if res.MCPManifestDiff != nil {
+		out["mcp_manifest_diff"] = res.MCPManifestDiff
+	}
 	return out, nil
 }
 
