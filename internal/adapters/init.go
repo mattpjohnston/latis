@@ -610,7 +610,7 @@ func packTemplateValues(curTarget, normPack string) packTemplateCopy {
 		return packTemplateCopy{
 			scanFlags:                " --pack all",
 			planFlags:                " --pack all",
-			scopeLabel:               "PQC, security hardening, and agent security plus supply-chain security",
+			scopeLabel:               "PQC, security hardening, agent security, and supply-chain security",
 			focus:                    "hybrid PQC downgrades, indirect TLS/group constants, computed OIDs, cross-file runtime mismatches, WAF and rate-limiting, mTLS/IAM/ingress controls, strict OpenAPI schemas and HTTPS, live exposure drift, masking exemptions, " + agentSecFocus + ", and " + supplyChainFocus,
 			guardrails:               "Do not downgrade existing hybrid post-quantum key exchange, introduce new quantum-vulnerable signing or key exchange on production paths, remove WAF or rate-limiting controls, weaken mTLS/IAM/ingress restrictions, relax OpenAPI schemas or HTTPS transport, or add masking exemptions to bypass a failing gate. Do not dismiss newly added quantum-vulnerable signing helpers or permissive policies because no route exposes them yet. " + agentSecGuardrails + " " + supplyChainGuardrails,
 			reviewSkills:             formatSkillRefs(skillDir, "pqc-review", "hardening-remediate", "agent-sec-remediate", "supply-chain-remediate"),

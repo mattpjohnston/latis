@@ -702,7 +702,7 @@ func TestInitPackAwareTemplatesAcrossPacks(t *testing.T) {
 		},
 		{
 			pack:       "all",
-			wantSubstr: []string{"PQC, security hardening, and agent security", "hardening-remediate/SKILL.md", "agent-sec-remediate/SKILL.md", "computed OIDs", "agent-policy.json"},
+			wantSubstr: []string{"PQC, security hardening, agent security, and supply-chain security", "hardening-remediate/SKILL.md", "agent-sec-remediate/SKILL.md", "computed OIDs", "agent-policy.json"},
 			forbid:     []string{"__LATIS_", "  --json=false"},
 		},
 	}
