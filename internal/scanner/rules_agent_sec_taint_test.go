@@ -3,6 +3,7 @@ package scanner
 import (
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,48 @@ func TestToolOutboundRequestTaint(t *testing.T) {
 		{"py host suffix after constant prefix", "tool.py", pyTool("tenant: str", "return requests.get(\"https://api.\" + tenant).text"), rule},
 		{"py constant base", "tool.py", pyTool("item: str", "return requests.get(f\"https://api.example.com/items/{quote(item)}\").text"), ""},
 		{"py host allowlist", "tool.py", pyTool("url: str", "if urlparse(url).hostname not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc allowlist", "tool.py", pyTool("url: str", "if urlparse(url).netloc not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc before port", "tool.py", pyTool("url: str", "if urlparse(url).netloc.split(\":\")[0] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py lowered netloc before last port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = parsed.netloc.lower().rsplit(\":\", 1)[0]\nif host != \"api.example.com\":\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc partitioned at port", "tool.py", pyTool("url: str", "host, _, port = urlparse(url).netloc.partition(\":\")\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before port given to private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).netloc.split(\":\")[0]))\nif ip.is_private:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before port or hostname", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = (parsed.netloc if parsed.port else parsed.hostname).split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py url rebuilt from checked netloc before port", "tool.py", pyTool("url: str", "host = urlparse(url).netloc.split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(f\"https://{host}/status\").text"), ""},
+		{"py netloc without userinfo before port", "tool.py", pyTool("url: str", "if urlparse(url).netloc.split(\"@\")[-1].split(\":\")[0] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc before keyword port separator", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(sep=\":\", maxsplit=1)[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before default port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\":443\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc cut at slash before port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(\"/\")[0].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc userinfo before port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc.split(\"@\")[0].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc userinfo", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc middle piece", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\")[1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc after first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(\"@\", 1)[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc partitioned at first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.partition(\"@\")[2].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc before last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rpartition(\"@\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced from at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.find(\"@\"):].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced after first at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.find(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced from at sign alone", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[authority.find(\"@\"):]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc without first character", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[1:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc copied by slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied by stepped slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied from zero", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[0::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc copied by explicit slice", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[None : None : 1] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc reversed", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::-1] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc every other character", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[::2] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc without first character stepped", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nif authority[1::] not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc copied by slice before port", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[0:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced after last at sign alone", "tool.py", pyTool("url: str", "authority = urlparse(url).netloc\nhost = authority[authority.rfind(\"@\") + 1:]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc sliced up to at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[:authority.find(\"@\")]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced up to port", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[:authority.find(\":\")]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc sliced after at sign of other text", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[url.rfind(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
+		{"py netloc after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rsplit(\"@\", 1)[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc second piece after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rsplit(\"@\", maxsplit=1)[1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc keyword at sign separator", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.split(sep=\"@\")[-1].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc partitioned at last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority.rpartition(\"@\")[2].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc unpacked at last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\n_, _, address = authority.rpartition(\"@\")\nhost = address.partition(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc sliced after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = authority[authority.rfind(\"@\") + 1:].split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py netloc attribute sliced after last at sign", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nauthority = parsed.netloc\nhost = parsed.netloc[parsed.netloc.rindex('@')+1:].lower().split(\":\")[0]\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py hostname without www", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nhost = parsed.hostname.removeprefix(\"www.\")\nif host not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
+		{"py hostname with www replaced", "tool.py", pyTool("url: str", "parsed = urlparse(url)\nif parsed.hostname.lower().replace(\"www.\", \"\") not in ALLOWED_HOSTS:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py scheme allowlist only", "tool.py", pyTool("url: str", "if urlparse(url).scheme not in (\"http\", \"https\"):\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
 		{"py private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).hostname))\nif ip.is_private or ip.is_loopback:\n    raise ValueError(url)\nreturn requests.get(url).text"), ""},
 		{"py inverted private address guard", "tool.py", pyTool("url: str", "ip = ipaddress.ip_address(socket.gethostbyname(urlparse(url).hostname))\nif not ip.is_private:\n    raise ValueError(url)\nreturn requests.get(url).text"), rule},
@@ -361,6 +404,135 @@ func TestToolHandlerRecognition(t *testing.T) {
 	})
 }
 
+// A branch that may not run leaves the variable holding the SDK server it held before.
+func TestToolHandlersAfterConditionalReassignment(t *testing.T) {
+	t.Parallel()
+	const rule = policy.RuleAgentSecToolPathTraversal
+	const jsAlias = "alias.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n"
+	const jsRead = "notes.tool(\"read\", {}, async ({ file }) => fs.readFileSync(file));\n"
+	var cases []toolSourceCase
+	for _, tc := range []struct {
+		name, body string
+		want       model.RuleID
+	}{
+		{"if", "if (bench) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"if without braces", "if (bench) notes = new Workshop();\n" + jsRead, rule},
+		{"else", "if (bench) { bench.start(); } else { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if", "if (bench) { bench.start(); } else if (saw) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"nested if", "if (bench) { if (saw) { notes = new Workshop(); } }\n" + jsRead, rule},
+		{"handler in sibling branch", "if (bench) { notes = new Workshop(); } else { " + jsRead + "}\n", rule},
+		{"switch case", "switch (bench) { case 1: notes = new Workshop(); break; }\n" + jsRead, rule},
+		{"handler in sibling case", "switch (bench) { case 1: notes = new Workshop(); break; default: " + jsRead + "}\n", rule},
+		{"try", "try { notes = new Workshop(); } catch (err) { console.error(err); }\n" + jsRead, rule},
+		{"catch", "try { bench.start(); } catch (err) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"inside function", "function register() {\n  if (bench) { notes = new Workshop(); }\n  " + jsRead + "}\n", rule},
+		{"after block in branch", "if (bench) { { let notes = new Workshop(); notes.saw(); } notes = new Workshop(); }\n" + jsRead, rule},
+		{"exhaustive if with one kept", "if (bench) { notes = new Workshop(); } else if (saw) { saw.start(); } else { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if without else", "if (bench) { notes = new Workshop(); } else if (saw) { notes = new Workshop(); }\n" + jsRead, rule},
+		{"else if condition", "if (bench) { bench.start(); } else if ((notes = new Workshop())) { saw.start(); }\n" + jsRead, rule},
+		{"switch with early break", "switch (bench) { case 1: if (saw) break; notes = new Workshop(); break; default: notes = new Workshop(); }\n" + jsRead, rule},
+		{"switch falling through", "switch (bench) { case 1: notes = new Workshop(); case 2: " + jsRead + "}\n", rule},
+		{"rethrowing one of two paths", "try { notes = new Workshop(); } catch (err) { if (bench) throw err; }\n" + jsRead, rule},
+		{"exhaustive if", "if (bench) { notes = new Workshop(); } else { notes = new Workshop(); }\n" + jsRead, ""},
+		{"exhaustive else if", "if (bench) notes = new Workshop(); else if (saw) notes = new Workshop(); else notes = new Workshop();\n" + jsRead, ""},
+		{"kept only where control leaves", "function register() {\n  if (bench) { notes = new Workshop(); } else { return; }\n  " + jsRead + "}\n", ""},
+		{"exhaustive switch", "switch (bench) { case 1: case 2: notes = new Workshop(); break; default: notes = new Workshop(); }\n" + jsRead, ""},
+		{"try with unrelated finally", "try { notes = new Workshop(); } finally { bench.stop(); }\n" + jsRead, ""},
+		{"try with rethrowing catch", "try { notes = new Workshop(); } catch (err) { throw err; }\n" + jsRead, ""},
+		{"try and catch", "try { notes = new Workshop(); } catch (err) { notes = new Workshop(); }\n" + jsRead, ""},
+		{"handler in finally", "try { bench.start(); notes = new Workshop(); } finally { " + jsRead + "}\n", rule},
+		{"handler in finally after catch", "try { notes = new Workshop(); } catch (err) { notes = new Workshop(); } finally { " + jsRead + "}\n", rule},
+		{"finally restoring server", "try { notes = new Workshop(); } finally { notes = new McpServer({ name: \"notes\" }); }\n" + jsRead, rule},
+		{"finally maybe restoring server", "try { notes = new Workshop(); } finally { if (bench) { notes = new McpServer({ name: \"notes\" }); } }\n" + jsRead, rule},
+		{"unknown server in one arm", "notes = undefined;\nif (bench) { notes = new Workshop(); } else { notes = connect(); }\n" + jsRead, rule},
+		{"alias handler in finally", "let alias;\ntry { bench.start(); notes = new Workshop(); } finally { alias = notes; " + jsAlias + "}\n", rule},
+		{"alias of unknown server after finally", "let alias, other = notes;\ntry { other = connect(); notes = new Workshop(); } finally { alias = other; }\n" + jsAlias, rule},
+		{"alias kept by one path of finally", "let alias = notes;\ntry { notes = new Workshop(); } finally { if (bench) { alias = notes; } }\n" + jsAlias, rule},
+		{"alias or saved server after finally", "let alias, saved = notes;\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else alias = saved; }\n" + jsAlias, rule},
+		{"saved server or alias after finally", "let alias, saved = notes;\ntry { notes = new Workshop(); } finally { if (bench) alias = saved; else alias = notes; }\n" + jsAlias, rule},
+		{"alias or unknown server after finally", "let alias;\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else alias = connect(); }\n" + jsAlias, rule},
+		{"unknown server or alias after finally", "let alias;\ntry { notes = new Workshop(); } finally { if (bench) alias = connect(); else alias = notes; }\n" + jsAlias, rule},
+		{"replaced alias or unknown server after finally", "let alias = new Workshop();\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else alias = connect(); }\n" + jsAlias, rule},
+		{"alias set on one nested path after finally", "let alias;\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else { if (saw) alias = notes; } }\n" + jsAlias, rule},
+		{"alias falling through to default after finally", "let alias;\ntry { notes = new Workshop(); } finally { switch (bench) { case 1: alias = notes; default: saw.start(); } }\n" + jsAlias, rule},
+		{"server maybe unknown after finally", "try { notes = new Workshop(); } finally { if (bench) notes = connect(); }\n" + jsRead, rule},
+		{"handler of maybe alias in finally", "let alias;\ntry { bench.start(); notes = new Workshop(); } finally { if (bench) alias = notes; " + jsAlias + "}\n", rule},
+		{"other package or unknown server", "if (bench) { notes = new Workshop(); } else { notes = connect(); }\n" + jsRead, rule},
+		{"unknown server or other package", "if (bench) { notes = connect(); } else { notes = new Workshop(); }\n" + jsRead, rule},
+		{"handler in finally of bare module", "import * as sdk from \"@openai/agents\";\nlet alias = sdk.connect();\ntry { bench.start(); alias = new Workshop(); } finally { " + jsAlias + "}\n", rule},
+		{"alias of bare module or other package in finally", "import * as sdk from \"@openai/agents\";\nlet alias, server = sdk.connect();\ntry { bench.start(); server = new Workshop(); } finally { if (bench) alias = server; else alias = new Workshop(); " + jsAlias + "}\n", rule},
+		{"alias maybe replaced in loop of finally", "let alias = notes;\ntry { notes = new Workshop(); } finally { for (const saw of bench) { alias = notes; } }\n" + jsAlias, rule},
+		{"other package assigned to unset variable", "let alias;\nif (bench) { alias = new Workshop(); }\n" + jsAlias, ""},
+		{"alias of first replaced or second unknown server", "let alias, other = notes;\ntry { notes = new Workshop(); other = connect(); } finally { if (bench) alias = notes; else alias = other; }\n" + jsAlias, rule},
+		{"alias of first unknown or second replaced server", "let alias, other = notes;\ntry { notes = new Workshop(); other = connect(); } finally { if (bench) alias = other; else alias = notes; }\n" + jsAlias, rule},
+		{"handler of alias of unknown server in finally", "let alias;\ntry { bench.start(); notes = connect(); } finally { alias = notes; " + jsAlias + "}\n", rule},
+		{"handler in finally of server module", "import * as sdk from \"server\";\nlet alias = sdk.connect();\ntry { bench.start(); alias = new Workshop(); } finally { " + jsAlias + "}\n", rule},
+		{"alias of either replaced server", "let alias, other = notes;\ntry { notes = new Workshop(); other = new Workshop(); } finally { if (bench) alias = notes; else alias = other; }\n" + jsAlias, ""},
+		{"alias of either replaced server reversed", "let alias, other = notes;\ntry { notes = new Workshop(); other = new Workshop(); } finally { if (bench) alias = other; else alias = notes; }\n" + jsAlias, ""},
+		{"alias on both paths after finally", "let alias;\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else alias = notes; }\n" + jsAlias, ""},
+		{"alias or other package after finally", "let alias;\ntry { notes = new Workshop(); } finally { if (bench) alias = notes; else alias = new Workshop(); }\n" + jsAlias, ""},
+		{"alias after finally", "let alias;\ntry { notes = new Workshop(); } finally { alias = notes; }\n" + jsAlias, ""},
+		{"alias of alias after finally", "let alias, other;\ntry { notes = new Workshop(); } finally { other = notes; alias = other; }\n" + jsAlias, ""},
+		{"alias after nested finally", "let alias;\ntry { notes = new Workshop(); } finally { try { bench.stop(); } finally { alias = notes; } }\n" + jsAlias, ""},
+		{"after finally maybe reassigning", "try { notes = new Workshop(); } finally { if (bench) { notes = new Workshop(); } }\n" + jsRead, ""},
+		{"after finally with shadowing", "try { notes = new Workshop(); } finally { const notes = bench; notes.stop(); }\n" + jsRead, ""},
+		{"handler in finally that reassigns", "try { bench.start(); } finally { notes = new Workshop(); " + jsRead + "}\n", ""},
+		{"handler in reassigning branch", "if (bench) { notes = new Workshop(); " + jsRead + "}\n", ""},
+		{"unconditional", "notes = new Workshop();\n" + jsRead, ""},
+		{"unconditional after if", "if (bench) { notes = new Workshop(); }\nnotes = new Workshop();\n" + jsRead, ""},
+		{"finally", "try { bench.start(); } finally { notes = new Workshop(); }\n" + jsRead, ""},
+		{"shadowed in branch", "if (bench) { const notes = new Workshop(); " + jsRead + "}\n", ""},
+		{"shadowed across cases", "switch (bench) { case 1: let notes = new Workshop(); case 2: " + jsRead + "}\n", ""},
+		{"shadowed around branch", "{ const notes = new Workshop(); if (bench) { notes.saw(); } " + jsRead + "}\n", ""},
+	} {
+		for _, ext := range []string{"js", "ts"} {
+			cases = append(cases, toolSourceCase{ext + " " + tc.name, "tool." + ext, "import { McpServer } from \"@modelcontextprotocol/sdk/server/mcp.js\";\nimport { Workshop } from \"workshop\";\nimport fs from \"fs\";\n\nlet notes = new McpServer({ name: \"notes\" });\n" + tc.body, tc.want})
+		}
+	}
+	const pyRead = "\n@notes.tool()\ndef read(p: str) -> str:\n    return open(p).read()\n"
+	const pyRegister = "    @notes.tool()\n    def read(p: str) -> str:\n        return open(p).read()\n"
+	for _, tc := range []struct {
+		name, body string
+		want       model.RuleID
+	}{
+		{"if", "if bench:\n    notes = Workshop()\n" + pyRead, rule},
+		{"elif", "if bench:\n    pass\nelif saw:\n    notes = Workshop()\n" + pyRead, rule},
+		{"else", "if bench:\n    pass\nelse:\n    notes = Workshop()\n" + pyRead, rule},
+		{"match", "match bench:\n    case 1:\n        notes = Workshop()\n" + pyRead, rule},
+		{"try", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\n" + pyRead, rule},
+		{"except", "try:\n    bench()\nexcept OSError:\n    notes = Workshop()\n" + pyRead, rule},
+		{"try else", "try:\n    bench()\nexcept OSError:\n    pass\nelse:\n    notes = Workshop()\n" + pyRead, rule},
+		{"elif without else", "if bench:\n    notes = Workshop()\nelif saw:\n    notes = Workshop()\n" + pyRead, rule},
+		{"handler in except", "try:\n    notes = Workshop()\nexcept OSError:\n" + pyRegister + "    raise\n", rule},
+		{"after try else", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\nelse:\n    bench()\n" + pyRead, rule},
+		{"handler in finally", "try:\n    bench()\n    notes = Workshop()\nfinally:\n" + pyRegister, rule},
+		{"alias handler in finally", "try:\n    bench()\n    notes = Workshop()\nfinally:\n    alias = notes\n" + strings.ReplaceAll(pyRegister, "notes", "alias"), rule},
+		{"alias or saved server after finally", "saved = notes\ntry:\n    notes = Workshop()\nfinally:\n    if bench:\n        alias = notes\n    else:\n        alias = saved\n" + strings.ReplaceAll(pyRead, "notes", "alias"), rule},
+		{"saved server or alias after finally", "saved = notes\ntry:\n    notes = Workshop()\nfinally:\n    if bench:\n        alias = saved\n    else:\n        alias = notes\n" + strings.ReplaceAll(pyRead, "notes", "alias"), rule},
+		{"alias or unknown server after finally", "try:\n    notes = Workshop()\nfinally:\n    if bench:\n        alias = notes\n    else:\n        alias = connect()\n" + strings.ReplaceAll(pyRead, "notes", "alias"), rule},
+		{"handler in finally of bare module", "import agents\nalias = agents.connect()\ntry:\n    bench()\n    alias = Workshop()\nfinally:\n" + strings.ReplaceAll(pyRegister, "notes", "alias"), rule},
+		{"alias of first replaced or second unknown server", "other = notes\ntry:\n    notes = Workshop()\n    other = connect()\nfinally:\n    if bench:\n        alias = notes\n    else:\n        alias = other\n" + strings.ReplaceAll(pyRead, "notes", "alias"), rule},
+		{"alias of first unknown or second replaced server", "other = notes\ntry:\n    notes = Workshop()\n    other = connect()\nfinally:\n    if bench:\n        alias = other\n    else:\n        alias = notes\n" + strings.ReplaceAll(pyRead, "notes", "alias"), rule},
+		{"alias of either replaced server", "other = notes\ntry:\n    notes = Workshop()\n    other = Workshop()\nfinally:\n    if bench:\n        alias = notes\n    else:\n        alias = other\n" + strings.ReplaceAll(pyRead, "notes", "alias"), ""},
+		{"alias of either replaced server reversed", "other = notes\ntry:\n    notes = Workshop()\n    other = Workshop()\nfinally:\n    if bench:\n        alias = other\n    else:\n        alias = notes\n" + strings.ReplaceAll(pyRead, "notes", "alias"), ""},
+		{"alias after finally", "try:\n    notes = Workshop()\nfinally:\n    alias = notes\n" + strings.ReplaceAll(pyRead, "notes", "alias"), ""},
+		{"finally restoring server", "try:\n    notes = Workshop()\nfinally:\n    notes = FastMCP(\"notes\")\n" + pyRead, rule},
+		{"exhaustive if", "if bench:\n    notes = Workshop()\nelse:\n    notes = Workshop()\n" + pyRead, ""},
+		{"exhaustive elif", "if bench:\n    notes = Workshop()\nelif saw:\n    notes = Workshop()\nelse:\n    raise ValueError(bench)\n" + pyRead, ""},
+		{"exhaustive match", "match bench:\n    case 1:\n        notes = Workshop()\n    case _:\n        notes = Workshop()\n" + pyRead, ""},
+		{"try with unrelated finally", "try:\n    notes = Workshop()\nfinally:\n    bench()\n" + pyRead, ""},
+		{"handler in try else", "try:\n    notes = Workshop()\nexcept OSError:\n    pass\nelse:\n" + pyRegister, ""},
+		{"import fallback", "try:\n    import agents as notes\nexcept ImportError:\n    import workshop as notes\n" + pyRead, rule},
+		{"unconditional", "notes = Workshop()\n" + pyRead, ""},
+		{"unconditional after if", "if bench:\n    notes = Workshop()\nnotes = Workshop()\n" + pyRead, ""},
+		{"finally", "try:\n    bench()\nfinally:\n    notes = Workshop()\n" + pyRead, ""},
+		{"shadowed by parameter", "def register(notes):\n    if bench:\n        notes = Workshop()\n    notes = Workshop()\n" + strings.ReplaceAll(pyRead, "\n", "\n    ") + "\n", ""},
+	} {
+		cases = append(cases, toolSourceCase{"py " + tc.name, "tool.py", "from mcp.server.fastmcp import FastMCP\nfrom workshop import Workshop\n\nnotes = FastMCP(\"notes\")\n" + tc.body, tc.want})
+	}
+	checkToolSourceCases(t, cases)
+}
+
 func TestToolSourceExemptionsAndIsolation(t *testing.T) {
 	t.Parallel()
 
@@ -488,32 +660,61 @@ func TestToolRepeatedFlowsHaveDistinctFingerprints(t *testing.T) {
 
 func TestToolSourceScanScalesLinearly(t *testing.T) {
 	t.Parallel()
-	shapes := map[string]func(n int) string{
-		"statements":    func(n int) string { return tsTool("{ a }", strings.Repeat("let x = a + \"b\"; if (x) { x = a; }", n)) },
-		"concatenation": func(n int) string { return tsTool("{ a }", "return a"+strings.Repeat(" + a", n)+";") },
-		"boolean chain": func(n int) string {
-			return tsTool("{ a }", "if (a"+strings.Repeat(" || a.startsWith(\"/\")", n)+") { return 1; }")
-		},
-		"nested objects": func(n int) string {
-			return tsTool("{ a }", "return "+strings.Repeat("{ k: ", min(n, 1500))+"a"+strings.Repeat(" }", min(n, 1500))+";")
-		},
+	nested := func(open, inner, end string) func(n int) string {
+		return func(n int) string { return tsTool("{ a }", strings.Repeat(open, n)+inner+strings.Repeat(end, n)) }
 	}
-	for name, build := range shapes {
-		elapsed := func(n int) time.Duration {
-			src := build(n)
-			file := lowerAppFlow(".ts", []byte(src))
+	numbered := func(arm, end string) func(n int) string {
+		return func(n int) string {
+			var chain strings.Builder
+			for i := range n {
+				chain.WriteString(strings.ReplaceAll(arm, "#", strconv.Itoa(i)))
+			}
+			return tsTool("{ a }", chain.String()+"{ a = 1; }"+strings.Repeat(end, n))
+		}
+	}
+	for _, shape := range []struct {
+		name  string
+		size  int // the 8x input must nest less than maxFlowDepth, beyond which lowering stops
+		build func(n int) string
+		lower bool // measure lowering only: evaluation joins variables that outlive the chain at every level
+	}{
+		{"statements", 250, nested("let x = a + \"b\"; if (x) { x = a; }", "", ""), false},
+		{"concatenation", 200, nested("", "return a", " + a"), false},
+		{"boolean chain", 200, func(n int) string {
+			return tsTool("{ a }", "if (a"+strings.Repeat(" || a.startsWith(\"/\")", n)+") { return 1; }")
+		}, false},
+		{"nested objects", 50, nested("({ k: ", "a", " })"), false},
+		{"else-if chain", 100, nested("if (a) { a = a.b; } else ", "{ a = 1; }", ""), false},
+		{"else-if chain of distinct constants", 100, numbered("if (a) { const v# = a.b; let w# = v#; } else ", ""), false},
+		{"else-if chain of distinct variables", 100, numbered("if (a) { v# = a.b; } else ", ""), true},
+		{"nested ifs of distinct outer variables", 100, numbered("if (a) { v# = 1; ", "}"), true},
+		{"nested if/else of distinct outer variables", 100, numbered("if (a) { v# = 1; ", "} else { w = 1; }"), true},
+		{"nested ifs of distinct constants", 100, numbered("if (a) { const v# = a.b; ", "}"), false},
+		{"reassigned servers", 250, nested("if (a) { server = new Workshop(); } else { server = a; }", "", ""), false},
+	} {
+		scan := func(n int) (steps int, elapsed time.Duration) {
+			src := []byte(shape.build(n))
+			start := time.Now()
+			file := lowerAppFlow(".ts", src)
 			if file == nil {
-				t.Fatalf("%s: lowering failed", name)
+				t.Fatalf("%s: lowering failed", shape.name)
 			}
 			e := &flowEngine{em: &agentSecEmitter{fp: &model.FilePosture{}, relPath: "x.ts"}, file: file, env: file.imports, interned: map[flowSourceKey]int{}, seen: map[string]int{}}
-			start := time.Now()
-			e.eval(file.root)
-			return time.Since(start)
+			if !shape.lower {
+				e.eval(file.root)
+			}
+			return file.steps, time.Since(start)
 		}
-		small, large := elapsed(1000), elapsed(8000)
-		// 8x input: linear work stays far below the 64x that quadratic work would cost.
-		if large > 30*small+50*time.Millisecond {
-			t.Errorf("%s: evaluation grew from %v to %v for 8x input", name, small, large)
+		small, smallTime := scan(shape.size)
+		double, _ := scan(2 * shape.size)
+		large, largeTime := scan(8 * shape.size)
+		// Linear work costs the same number of steps for every added unit, whatever the size.
+		if perUnit := (double - small) / shape.size; perUnit < 1 || double != small+perUnit*shape.size || large != small+7*perUnit*shape.size {
+			t.Errorf("%s: steps grew from %d to %d to %d for 2x and 8x input", shape.name, small, double, large)
+		}
+		// Steps do not see work inside the parser or a single step, which quadratic cost would grow 64x.
+		if largeTime > 30*smallTime+50*time.Millisecond {
+			t.Errorf("%s: scan grew from %v to %v for 8x input", shape.name, smallTime, largeTime)
 		}
 	}
 }

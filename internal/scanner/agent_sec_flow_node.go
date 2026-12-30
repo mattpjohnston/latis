@@ -17,7 +17,7 @@ const (
 	flowLiteral                  // any other constant
 	flowMember                   // kids[0].name
 	flowIndex                    // kids[0][kids[1]]
-	flowSlice                    // part of kids[0], starting at the constant index in name if set
+	flowSlice                    // part of kids[0]; name is a constant start, "full" for [:], "@" after its last "@", ":" for the rest
 	flowCall                     // kids[0](kids[1:]...)
 	flowKeyword                  // name: kids[0]
 	flowSplat                    // ...kids[0]
@@ -40,7 +40,7 @@ const (
 	flowSwitch  // subject, cases...
 	flowCase    // body, conditions...
 	flowReturn
-	flowExit // raise, throw, break, or a call that ends the process
+	flowExit // raise, throw, or a call that ends the process; name is set for break and continue
 	flowAssert
 )
 
@@ -76,10 +76,7 @@ type flowParam struct {
 	receiver bool // self or cls of a Python method, or a TypeScript this parameter
 }
 
-type originUndo struct {
-	name, origin string
-	had          bool
-}
+type originUndo struct{ name, origin string }
 
 type flowFile struct {
 	root         *flowNode
@@ -89,18 +86,21 @@ type flowFile struct {
 	agentImport  bool
 	hasHandler   bool
 	funcs        []*flowNode
-	registered   map[string]*flowNode  // handler name to the marking registration
-	dispatched   map[string]*flowNode  // callee given the decoded tool arguments, to its caller
-	origins      map[string]string     // visible variable to the import its value was built from, "" when unknown
-	originLog    []originUndo          // writes to origins since the outermost function or class began
-	declared     map[string]originUndo // origins the current JS/TS block shadows
-	nested       int                   // functions and classes around the node being lowered
-	inClass      bool                  // lowering a Python class body, whose functions take a receiver
-	localImports []*flowNode           // bindings of imports made inside a function or class
-	rooted       map[string]bool       // struct fields that hold an *os.Root
-	exempt       map[int]string        // line to the reason in its exemption comment
-	current      *flowNode             // function being lowered
+	registered   map[string]*flowNode // handler name to the marking registration
+	dispatched   map[string]*flowNode // callee given the decoded tool arguments, to its caller
+	origins      map[string]string    // visible variable to the import its value was built from, absent when unknown
+	originLog    []originUndo         // writes to origins that an enclosing function, class, or branch may revisit
+	branches     int                  // conditional branches entered so far
+	declared     map[string]int       // variables of the current JS/TS block to the branches entered before them
+	breaks       int                  // break statements lowered so far
+	nested       int                  // functions and classes around the node being lowered
+	inClass      bool                 // lowering a Python class body, whose functions take a receiver
+	localImports []*flowNode          // bindings of imports made inside a function or class
+	rooted       map[string]bool      // struct fields that hold an *os.Root
+	exempt       map[int]string       // line to the reason in its exemption comment
+	current      *flowNode            // function being lowered
 	depth        int
+	steps        int // nodes lowered and evaluated plus undo records replayed, the unit scan cost is linear in
 }
 
 var (
@@ -150,17 +150,178 @@ func (f *flowFile) importRef(local, ref string) {
 		n.local = true
 		f.localImports = append(f.localImports, n)
 	default:
-		delete(f.origins, local)
+		f.setOrigin(local, canonicalFlowRef(ref))
 		f.imports[local] = &flowVal{ref: canonicalFlowRef(ref)}
 	}
 }
 
 func (f *flowFile) setOrigin(name, origin string) {
-	if f.nested > 0 {
-		old, had := f.origins[name]
-		f.originLog = append(f.originLog, originUndo{name, old, had})
+	u := originUndo{name, f.origins[name]}
+	if u.origin == origin {
+		return // most variables hold nothing imported and never enter the log
 	}
-	f.origins[name] = origin
+	f.originLog = append(f.originLog, u)
+	f.restore(originUndo{name, origin})
+}
+
+// originMark is the start of a branch in the origin log.
+type originMark struct{ at, branch int }
+
+// originEnd is what branches that reach their join assigned to one variable.
+type originEnd struct {
+	origin   string
+	branches int
+}
+
+// originJoin collects what alternative branches assigned. A variable that held an agent SDK object
+// before them keeps that provenance only if some path to the join leaves it alone.
+type originJoin struct {
+	exhaustive bool // one of the branches always runs
+	reached    int  // branches that continue at the join
+	names      []string
+	ends       map[string]originEnd
+}
+
+func (f *flowFile) fork() originMark {
+	f.branches++
+	return originMark{len(f.originLog), f.branches}
+}
+
+// changes returns the oldest log entry of each variable written since at and drops the later ones,
+// which nobody needs to undo the writes.
+func (f *flowFile) changes(at int) []originUndo {
+	log := f.originLog[at:]
+	f.steps += len(log)
+	kept, seen := log[:0], map[string]bool{}
+	for _, u := range log {
+		if !seen[u.name] {
+			seen[u.name] = true
+			kept = append(kept, u)
+		}
+	}
+	f.originLog = f.originLog[:at+len(kept)]
+	return kept
+}
+
+func (f *flowFile) restore(u originUndo) {
+	if u.origin == "" {
+		delete(f.origins, u.name)
+	} else {
+		f.origins[u.name] = u.origin
+	}
+}
+
+// declaredSince reports a variable the enclosing block declared inside the branch, as a switch case does.
+func (f *flowFile) declaredSince(m originMark, name string) bool {
+	return f.declared[name] >= m.branch
+}
+
+// skippable ends code that may not have run, so agent SDK objects it replaced may still be there.
+func (f *flowFile) skippable(m originMark) {
+	for _, u := range f.changes(m.at) {
+		if !f.declaredSince(m, u.name) {
+			f.restore(originUndo{u.name, optionalOrigin(u.origin, f.origins[u.name])})
+		}
+	}
+}
+
+// endBranch records what the branch assigned and undoes it, so its siblings start from the same state.
+func (f *flowFile) endBranch(j *originJoin, m originMark, reaches bool) {
+	if reaches {
+		j.reached++
+	}
+	kept := f.originLog[:m.at]
+	for _, u := range f.changes(m.at) {
+		if f.declaredSince(m, u.name) {
+			kept = append(kept, u)
+			continue
+		}
+		if reaches {
+			end, seen := j.ends[u.name]
+			if !seen {
+				j.names = append(j.names, u.name)
+			}
+			if cur := f.origins[u.name]; seen {
+				end.origin = joinOrigins(end.origin, cur)
+			} else {
+				end.origin = cur
+			}
+			end.branches++
+			if j.ends == nil {
+				j.ends = map[string]originEnd{}
+			}
+			j.ends[u.name] = end
+		}
+		f.restore(u)
+	}
+	f.originLog = kept
+}
+
+func (f *flowFile) merge(j *originJoin) {
+	for _, name := range j.names {
+		end := j.ends[name]
+		switch {
+		case !j.exhaustive:
+			end.origin = optionalOrigin(f.origins[name], end.origin)
+		case end.branches < j.reached:
+			// The other arms left it alone or assigned something unknown to a variable already unknown.
+			end.origin = joinOrigins(f.origins[name], end.origin)
+		}
+		f.setOrigin(name, end.origin)
+	}
+}
+
+const (
+	heldOriginTag  = "/\x00before-try/" // marks an agent SDK object that a try statement may have replaced
+	heldPartialTag = "\x00partial"      // marks a held object that is something unknown on another path
+)
+
+func isHeldOrigin(ref string) bool { return strings.Contains(ref, heldOriginTag) }
+
+// originRank orders origins by how surely they hold an agent SDK object.
+func originRank(ref string) int {
+	switch {
+	case !isAgentOrigin(ref):
+		return 0
+	case isHeldOrigin(ref):
+		return 1
+	default:
+		return 2
+	}
+}
+
+// joinOrigins returns the origin of a variable that holds a on one path and b on another. The likelier
+// agent SDK object wins, and something unknown wins over an object of another package.
+func joinOrigins(a, b string) string {
+	if originRank(a) < originRank(b) {
+		a, b = b, a
+	}
+	switch originRank(a) {
+	case 0:
+		if a == "" {
+			return ""
+		}
+		return b
+	case 1:
+		if b == "" || strings.HasSuffix(b, heldPartialTag) {
+			return strings.TrimSuffix(a, heldPartialTag) + heldPartialTag
+		}
+	}
+	return a
+}
+
+// optionalOrigin joins an assignment that may not run with the state before it. A variable that was
+// merely unset until then takes the assigned origin.
+func optionalOrigin(before, assigned string) string {
+	if before == "" && originRank(assigned) == 0 {
+		return assigned
+	}
+	return joinOrigins(before, assigned)
+}
+
+func isAgentOrigin(ref string) bool {
+	ref, _, _ = strings.Cut(ref, heldOriginTag)
+	return reFlowAgentModule.MatchString(ref) || reFlowServerName.MatchString(ref)
 }
 
 // enclose lowers a function or class body, whose bindings are not visible after it.
@@ -169,11 +330,9 @@ func (f *flowFile) enclose(class bool, lower func() *flowNode) *flowNode {
 	f.declared, f.inClass = nil, class
 	f.nested++
 	out := lower()
-	for i := len(f.originLog) - 1; i >= mark; i-- {
-		u := f.originLog[i]
-		if f.origins[u.name] = u.origin; !u.had {
-			delete(f.origins, u.name)
-		}
+	f.steps += len(f.originLog) - mark
+	for _, u := range slices.Backward(f.originLog[mark:]) {
+		f.restore(u)
 	}
 	f.nested--
 	f.originLog, f.declared, f.inClass = f.originLog[:mark], declared, inClass
@@ -182,15 +341,22 @@ func (f *flowFile) enclose(class bool, lower func() *flowNode) *flowNode {
 
 // block lowers a JS/TS block, after which the names it declared mean what they did before.
 func (f *flowFile) block(lower func() *flowNode) *flowNode {
-	outer := f.declared
-	f.declared = map[string]originUndo{}
+	outer, mark := f.declared, len(f.originLog)
+	f.declared = map[string]int{}
 	out := lower()
-	for name, u := range f.declared {
-		if f.setOrigin(name, u.origin); !u.had {
-			delete(f.origins, name)
+	log, kept := f.originLog[mark:], f.originLog[:mark]
+	f.steps += len(log)
+	for _, u := range slices.Backward(log) {
+		if _, local := f.declared[u.name]; local {
+			f.restore(u)
 		}
 	}
-	f.declared = outer
+	for _, u := range log {
+		if _, local := f.declared[u.name]; !local {
+			kept = append(kept, u) // enclosing branches have no use for the block's own variables
+		}
+	}
+	f.originLog, f.declared = kept, outer
 	return out
 }
 
@@ -295,10 +461,7 @@ func (f *flowFile) call(line int, callee *flowNode, args []*flowNode) *flowNode 
 func (f *flowFile) provenance(n *flowNode) string {
 	for depth := 0; n != nil && depth < 8; depth++ {
 		if n.op == flowName {
-			if origin, ok := f.origins[n.name]; ok {
-				return origin
-			}
-			return f.imports[n.name].refName()
+			return f.origins[n.name]
 		}
 		if n.op != flowMember && n.op != flowCall && n.op != flowPass {
 			return ""
@@ -317,8 +480,7 @@ func (f *flowFile) noteOrigin(target *flowNode, origin string, local bool) {
 	switch target.op {
 	case flowName:
 		if _, seen := f.declared[target.name]; local && f.declared != nil && !seen {
-			old, had := f.origins[target.name]
-			f.declared[target.name] = originUndo{target.name, old, had}
+			f.declared[target.name] = f.branches
 		}
 		f.setOrigin(target.name, origin)
 	case flowPattern, flowKeyword, flowSplat, flowPass:
@@ -336,7 +498,8 @@ func (f *flowFile) registrationLevel(callee *flowNode, args []*flowNode) uint8 {
 	if level == 0 {
 		return 0
 	}
-	ref, receiver := f.provenance(callee), ""
+	ref, _, _ := strings.Cut(f.provenance(callee), heldOriginTag)
+	receiver := ""
 	if callee.op == flowMember {
 		receiver = callee.kids[0].name
 	}
@@ -498,19 +661,26 @@ func (n *flowNode) endsInSeparator() bool {
 }
 
 // terminates reports whether control never continues past n.
-func (n *flowNode) terminates() bool {
+func (n *flowNode) terminates() bool { return n.ends(true) }
+
+// leaves reports whether control leaves the function at n. After a break or continue it goes on nearby.
+func (n *flowNode) leaves() bool { return n.ends(false) }
+
+func (n *flowNode) ends(jumps bool) bool {
 	if n == nil {
 		return false
 	}
 	switch n.op {
-	case flowReturn, flowExit:
+	case flowReturn:
 		return true
+	case flowExit:
+		return jumps || n.name == ""
 	case flowSeq, flowPass:
-		return len(n.kids) > 0 && n.kids[len(n.kids)-1].terminates()
+		return len(n.kids) > 0 && n.kids[len(n.kids)-1].ends(jumps)
 	case flowIf:
-		return n.kids[1].terminates() && n.kids[2].terminates()
+		return n.kids[1].ends(jumps) && n.kids[2].ends(jumps)
 	case flowTry:
-		return !slices.ContainsFunc(n.kids, func(k *flowNode) bool { return !k.terminates() })
+		return !slices.ContainsFunc(n.kids, func(k *flowNode) bool { return !k.ends(jumps) })
 	default:
 		return false
 	}
