@@ -272,8 +272,8 @@ func (f *flowFile) merge(j *originJoin) {
 }
 
 const (
-	heldOriginTag  = "\x00before-try/" // marks an agent SDK object that a try statement may have replaced
-	heldPartialTag = "\x00partial"     // marks a held object that is something unknown on another path
+	heldOriginTag  = "/\x00before-try/" // marks an agent SDK object that a try statement may have replaced
+	heldPartialTag = "\x00partial"      // marks a held object that is something unknown on another path
 )
 
 func isHeldOrigin(ref string) bool { return strings.Contains(ref, heldOriginTag) }
@@ -303,7 +303,7 @@ func joinOrigins(a, b string) string {
 		}
 		return b
 	case 1:
-		if a != b && (b == "" || isHeldOrigin(b)) {
+		if b == "" || strings.HasSuffix(b, heldPartialTag) {
 			return strings.TrimSuffix(a, heldPartialTag) + heldPartialTag
 		}
 	}

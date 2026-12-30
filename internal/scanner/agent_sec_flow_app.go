@@ -765,18 +765,20 @@ func (l *appFlowLowerer) try(n *gotreesitter.Node, line int) *flowNode {
 // finally lowers a clause that also runs when an exception struck before the try statement replaced an
 // agent SDK object. Code after the statement only sees what the clause or the completed try assigned.
 func (l *appFlowLowerer) finally(c *gotreesitter.Node, try originMark) *flowNode {
-	type replacement struct{ name, held string }
+	type replacement struct{ name, base string }
 	var replaced []replacement
-	after := map[string]string{} // held origin to the one the completed try left behind
+	after := map[string]string{} // held origin, without its partial tag, to the one the completed try left behind
 	for _, u := range l.changes(try.at) {
 		if end := l.origins[u.name]; originRank(u.origin) > originRank(end) {
 			// The tag tells the old object from an equal one the clause assigns.
-			r := replacement{u.name, u.origin + heldOriginTag + u.name}
-			replaced, after[r.held] = append(replaced, r), end
+			base := u.origin + heldOriginTag + u.name
+			replaced, after[base] = append(replaced, replacement{u.name, base}), end
+			held := base
+			if end == "" || strings.HasSuffix(end, heldPartialTag) {
+				held += heldPartialTag
+			}
+			l.setOrigin(u.name, held)
 		}
-	}
-	for _, r := range replaced {
-		l.setOrigin(r.name, r.held)
 	}
 	clause := l.fork()
 	out := l.seq(c)
@@ -794,8 +796,8 @@ func (l *appFlowLowerer) finally(c *gotreesitter.Node, try originMark) *flowNode
 		l.setOrigin(u.name, end)
 	}
 	for _, r := range replaced {
-		if l.origins[r.name] == r.held {
-			l.setOrigin(r.name, after[r.held])
+		if base, _ := strings.CutSuffix(l.origins[r.name], heldPartialTag); base == r.base {
+			l.setOrigin(r.name, after[r.base])
 		}
 	}
 	return out
