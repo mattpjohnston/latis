@@ -1063,13 +1063,15 @@ func replayReceiptChecks(
 	}
 
 	// Reproduce the receipt's recorded Quint check approval state independently
-	// of both r.Verdict and the caller's approveModelChanges flag, while
-	// EvaluateAcceptance and EvaluateScopeCompletenessWithApproval strictly
-	// enforce the caller's actual approveModelChanges flag.
+	// of both r.Verdict and the caller's approveModelChanges flag: unapproved
+	// Quint runs always record ModelChangedAssumption in Coverage.Unsupported
+	// for both OutcomeProven and OutcomeUnknown, while approved runs omit it.
 	replayApproveModelChanges := false
 	if receipt.HasModelChanges(r) {
-		for _, chk := range r.Checks {
-			if chk.Name == "quint-gate" && chk.Passed && chk.Outcome == model.OutcomeProven {
+		for _, ob := range r.Obligations {
+			if strings.HasPrefix(ob.ID, "quint.") &&
+				(ob.Outcome == model.OutcomeProven || ob.Outcome == model.OutcomeUnknown) &&
+				!slices.Contains(ob.Coverage.Unsupported, receipt.ModelChangedAssumption) {
 				replayApproveModelChanges = true
 				break
 			}

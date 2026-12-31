@@ -501,18 +501,233 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 	return strings.Join(parts, "::"), i, true
 }
 
-// scanRunDeclEnd advances past a module-level `run` declaration while tracking
-// expression-local expectations (`expectExpr`) and unbraced local binding depth
-// (`localDepth`) so local `val`/`def`/`pure val`/`pure def`/`nondet` inside `run`
-// are consumed while following module-level declarations are never swallowed.
+const maxQuintExprDepth = 256
+
+func isQuintInfixOp(tok qntToken) bool {
+	if tok.kind == tokPunct {
+		switch tok.text {
+		case "^", "*", "/", "%", "+", "-", ">", "<", ">=", "<=", "!=", "==", "=", "=>", "->":
+			return true
+		}
+		return false
+	}
+	if tok.kind == tokIdent {
+		switch tok.text {
+		case "and", "or", "iff", "implies", "in", "leadsTo":
+			return true
+		}
+	}
+	return false
+}
+
+func skipQuintPostfix(tokens []qntToken, idx int, callable bool) int {
+	for idx < len(tokens) {
+		t := tokens[idx]
+		if t.kind != tokPunct {
+			break
+		}
+		switch t.text {
+		case "'":
+			idx++
+			callable = false
+		case ".":
+			if idx+1 < len(tokens) && (tokens[idx+1].kind == tokIdent || tokens[idx+1].kind == tokNumber) {
+				callable = tokens[idx+1].kind == tokIdent
+				idx += 2
+			} else {
+				return idx
+			}
+		case "[":
+			endB, ok := findMatchingDelimiter(tokens, idx, "[", "]")
+			if !ok {
+				return idx
+			}
+			idx = endB + 1
+			callable = true
+		case "(":
+			if !callable {
+				return idx
+			}
+			endP, ok := findMatchingDelimiter(tokens, idx, "(", ")")
+			if !ok {
+				return idx
+			}
+			idx = endP + 1
+			callable = true
+		default:
+			return idx
+		}
+	}
+	return idx
+}
+
+func skipQuintPrimary(tokens []qntToken, idx, depth int) (int, bool) {
+	if idx >= len(tokens) || depth >= maxQuintExprDepth {
+		return idx, false
+	}
+	t := tokens[idx]
+
+	if t.kind == tokIdent {
+		switch t.text {
+		case "if":
+			k := idx + 1
+			if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "(" {
+				endP, ok := findMatchingDelimiter(tokens, k, "(", ")")
+				if !ok {
+					return k, false
+				}
+				k = endP + 1
+			}
+			k = skipQuintExpr(tokens, k, depth+1)
+			if k < len(tokens) && tokens[k].kind == tokIdent && tokens[k].text == "else" {
+				k = skipQuintExpr(tokens, k+1, depth+1)
+			}
+			return k, false
+		case "val", "def", "action", "temporal", "run", "nondet", "pure":
+			if t.text == "pure" {
+				if idx+1 >= len(tokens) || tokens[idx+1].kind != tokIdent ||
+					(tokens[idx+1].text != "val" && tokens[idx+1].text != "def") {
+					return idx + 1, true
+				}
+			}
+			k := idx + 1
+			if t.text == "pure" {
+				k++
+			}
+			eqIdx := -1
+			for d := 0; k < len(tokens); k++ {
+				tk := tokens[k]
+				if d == 0 {
+					if tk.kind == tokPunct && tk.text == "=" {
+						eqIdx = k
+						break
+					}
+					if tk.kind == tokPunct && (tk.text == "}" || tk.text == ";") {
+						break
+					}
+				}
+				if tk.kind == tokPunct {
+					switch tk.text {
+					case "{", "(", "[":
+						d++
+					case "}", ")", "]":
+						if d > 0 {
+							d--
+						}
+					}
+				}
+			}
+			if eqIdx < 0 {
+				return idx + 1, false
+			}
+			k = skipQuintExpr(tokens, eqIdx+1, depth+1)
+			if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == ";" {
+				k++
+			}
+			k = skipQuintExpr(tokens, k, depth+1)
+			return k, false
+		case "match":
+			k := skipQuintExpr(tokens, idx+1, depth+1)
+			if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "{" {
+				if endB, ok := findMatchingDelimiter(tokens, k, "{", "}"); ok {
+					k = endB + 1
+				}
+			}
+			return k, false
+		case "all", "any", "and", "or":
+			if idx+1 < len(tokens) && tokens[idx+1].kind == tokPunct && tokens[idx+1].text == "{" {
+				if endB, ok := findMatchingDelimiter(tokens, idx+1, "{", "}"); ok {
+					return endB + 1, false
+				}
+				return idx + 1, false
+			}
+			if t.text == "and" || t.text == "or" {
+				return idx, false
+			}
+		case "not":
+			if idx+1 < len(tokens) && !isModuleDeclBoundary(tokens, idx+1) {
+				next, callable := skipQuintPrimary(tokens, idx+1, depth+1)
+				if next > idx+1 {
+					return next, callable
+				}
+			}
+			return idx + 1, true
+		case "else", "module", "import", "export", "type", "const", "var", "invariant", "assume":
+			return idx, false
+		}
+		if isObservationDeclStart(tokens, idx) {
+			return idx, false
+		}
+		_, next, _ := consumeQualifiedIdent(tokens, idx)
+		return next, true
+	}
+
+	if t.kind == tokNumber || t.kind == tokString {
+		return idx + 1, false
+	}
+
+	if t.kind == tokPunct {
+		switch t.text {
+		case "-", "!":
+			next, callable := skipQuintPrimary(tokens, idx+1, depth+1)
+			if next <= idx+1 {
+				return idx + 1, false
+			}
+			return next, callable
+		case "(", "{", "[":
+			var closeCh string
+			switch t.text {
+			case "(":
+				closeCh = ")"
+			case "{":
+				closeCh = "}"
+			default:
+				closeCh = "]"
+			}
+			if endD, ok := findMatchingDelimiter(tokens, idx, t.text, closeCh); ok {
+				return endD + 1, t.text == "(" || t.text == "["
+			}
+			return idx + 1, false
+		}
+	}
+	return idx, false
+}
+
+// skipQuintExpr advances past a Quint expression (including LetIn local
+// operDef chains, if/else, match, all/any, postfix calls/accesses, and infix
+// chains) with a strict recursion bound and monotonic progress.
+func skipQuintExpr(tokens []qntToken, idx, depth int) int {
+	if idx >= len(tokens) || depth >= maxQuintExprDepth {
+		return idx
+	}
+	next, callable := skipQuintPrimary(tokens, idx, depth)
+	if next <= idx {
+		return idx
+	}
+	idx = skipQuintPostfix(tokens, next, callable)
+	for idx < len(tokens) && isQuintInfixOp(tokens[idx]) {
+		opIdx := idx
+		idx++
+		pNext, pCallable := skipQuintPrimary(tokens, idx, depth+1)
+		if pNext <= idx {
+			return opIdx + 1
+		}
+		idx = skipQuintPostfix(tokens, pNext, pCallable)
+	}
+	return idx
+}
+
+// scanRunDeclEnd advances past a module-level `run` declaration header, its
+// body expression via skipQuintExpr, and one optional trailing `;`.
 func scanRunDeclEnd(tokens []qntToken, runIdx int) int {
 	j := runIdx + 1
-	// Skip header up through '=' at depth 0.
+	foundEq := false
 	for brDepth := 0; j < len(tokens); j++ {
 		t := tokens[j]
 		if brDepth == 0 {
 			if t.kind == tokPunct && t.text == "=" {
 				j++
+				foundEq = true
 				break
 			}
 			if (t.kind == tokPunct && (t.text == "}" || t.text == ";")) || isModuleDeclBoundary(tokens, j) {
@@ -527,93 +742,11 @@ func scanRunDeclEnd(tokens []qntToken, runIdx int) int {
 			}
 		}
 	}
-
-	brDepth := 0
-	expectExpr := true
-	localDepth := 0
-	for j < len(tokens) {
-		t := tokens[j]
-		if brDepth == 0 {
-			if t.kind == tokPunct && t.text == "}" {
-				return j
-			}
-			if t.kind == tokPunct && t.text == ";" {
-				if localDepth > 0 {
-					localDepth--
-					expectExpr = true
-					j++
-					continue
-				}
-				return j + 1
-			}
-			isLocalKw := t.kind == tokIdent && (t.text == "val" || t.text == "def" || t.text == "nondet" ||
-				(t.text == "pure" && j+1 < len(tokens) && tokens[j+1].kind == tokIdent &&
-					(tokens[j+1].text == "val" || tokens[j+1].text == "def")))
-			if isLocalKw {
-				if !expectExpr {
-					return j
-				}
-				k := j + 1
-				if t.text == "pure" {
-					k++
-				}
-				eqIdx := -1
-				for d := 0; k < len(tokens); k++ {
-					tk := tokens[k]
-					if d == 0 {
-						if tk.kind == tokPunct && tk.text == "=" {
-							eqIdx = k
-							break
-						}
-						if (tk.kind == tokPunct && (tk.text == "}" || tk.text == ";")) || isModuleDeclBoundary(tokens, k) {
-							break
-						}
-					}
-					if tk.kind == tokPunct {
-						if tk.text == "{" || tk.text == "(" || tk.text == "[" {
-							d++
-						} else if (tk.text == "}" || tk.text == ")" || tk.text == "]") && d > 0 {
-							d--
-						}
-					}
-				}
-				if eqIdx < 0 {
-					return j
-				}
-				localDepth++
-				expectExpr = true
-				j = eqIdx + 1
-				continue
-			}
-			if isModuleDeclBoundary(tokens, j) {
-				return j
-			}
-		}
-
-		if t.kind == tokPunct {
-			switch t.text {
-			case "{", "(", "[":
-				brDepth++
-			case "}", ")", "]":
-				if brDepth > 0 {
-					brDepth--
-					if brDepth == 0 {
-						expectExpr = false
-					}
-				}
-			default:
-				if brDepth == 0 {
-					if t.text == "'" {
-						expectExpr = false
-					} else {
-						expectExpr = true
-					}
-				}
-			}
-		} else if brDepth == 0 {
-			expectExpr = t.kind == tokIdent && (t.text == "else" || t.text == "and" || t.text == "or" ||
-				t.text == "iff" || t.text == "implies" || t.text == "not" || t.text == "in" || t.text == "if")
-		}
+	if !foundEq {
+		return j
+	}
+	j = skipQuintExpr(tokens, j, 0)
+	if j < len(tokens) && tokens[j].kind == tokPunct && tokens[j].text == ";" {
 		j++
 	}
 	return j

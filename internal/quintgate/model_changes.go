@@ -64,7 +64,27 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 		}
 	}
 
-	var queue []string
+	expandFiles := func(seeds ...string) []string {
+		seenF := make(map[string]bool, len(seeds))
+		files := make([]string, 0, len(seeds))
+		for _, s := range seeds {
+			if s != "" && !seenF[s] {
+				seenF[s] = true
+				files = append(files, s)
+			}
+		}
+		for fi := 0; fi < len(files); fi++ {
+			for _, next := range fileDeps[files[fi]] {
+				if !seenF[next] {
+					seenF[next] = true
+					files = append(files, next)
+				}
+			}
+		}
+		return files
+	}
+
+	var queue, rootFiles []string
 	enqueued := make(map[string]bool)
 	enqueue := func(mks ...string) {
 		for _, mk := range mks {
@@ -82,12 +102,14 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 		}
 		if sel {
 			enqueue(d.File + "\x00" + d.Module)
+			rootFiles = appendUniqueStrings(rootFiles, []string{d.File})
 		}
 	}
 	if len(queue) == 0 {
 		for i := range proj.decls {
 			if d := &proj.decls[i]; d.Name == "init" || d.Name == "step" {
 				enqueue(d.File + "\x00" + d.Module)
+				rootFiles = appendUniqueStrings(rootFiles, []string{d.File})
 			}
 		}
 	}
@@ -106,6 +128,7 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 				enqueue(curFile + "\x00")
 			}
 		}
+		loadedFiles := expandFiles(append([]string{curFile}, rootFiles...)...)
 		aliases := make(map[string][]string)
 		for _, entry := range idx["i\x00"+cur] {
 			rawIdxStr, rest, _ := strings.Cut(entry, "\x00")
@@ -116,35 +139,25 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 				continue
 			}
 			first, _, hasQual := strings.Cut(src, "::")
+			names := []string{src}
+			if hasQual {
+				names = append(names, first)
+			}
 			var targets []string
 			if fromPath != "" {
 				if tf, err := resolveSnapshotImportPath(curFile, fromPath, present); err == nil {
-					seenF := map[string]bool{tf: true}
-					files := []string{tf}
-					for fi := 0; fi < len(files); fi++ {
-						for _, next := range fileDeps[files[fi]] {
-							if !seenF[next] {
-								seenF[next] = true
-								files = append(files, next)
-							}
-						}
-					}
-					for _, ff := range files {
-						if exists[ff+"\x00"+src] {
-							targets = appendUniqueStrings(targets, []string{ff + "\x00" + src})
-							if ff == tf {
-								break
-							}
-						}
-					}
-					if len(targets) == 0 && hasQual {
+					files := expandFiles(tf)
+					for _, name := range names {
 						for _, ff := range files {
-							if exists[ff+"\x00"+first] {
-								targets = appendUniqueStrings(targets, []string{ff + "\x00" + first})
+							if exists[ff+"\x00"+name] {
+								targets = appendUniqueStrings(targets, []string{ff + "\x00" + name})
 								if ff == tf {
 									break
 								}
 							}
+						}
+						if len(targets) > 0 {
+							break
 						}
 					}
 					if len(targets) == 0 {
@@ -154,32 +167,30 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 					}
 				}
 			} else {
-				// Prefer explicit aliases, then exact same-file/project module names,
-				// falling back to prefix segment only when exact resolution finds nothing.
-				targets = appendUniqueStrings(targets, aliases[src])
-				if len(targets) == 0 {
-					if exists[curFile+"\x00"+src] {
-						targets = append(targets, curFile+"\x00"+src)
-					}
-					if owner != "" && exists[cur+"."+src] {
-						targets = appendUniqueStrings(targets, []string{cur + "." + src})
-					}
-				}
-				if len(targets) == 0 {
-					targets = appendUniqueStrings(targets, idx["n\x00"+src])
-				}
-				if len(targets) == 0 && hasQual {
-					targets = appendUniqueStrings(targets, aliases[first])
+				// Prefer explicit aliases, then same-file modules, then modules in the
+				// loaded file-loader closure, before falling back to project-wide names.
+				for _, name := range names {
+					targets = appendUniqueStrings(targets, aliases[name])
 					if len(targets) == 0 {
-						if exists[curFile+"\x00"+first] {
-							targets = append(targets, curFile+"\x00"+first)
+						if exists[curFile+"\x00"+name] {
+							targets = append(targets, curFile+"\x00"+name)
 						}
-						if owner != "" && exists[cur+"."+first] {
-							targets = appendUniqueStrings(targets, []string{cur + "." + first})
+						if owner != "" && exists[cur+"."+name] {
+							targets = appendUniqueStrings(targets, []string{cur + "." + name})
 						}
 					}
 					if len(targets) == 0 {
-						targets = appendUniqueStrings(targets, idx["n\x00"+first])
+						for _, ff := range loadedFiles {
+							if exists[ff+"\x00"+name] {
+								targets = appendUniqueStrings(targets, []string{ff + "\x00" + name})
+							}
+						}
+					}
+					if len(targets) == 0 {
+						targets = appendUniqueStrings(targets, idx["n\x00"+name])
+					}
+					if len(targets) > 0 {
+						break
 					}
 				}
 				if len(targets) == 0 {

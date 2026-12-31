@@ -2311,4 +2311,45 @@ func TestProofMixedLRATQuintReplayWithoutAndWithApproval(t *testing.T) {
 	if verFailedLRAT.Replay != receipt.ReplayMatched || verFailedLRAT.ChangeAccepted {
 		t.Fatalf("expected ReplayMatched and ChangeAccepted=false for failed LRAT + approved Quint receipt, got %+v", verFailedLRAT)
 	}
+
+	// 7. Approved model edit recorded as unknown/checker_unavailable replays as ReplayMatched
+	// when replayed with the same unavailable checker and --approve-model-changes.
+	lookMissingQuint := func(name string) (string, error) {
+		if name == "quint" {
+			return "", exec.ErrNotFound
+		}
+		return exec.LookPath(name)
+	}
+	unavailRcptPath := filepath.Join(t.TempDir(), "approved-unavailable.receipt.json")
+	unavailRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:            dir,
+		Policy:              pol,
+		BaseRef:             "main",
+		HeadRef:             "model-edit",
+		ReceiptPath:         unavailRcptPath,
+		QuintDir:            "specs",
+		QuintInvariants:     []string{"safetyInv"},
+		ApproveModelChanges: true,
+		LookPath:            lookMissingQuint,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep approved unavailable quint: %v", err)
+	}
+	if unavailRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required for checker_unavailable receipt, got %q", unavailRep.Verdict)
+	}
+	verUnavail, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         unavailRcptPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           true,
+		ApproveModelChanges: true,
+		LookPath:            lookMissingQuint,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt approved unavailable quint: %v", err)
+	}
+	if verUnavail.Replay != receipt.ReplayMatched || verUnavail.ChangeAccepted {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=false for approved checker_unavailable receipt replay, got %+v", verUnavail)
+	}
 }

@@ -987,6 +987,123 @@ module A {
 		if !hasModelChange(resD.ModelChanges, "modified", "Main.helper") {
 			t.Fatalf("(d) expected modified Main.helper after semicolon-terminated run, got %+v", resD.ModelChanges)
 		}
+
+		// (e) Semicolon-less `val k = 1\n  init.then(...).expect(n > 0);` followed by `val helper = 2;`
+		// and `val firstInv = n >= 0;` -> `true;`.
+		baseE := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + helper
+  val safetyInv = n >= -1
+  run smokeTest = val k = 1
+    init.then(n' = n + k).expect(n > 0);
+  val helper = 2;
+  val firstInv = n >= 0;
+}
+`
+		headEHelper := strings.Replace(baseE, "val helper = 2;", "val helper = 1;", 1)
+		resEHelper := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseE},
+			map[string]string{"specs/Main.qnt": headEHelper},
+			[]string{"Main.safetyInv", "Main.firstInv"},
+			"",
+		)
+		if !hasModelChange(resEHelper.ModelChanges, "modified", "Main.helper") {
+			t.Fatalf("(e) expected modified Main.helper after semicolon-less LetIn run, got %+v", resEHelper.ModelChanges)
+		}
+		headEInv := strings.Replace(baseE, "val firstInv = n >= 0;", "val firstInv = true;", 1)
+		resEInv := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseE},
+			map[string]string{"specs/Main.qnt": headEInv},
+			[]string{"Main.safetyInv", "Main.firstInv"},
+			"",
+		)
+		if resEInv.Outcome != model.OutcomeDisproven || resEInv.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("(e) expected disproven/spec_weakened when firstInv weakened after semicolon-less LetIn run, got %+v", resEInv)
+		}
+
+		// (f) `if (true) val k = 1; init.then(n' = n + k) else init.then(step)` inside run.
+		baseF := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  run smokeTest = if (true) val k = 1; init.then(n' = n + k) else init.then(step)
+  val safetyInv = n >= 0
+}
+`
+		headF := strings.Replace(baseF, "val k = 1;", "val k = 9;", 1)
+		resF := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseF},
+			map[string]string{"specs/Main.qnt": headF},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if len(resF.ModelChanges) != 0 {
+			t.Fatalf("(f) expected zero model_changes when editing local val inside run if-branch, got %+v", resF.ModelChanges)
+		}
+
+		// (g) Local `val localInv = true` inside `if` and local `action` inside `run` emit zero model_changes and zero spec_weakened.
+		baseG := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  run smokeIfInv = if (true) val localInv = true; init.then(step) else init.then(step)
+  run smokeLocalAction = action bump = n' = n + 1; init.then(bump)
+  val safetyInv = n >= 0
+}
+`
+		headG := strings.Replace(baseG, "n' = n + 1;", "n' = n + 2;", 1)
+		resG := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseG},
+			map[string]string{"specs/Main.qnt": headG},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if resG.Outcome != model.OutcomeProven || len(resG.DriftViolations) != 0 || len(resG.VacuityViolations) != 0 || len(resG.ModelChanges) != 0 {
+			t.Fatalf("(g) expected clean PROVEN with zero drift/vacuity/model_changes for localInv and local action in run, got %+v", resG)
+		}
+	})
+
+	t.Run("sourceless_import_resolved_via_sibling_loader_file_closure", func(t *testing.T) {
+		t.Parallel()
+		libSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 2
+}
+`
+		otherSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 1
+}
+`
+		mainBase := `module Load {
+  import B from "./lib"
+}
+module Main {
+  import A.*
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+  val safetyInv = n >= 0
+}
+`
+		mainHead := strings.Replace(mainBase, `import B from "./lib"`, `import B from "./other"`, 1)
+		res := runModelChangeCase(t,
+			map[string]string{"specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Main.qnt": mainBase},
+			map[string]string{"specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Main.qnt": mainHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected modified Main directive when sibling Load switches ./lib -> ./other, got %+v", res.ModelChanges)
+		}
+		if !strings.Contains(res.ModelChanges[0].BaseSummary, "lib.qnt:A") || !strings.Contains(res.ModelChanges[0].HeadSummary, "other.qnt:A") {
+			t.Fatalf("expected resolved targets lib.qnt:A -> other.qnt:A in Main directive, got %+v", res.ModelChanges[0])
+		}
 	})
 
 	t.Run("exact_qualified_name_and_explicit_alias_shadowing_precision", func(t *testing.T) {
