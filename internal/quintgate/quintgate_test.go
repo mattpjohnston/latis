@@ -14,6 +14,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/quintgate"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func mustGit(t *testing.T, dir string, args ...string) {
@@ -397,6 +398,11 @@ func TestVerifyProjectGitAntiDriftPriority(t *testing.T) {
 			if res.Obligation.Evidence.Kind != model.EvidenceSolverResult {
 				t.Fatalf("unexpected evidence kind: %+v", res.Obligation)
 			}
+			wantTriage := "solver_unknown"
+			if tc.wantReason == model.ReasonSpecWeakened {
+				wantTriage = "spec_weakened"
+			}
+			testutil.CheckRepair(t, res, wantTriage, "proof quint "+model.ShellArg(filepath.Join(repo, "specs")), "--repo "+model.ShellArg(repo), "--base "+baseSHA, "--head "+headSHA, "--no-exec")
 		})
 	}
 }
@@ -445,6 +451,14 @@ func TestVerifyProjectVacuityAndMissingInvariantGuards(t *testing.T) {
 			}
 			if tc.wantCE && (res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator) {
 				t.Fatalf("expected reproducible counterexample, got %+v", res.Counterexample)
+			}
+			wantTriage := "solver_unknown"
+			if len(res.VacuityViolations) > 0 {
+				wantTriage = "reachable_violation"
+			}
+			testutil.CheckRepair(t, res, wantTriage, "proof quint "+model.ShellArg(dir), "--no-exec")
+			if tc.wantReason == model.ReasonIncompleteInputs && !strings.Contains(res.Fix, "input, cancellation, or checker condition") {
+				t.Errorf("%s: expected incomplete_inputs advice, got %q", tc.name, res.Fix)
 			}
 		})
 	}
@@ -529,6 +543,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if missing.Outcome != model.OutcomeUnknown || missing.ReasonCode != model.ReasonCheckerUnavailable || missing.Obligation.Method != model.MethodWorkingDirCommand {
 		t.Fatalf("expected environmental checker_unavailable, got %+v", missing)
 	}
+	testutil.CheckRepair(t, missing, "solver_unknown", "proof quint "+model.ShellArg(dir))
 
 	// Default property selection passes --main and explicit --invariant / --temporal inside isolated snapshot.
 	var calls [][]string
@@ -545,6 +560,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if defaultRun.Outcome != model.OutcomeProven || defaultRun.Obligation.Method != model.MethodWorkingDirCommand {
 		t.Fatalf("expected proven environmental run, got %+v", defaultRun)
 	}
+	testutil.CheckRepair(t, defaultRun, "")
 	if seenWorkDir == "" || seenWorkDir == dir {
 		t.Fatalf("expected isolated temp snapshot dir != %q, got %q", dir, seenWorkDir)
 	}
@@ -602,6 +618,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if bounded.Outcome != model.OutcomeProven || bounded.Obligation.Evidence.Kind != model.EvidenceSolverResult || !bounded.Obligation.Coverage.CompleteForScope {
 		t.Fatalf("unexpected bounded result: %+v", bounded)
 	}
+	testutil.CheckRepair(t, bounded, "")
 	if !slices.Contains(bounded.Obligation.Assumptions, "mode:bounded_model_check") ||
 		!slices.Contains(bounded.Obligation.Assumptions, "bounded_not_unbounded_proof") ||
 		!slices.Contains(bounded.Obligation.Assumptions, "max_steps:12") {
@@ -629,6 +646,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if inductive.Outcome != model.OutcomeProven || inductive.VerificationMode != "inductive" {
 		t.Fatalf("expected proven inductive result, got %+v", inductive)
 	}
+	testutil.CheckRepair(t, inductive, "")
 	if len(calls) != 2 {
 		t.Fatalf("unexpected inductive calls: %v", calls)
 	}
@@ -652,6 +670,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if viol.Outcome != model.OutcomeDisproven || viol.ReasonCode != model.ReasonCounterexampleFound || viol.Counterexample == nil || !viol.Counterexample.ReproducibleInEvaluator {
 		t.Fatalf("expected reproducible disproven trace, got %+v", viol)
 	}
+	testutil.CheckRepair(t, viol, "reachable_violation", "proof quint "+model.ShellArg(dir), "--invariants safetyInv")
 
 	// Violation WITHOUT parsed state trace sets ReproducibleInEvaluator=false.
 	violNoTrace := quintgate.VerifyProject(t.Context(), quintgate.Options{
@@ -684,6 +703,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if deadlock.Outcome != model.OutcomeDisproven || deadlock.Counterexample == nil || deadlock.Counterexample.HeadResult != "deadlock reached" {
 		t.Fatalf("expected deadlock counterexample, got %+v", deadlock)
 	}
+	testutil.CheckRepair(t, deadlock, "reachable_violation", "proof quint "+model.ShellArg(dir), "--invariants safetyInv")
 
 	// Timeout/inconclusive markers fail closed EVEN on exit 0.
 	exit0Timeout := quintgate.VerifyProject(t.Context(), quintgate.Options{
@@ -700,6 +720,7 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if exit0Timeout.Outcome != model.OutcomeUnknown || exit0Timeout.ReasonCode != model.ReasonSolverBudgetExhausted {
 		t.Fatalf("expected exit-0 timeout to report solver_budget_exhausted, got %+v", exit0Timeout)
 	}
+	testutil.CheckRepair(t, exit0Timeout, "solver_unknown", "proof quint "+model.ShellArg(dir), "--invariants safetyInv")
 
 	exit0Unknown := quintgate.VerifyProject(t.Context(), quintgate.Options{
 		ProjectDir: dir,
@@ -869,5 +890,126 @@ func TestRenderTextSanitizesAndFormatsSummary(t *testing.T) {
 	}
 	if !strings.Contains(out, "Quint Gate: DISPROVEN") || !strings.Contains(out, "Spec.safetyInv") {
 		t.Fatalf("unexpected RenderText output:\n%s", out)
+	}
+}
+
+func TestVerifyProjectRepairHintsInductiveQuotingAndRenderText(t *testing.T) {
+	t.Parallel()
+
+	spec := "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  val indInv = count >= 0\n  action init = count' = 0\n  action step = count' = count + 1\n}\n"
+
+	// Standalone path containing shell metacharacters $(id) is POSIX-quoted verbatim.
+	quotedDir := filepath.Join(t.TempDir(), "specs;$(id)")
+	writeFile(t, quotedDir, "Spec.qnt", spec)
+
+	// Inductive invariant counterexample MUST emit solver_unknown (never inductive_strengthening_needed
+	// or "strengthen the invariant") and advise running a bounded check from init.
+	indFail := quintgate.VerifyProject(t.Context(), quintgate.Options{
+		ProjectDir:         quotedDir,
+		InductiveInvariant: "indInv",
+		MaxSteps:           7,
+		ObligationID:       "quint.inductive.check",
+		LookPath:           func(string) (string, error) { return "/fake/quint", nil },
+		ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+			if args[0] == "verify" {
+				return "[violation] Found an issue\nState 0: count = -1\nState 1: count = -2", errors.New("exit status 1")
+			}
+			return "typecheck ok", nil
+		},
+	})
+	if indFail.Outcome != model.OutcomeDisproven || indFail.ReasonCode != model.ReasonCounterexampleFound {
+		t.Fatalf("expected disproven/counterexample_found on inductive failure, got %+v", indFail)
+	}
+	testutil.CheckRepair(t, indFail, "solver_unknown",
+		"proof quint "+model.ShellArg(quotedDir),
+		"--max-steps 7",
+		"--inductive-invariant indInv",
+		"--obligation-id quint.inductive.check",
+	)
+	if !strings.Contains(indFail.Verify, "'"+quotedDir+"'") {
+		t.Fatalf("expected POSIX single-quoted $(id) path in Verify, got %q", indFail.Verify)
+	}
+	if !strings.Contains(indFail.Fix, "--invariants indInv in place of --inductive-invariant indInv") {
+		t.Fatalf("expected inductive failure Fix to name exact flag swap, got %q", indFail.Fix)
+	}
+	rendered := quintgate.RenderText(indFail)
+	for _, want := range []string{"  Triage: solver_unknown\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof quint "} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("RenderText missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// In inductive+bounded mode, passing the inductive check and failing the bounded invariant
+	// MUST classify as reachable_violation.
+	indPassBoundedFail := quintgate.VerifyProject(t.Context(), quintgate.Options{
+		ProjectDir:         quotedDir,
+		Invariants:         []string{"safetyInv"},
+		InductiveInvariant: "indInv",
+		LookPath:           func(string) (string, error) { return "/fake/quint", nil },
+		ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+			if args[0] == "verify" {
+				if slices.Contains(args, "--inductive-invariant=indInv") {
+					return "inductive invariant holds", nil
+				}
+				return "[violation] Found an issue\nState 0: count = 0\nState 1: count = -1", errors.New("exit status 1")
+			}
+			return "typecheck ok", nil
+		},
+	})
+	if indPassBoundedFail.Outcome != model.OutcomeDisproven || indPassBoundedFail.ReasonCode != model.ReasonCounterexampleFound {
+		t.Fatalf("expected disproven/counterexample_found on bounded failure, got %+v", indPassBoundedFail)
+	}
+	testutil.CheckRepair(t, indPassBoundedFail, "reachable_violation",
+		"proof quint "+model.ShellArg(quotedDir),
+		"--invariants safetyInv",
+		"--inductive-invariant indInv",
+	)
+
+	// NoExec with $(id) path preserves --no-exec and quotes path safely.
+	noExecQuoted := quintgate.VerifyProject(t.Context(), quintgate.Options{
+		ProjectDir: quotedDir,
+		Invariants: []string{"safetyInv"},
+		NoExec:     true,
+	})
+	testutil.CheckRepair(t, noExecQuoted, "solver_unknown",
+		"proof quint "+model.ShellArg(quotedDir),
+		"--invariants safetyInv",
+		"--no-exec",
+	)
+
+	// Clean proven result emits no repair lines in RenderText and omits all 4 JSON keys.
+	clean := quintgate.VerifyProject(t.Context(), quintgate.Options{
+		ProjectDir: quotedDir,
+		Invariants: []string{"safetyInv"},
+		LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+		ExecCmd: func(_ context.Context, _, _ string, _ ...string) (string, error) {
+			return "[ok] No violation found", nil
+		},
+	})
+	testutil.CheckRepair(t, clean, "")
+	cleanText := quintgate.RenderText(clean)
+	for _, unwanted := range []string{"  Triage:", "  Fix:", "  Breaks:", "  Verify:"} {
+		if strings.Contains(cleanText, unwanted) {
+			t.Errorf("clean RenderText should omit %q:\n%s", unwanted, cleanText)
+		}
+	}
+
+	// Canceled context produces incomplete_inputs advice rather than blaming syntax.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceledRes := quintgate.VerifyProject(canceledCtx, quintgate.Options{
+		ProjectDir: quotedDir,
+		Invariants: []string{"safetyInv"},
+		LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+		ExecCmd: func(ctx context.Context, _, _ string, _ ...string) (string, error) {
+			return "", ctx.Err()
+		},
+	})
+	if canceledRes.Outcome != model.OutcomeError || canceledRes.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected error/incomplete_inputs on canceled context, got %+v", canceledRes)
+	}
+	testutil.CheckRepair(t, canceledRes, "solver_unknown", "proof quint "+model.ShellArg(quotedDir), "--invariants safetyInv")
+	if !strings.Contains(canceledRes.Fix, "input, cancellation, or checker condition") {
+		t.Errorf("expected incomplete_inputs advice on cancellation, got %q", canceledRes.Fix)
 	}
 }

@@ -132,6 +132,7 @@ type Options struct {
 
 // Result captures the full Quint gate evaluation, violations, counterexample, and obligation entry.
 type Result struct {
+	model.RepairHints
 	Schema              string                  `json:"schema"`
 	Outcome             model.CheckOutcome      `json:"outcome"`
 	ReasonCode          model.ReasonCode        `json:"reason_code,omitempty"`
@@ -280,5 +281,6 @@ func RenderText(res Result) string {
 		}
 	}
 
+	res.WriteRepairText(&b)
 	return b.String()
 }

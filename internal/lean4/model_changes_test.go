@@ -15,6 +15,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/gitutil"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func buildLoadedProjectFromMap(t *testing.T, files map[string]string, order []string) loadedProject {
@@ -653,8 +654,23 @@ func TestVerifyProjectGitModelChangesStandaloneBehavior(t *testing.T) {
 	if !strings.Contains(res.Summary, "model change") {
 		t.Fatalf("expected summary to mention model change, got %q", res.Summary)
 	}
-	if rendered := RenderText(res); !strings.Contains(rendered, "WARNING: Model changed since base") {
+	rendered := RenderText(res)
+	if !strings.Contains(rendered, "WARNING: Model changed since base") {
 		t.Fatalf("expected warning banner in RenderText:\n%s", rendered)
+	}
+	testutil.CheckRepair(t, res, "model_changed",
+		"proof lean "+model.ShellArg(filepath.Join(repo, "formal")),
+		"--repo "+model.ShellArg(repo),
+		"--base "+baseSHA,
+		"--head "+weakSHA,
+	)
+	if !strings.Contains(res.Fix, "verify-step --approve-model-changes") {
+		t.Fatalf("expected model_changed Fix to mention verify-step --approve-model-changes, got %q", res.Fix)
+	}
+	for _, want := range []string{"  Triage: model_changed\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof lean "} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("RenderText missing %q:\n%s", want, rendered)
+		}
 	}
 
 	// NoExec mode still populates ModelChanges and ModelChangedAssumption for passive replay.
@@ -671,6 +687,11 @@ func TestVerifyProjectGitModelChangesStandaloneBehavior(t *testing.T) {
 	if len(noExecRes.ModelChanges) != 1 || !slices.Contains(noExecRes.Obligation.Assumptions, receipt.ModelChangedAssumption) {
 		t.Fatalf("expected model_changes and assumption in NoExec result, got mc=%+v assumptions=%v", noExecRes.ModelChanges, noExecRes.Obligation.Assumptions)
 	}
+	testutil.CheckRepair(t, noExecRes, "solver_unknown",
+		"proof lean "+model.ShellArg(filepath.Join(repo, "formal")),
+		"--repo "+model.ShellArg(repo),
+		"--no-exec",
+	)
 
 	// Proof-body-only edit produces zero model_changes and no ModelChangedAssumption.
 	cleanRes := VerifyProject(t.Context(), Options{
@@ -683,6 +704,13 @@ func TestVerifyProjectGitModelChangesStandaloneBehavior(t *testing.T) {
 	})
 	if cleanRes.Outcome != model.OutcomeProven || len(cleanRes.ModelChanges) != 0 || slices.Contains(cleanRes.Obligation.Assumptions, receipt.ModelChangedAssumption) {
 		t.Fatalf("expected clean proven result without model_changes, got %+v", cleanRes)
+	}
+	testutil.CheckRepair(t, cleanRes, "")
+	cleanText := RenderText(cleanRes)
+	for _, unwanted := range []string{"  Triage:", "  Fix:", "  Breaks:", "  Verify:"} {
+		if strings.Contains(cleanText, unwanted) {
+			t.Errorf("clean RenderText should omit %q:\n%s", unwanted, cleanText)
+		}
 	}
 }
 
