@@ -3409,3 +3409,123 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 		t.Fatalf("expected regenerate hint for passed/proven obligation with complete_for_scope=false, got:\n%s", incompleteScopeText)
 	}
 }
+
+func TestEvaluateAcceptanceLean4ModelChangesGating(t *testing.T) {
+	t.Parallel()
+
+	sampleLeanMC := json.RawMessage(`[{"base_digest":"sha256:1111","base_file":"Demo.lean","base_summary":"def IsSafe ( n : Nat ) : Prop := n < 10","decl_kind":"def","detail":"IsSafe (Demo.lean): modified","head_digest":"sha256:2222","head_file":"Demo.lean","head_summary":"def IsSafe ( n : Nat ) : Prop := True","kind":"modified","qualified_name":"IsSafe"}]`)
+
+	makeLeanReceipt := func(t *testing.T, obID string, mc json.RawMessage, obAssumptions []string) receipt.AcceptanceInput {
+		t.Helper()
+		in := makePassingAcceptanceInput(t)
+		in.TrustedProducer = receipt.ProducerVerified
+		in.Receipt.ProofConfig = &receipt.ProofConfig{LeanDir: "formal"}
+		in.Receipt.ModelChanges = mc
+		in.Receipt.Obligations = []receipt.ObligationEntry{{
+			ID:              obID,
+			ProvenanceClass: model.ProvenanceIndependentlyVerified,
+			Method:          model.MethodWorkingDirCommand,
+			Outcome:         model.OutcomeProven,
+			Scope:           "lean4-project/v1",
+			Engine:          receipt.ObligationEngine{Name: "lean4", Version: "leanprover/lean4:v4.14.0"},
+			Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+			Assumptions:     obAssumptions,
+			Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:abcd"},
+		}}
+		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+			t.Fatalf("NormalizeAndSeal: %v", err)
+		}
+		if st, reasons := receipt.VerifyIntegrity(in.Receipt); st != receipt.IntegrityValid {
+			t.Fatalf("VerifyIntegrity failed: %v", reasons)
+		}
+		return in
+	}
+
+	for _, obID := range []string{"lean4.lake_build", "lean4.theorem_signature.anti_drift"} {
+		t.Run(obID, func(t *testing.T) {
+			t.Parallel()
+			manifest := &receipt.RequiredManifest{
+				Schema:              receipt.ManifestSchemaVersion,
+				RequiredObligations: []string{obID},
+			}
+
+			// 1. Clean Lean receipt without model_changes or assumption passes without approval.
+			clean := makeLeanReceipt(t, obID, nil, []string{"lean-axioms:propext"})
+			if st, reasons := receipt.EvaluateScopeCompleteness(clean.Receipt, manifest); st != receipt.ScopeComplete {
+				t.Fatalf("expected clean Lean scope complete, got (%q, %v)", st, reasons)
+			}
+			if got := receipt.EvaluateAcceptance(clean); !got.ChangeAccepted {
+				t.Fatalf("expected clean Lean receipt accepted, got %+v", got)
+			}
+
+			// 2. Receipt carrying model_changes[] + assumption fails closed and downgrades obligation outcome.
+			withMC := makeLeanReceipt(t, obID, sampleLeanMC, []string{"lean-axioms:propext", receipt.ModelChangedAssumption})
+			if st, _ := receipt.EvaluateScopeCompleteness(withMC.Receipt, manifest); st != receipt.ScopeManifestUnmet {
+				t.Fatalf("expected ScopeManifestUnmet for unapproved Lean model_changes, got %q", st)
+			}
+			if st, reasons := receipt.EvaluateScopeCompletenessWithApproval(withMC.Receipt, manifest, true); st != receipt.ScopeComplete {
+				t.Fatalf("expected ScopeComplete with approval, got (%q, %v)", st, reasons)
+			}
+			rejected := receipt.EvaluateAcceptance(withMC)
+			if rejected.ChangeAccepted || rejected.ScopeCompleteness == receipt.ScopeComplete ||
+				len(rejected.Obligations) != 1 || rejected.Obligations[0].Outcome != model.OutcomeUnknown ||
+				rejected.Receipt.Obligations[0].Outcome != model.OutcomeProven {
+				t.Fatalf("expected unapproved Lean receipt rejected with unknown effective outcome, got %+v", rejected)
+			}
+			withMC.ApproveModelChanges = true
+			accepted := receipt.EvaluateAcceptance(withMC)
+			if !accepted.ChangeAccepted || accepted.ScopeCompleteness != receipt.ScopeComplete ||
+				len(accepted.Obligations) != 1 || accepted.Obligations[0].Outcome != model.OutcomeProven {
+				t.Fatalf("expected approved Lean receipt accepted with proven outcome, got %+v", accepted)
+			}
+
+			// 3. Assumption-only model_changed_since_base fails closed without approval and passes with approval.
+			assumpOnly := makeLeanReceipt(t, obID, nil, []string{"lean-axioms:propext", receipt.ModelChangedAssumption})
+			if got := receipt.EvaluateAcceptance(assumpOnly); got.ChangeAccepted || len(got.Obligations) != 1 || got.Obligations[0].Outcome != model.OutcomeUnknown {
+				t.Fatalf("expected assumption-only Lean receipt rejected with unknown outcome, got %+v", got)
+			}
+			assumpOnly.ApproveModelChanges = true
+			if got := receipt.EvaluateAcceptance(assumpOnly); !got.ChangeAccepted || got.Obligations[0].Outcome != model.OutcomeProven {
+				t.Fatalf("expected assumption-only Lean receipt accepted with approval, got %+v", got)
+			}
+
+			// 4. model_changes[] without the obligation assumption also fails closed and downgrades lean4.* obligation.
+			mcOnly := makeLeanReceipt(t, obID, sampleLeanMC, []string{"lean-axioms:propext"})
+			if got := receipt.EvaluateAcceptance(mcOnly); got.ChangeAccepted || len(got.Obligations) != 1 || got.Obligations[0].Outcome != model.OutcomeUnknown {
+				t.Fatalf("expected model_changes-only Lean receipt rejected with unknown outcome, got %+v", got)
+			}
+		})
+	}
+
+	// Mixed receipt (sat.lrat.unsat + lean4.lake_build) downgrades ONLY lean4.lake_build to unknown.
+	mixed := makeLeanReceipt(t, "lean4.lake_build", sampleLeanMC, []string{"lean-axioms:propext", receipt.ModelChangedAssumption})
+	mixed.Receipt.Obligations = append([]receipt.ObligationEntry{{
+		ID:              "sat.lrat.unsat",
+		ProvenanceClass: model.ProvenanceIndependentlyVerified,
+		Method:          model.MethodSATSMT,
+		Outcome:         model.OutcomeProven,
+		Scope:           "dimacs-cnf+lrat/v1",
+		Engine:          receipt.ObligationEngine{Name: "latis-lrat"},
+		Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+		Evidence:        receipt.ObligationEvidence{Kind: model.EvidenceCheckedProofCertificate, Digest: "sha256:beef"},
+	}}, mixed.Receipt.Obligations...)
+	if err := receipt.NormalizeAndSeal(mixed.Receipt); err != nil {
+		t.Fatalf("NormalizeAndSeal mixed Lean receipt: %v", err)
+	}
+	mixedRes := receipt.EvaluateAcceptance(mixed)
+	if mixedRes.ChangeAccepted || mixedRes.ScopeCompleteness != receipt.ScopeManifestUnmet || len(mixedRes.Obligations) != 2 {
+		t.Fatalf("expected mixed Lean receipt rejected with ScopeManifestUnmet, got %+v", mixedRes)
+	}
+	var lratOut, leanOut model.CheckOutcome
+	for _, ob := range mixedRes.Obligations {
+		switch ob.ID {
+		case "sat.lrat.unsat":
+			lratOut = ob.Outcome
+		case "lean4.lake_build":
+			leanOut = ob.Outcome
+		}
+	}
+	if lratOut != model.OutcomeProven || leanOut != model.OutcomeUnknown {
+		t.Fatalf("expected sat.lrat.unsat=proven and lean4.lake_build=unknown, got lrat=%q lean=%q", lratOut, leanOut)
+	}
+}

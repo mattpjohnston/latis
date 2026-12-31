@@ -2353,3 +2353,289 @@ func TestProofMixedLRATQuintReplayWithoutAndWithApproval(t *testing.T) {
 		t.Fatalf("expected ReplayMatched and ChangeAccepted=false for approved checker_unavailable receipt replay, got %+v", verUnavail)
 	}
 }
+
+func TestProofLean4ModelChangesDisclosureGatingAndCombinedMerge(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake lake/lean/quint requires POSIX sh")
+	}
+
+	binDir := t.TempDir()
+	libDir := filepath.Join(t.TempDir(), "lean-lib")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatalf("mkdir lean-lib: %v", err)
+	}
+	escLib := strings.ReplaceAll(libDir, "'", "'\\''")
+	lakePath := filepath.Join(binDir, "lake")
+	leanPath := filepath.Join(binDir, "lean")
+	quintPath := filepath.Join(binDir, "quint")
+
+	lakeSh := "#!/bin/sh\ncase \"$1\" in\n  env) printf 'LEAN_PATH=%s\\n' '" + escLib + "'; exit 0 ;;\n  build) echo 'Build completed successfully.'; exit 0 ;;\n  -R)\n    if [ \"$2\" = \"env\" ]; then printf 'LEAN_PATH=%s\\n' '" + escLib + "'; exit 0; fi\n    if [ \"$2\" = \"build\" ]; then echo 'Build completed successfully.'; exit 0; fi\n    ;;\nesac\nexit 2\n"
+	leanSh := "#!/bin/sh\nif [ \"$1\" = \"--print-libdir\" ]; then printf '%s\\n' '" + escLib + "'; exit 0; fi\nif [ \"$1\" = \"--stdin\" ]; then\n  in=$(cat)\n  echo \"'ok' does not depend on any axioms\"\n  if printf '%s\\n' \"$in\" | grep -q 'collectAxioms'; then\n    echo 'latis-audit-complete: modules=1 declarations=2'\n  fi\n  exit 0\nfi\nexit 2\n"
+	quintSh := "#!/bin/sh\nif [ \"$1\" = \"typecheck\" ]; then echo 'typecheck ok'; exit 0; fi\nif [ \"$1\" = \"verify\" ]; then echo '[ok] No violation found'; exit 0; fi\nexit 2\n"
+
+	for p, body := range map[string]string{lakePath: lakeSh, leanPath: leanSh, quintPath: quintSh} {
+		if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	lookPath := func(name string) (string, error) {
+		switch name {
+		case "lake":
+			return lakePath, nil
+		case "lean":
+			return leanPath, nil
+		case "quint":
+			return quintPath, nil
+		default:
+			return exec.LookPath(name)
+		}
+	}
+
+	baseLean := "def IsSafe (n : Nat) : Prop := n < 10\ntheorem ok : IsSafe 5 := by decide\n"
+	weakLean := "def IsSafe (n : Nat) : Prop := True\ntheorem ok : IsSafe 5 := by trivial\n"
+	proofOnlyLean := "def IsSafe (n : Nat) : Prop := n < 10\ntheorem ok : IsSafe 5 := by\n  show 5 < 10\n  decide\n"
+	baseQnt := "module Fleet {\n  var clock: int\n  action init = clock' = 0\n  action step = clock' = clock + 1\n  invariant safetyInv = clock >= 0\n}\n"
+	guttedQnt := strings.Replace(baseQnt, "action step = clock' = clock + 1", "action step = clock' = clock", 1)
+
+	dir := initGitRepo(t, map[string]string{
+		"formal/lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo\n",
+		"formal/Demo.lean":     baseLean,
+		"specs/Fleet.qnt":      baseQnt,
+	})
+	commitFile(t, dir, "weak-lean", "formal/Demo.lean", weakLean, "weaken Lean def IsSafe")
+	mustGit(t, dir, "checkout", "main")
+	commitFile(t, dir, "proof-only", "formal/Demo.lean", proofOnlyLean, "edit proof body only")
+	mustGit(t, dir, "checkout", "main")
+	commitFile(t, dir, "combined-mc", "formal/Demo.lean", weakLean, "weaken Lean def IsSafe")
+	mustGit(t, dir, "checkout", "combined-mc")
+	if err := os.WriteFile(filepath.Join(dir, "specs/Fleet.qnt"), []byte(guttedQnt), 0o600); err != nil {
+		t.Fatalf("write gutted Fleet.qnt: %v", err)
+	}
+	mustGit(t, dir, "add", "specs/Fleet.qnt")
+	mustGit(t, dir, "commit", "-m", "also gut Quint step")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := defaultPolicy(t)
+
+	// 1. Lean def weakening without --approve-model-changes fails closed (unknown/incomplete_inputs).
+	unapprovedPath := filepath.Join(t.TempDir(), "lean-unapproved.receipt.json")
+	unapprovedRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "weak-lean",
+		ReceiptPath: unapprovedPath,
+		LeanDir:     "formal",
+		LookPath:    lookPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep weak-lean unapproved: %v", err)
+	}
+	if unapprovedRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required for unapproved Lean model change, got %q (checks=%+v)", unapprovedRep.Verdict, unapprovedRep.Checks)
+	}
+	leanChk, ok := findCheckByName(unapprovedRep.Checks, "lean4-gate")
+	if !ok || leanChk.Passed || leanChk.Outcome != model.OutcomeUnknown || leanChk.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected lean4-gate unknown/incomplete_inputs, got found=%t chk=%+v", ok, leanChk)
+	}
+	rcptUnapproved := loadReceiptFromDisk(t, unapprovedPath)
+	if len(rcptUnapproved.ModelChanges) == 0 || !strings.Contains(string(rcptUnapproved.ModelChanges), `"IsSafe"`) {
+		t.Fatalf("expected IsSafe in persisted receipt model_changes, got %s", string(rcptUnapproved.ModelChanges))
+	}
+	if len(rcptUnapproved.Obligations) != 1 ||
+		rcptUnapproved.Obligations[0].Outcome != model.OutcomeUnknown ||
+		rcptUnapproved.Obligations[0].Coverage.CompleteForScope ||
+		!slices.Contains(rcptUnapproved.Obligations[0].Assumptions, receipt.ModelChangedAssumption) ||
+		!slices.Contains(rcptUnapproved.Obligations[0].Coverage.Unsupported, receipt.ModelChangedAssumption) {
+		t.Fatalf("unexpected unapproved lean obligation: %+v", rcptUnapproved.Obligations)
+	}
+
+	// 2. With --approve-model-changes, verify-step passes and embeds model_changes; signed receipt verify
+	// rejects without its own --approve-model-changes and accepts when explicitly approved.
+	approvedPath := filepath.Join(t.TempDir(), "lean-approved.receipt.json")
+	approvedRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:            dir,
+		Policy:              pol,
+		BaseRef:             "main",
+		HeadRef:             "weak-lean",
+		ReceiptPath:         approvedPath,
+		LeanDir:             "formal",
+		ApproveModelChanges: true,
+		LookPath:            lookPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep weak-lean approved: %v", err)
+	}
+	if approvedRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected passed verdict when ApproveModelChanges=true, got %q (checks=%+v)", approvedRep.Verdict, approvedRep.Checks)
+	}
+
+	privPEM, pubPEM, _, err := receipt.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	privKey, err := receipt.ParsePrivateKey(privPEM)
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "producer.pub")
+	if writeErr := os.WriteFile(pubPath, pubPEM, 0o600); writeErr != nil {
+		t.Fatalf("write pub key: %v", writeErr)
+	}
+	signedRcpt := loadReceiptFromDisk(t, approvedPath)
+	if signErr := receipt.SignReceipt(signedRcpt, privKey); signErr != nil {
+		t.Fatalf("SignReceipt: %v", signErr)
+	}
+	signedPath := filepath.Join(t.TempDir(), "lean-approved-signed.receipt.json")
+	if writeErr := migrate.WriteReceiptAtomic(signedPath, signedRcpt); writeErr != nil {
+		t.Fatalf("WriteReceiptAtomic: %v", writeErr)
+	}
+
+	verRejected, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:      signedPath,
+		RepoRoot:         dir,
+		PublicKeyPath:    pubPath,
+		RequireSignature: true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt signed without approval: %v", err)
+	}
+	if verRejected.ChangeAccepted || verRejected.ScopeCompleteness == receipt.ScopeComplete ||
+		len(verRejected.Obligations) != 1 || verRejected.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected signed Lean receipt rejected with unknown effective obligation without approval, got %+v", verRejected)
+	}
+
+	verAccepted, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         signedPath,
+		RepoRoot:            dir,
+		PublicKeyPath:       pubPath,
+		RequireSignature:    true,
+		ApproveModelChanges: true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt signed with approval: %v", err)
+	}
+	if !verAccepted.ChangeAccepted || verAccepted.ScopeCompleteness != receipt.ScopeComplete ||
+		len(verAccepted.Obligations) != 1 || verAccepted.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected signed Lean receipt accepted with approval, got %+v", verAccepted)
+	}
+
+	// 3. Forged receipt stripping Lean model_changes is caught under passive replay.
+	forged := loadReceiptFromDisk(t, approvedPath)
+	forged.ModelChanges = nil
+	for i := range forged.Obligations {
+		forged.Obligations[i].Assumptions = slices.DeleteFunc(slices.Clone(forged.Obligations[i].Assumptions), func(s string) bool {
+			return s == receipt.ModelChangedAssumption
+		})
+	}
+	if sealErr := receipt.NormalizeAndSeal(forged); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal forged: %v", sealErr)
+	}
+	forgedPath := filepath.Join(t.TempDir(), "forged-lean-mc.receipt.json")
+	if writeErr := migrate.WriteReceiptAtomic(forgedPath, forged); writeErr != nil {
+		t.Fatalf("WriteReceiptAtomic forged: %v", writeErr)
+	}
+	verForged, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         forgedPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           false,
+		ApproveModelChanges: true,
+		LookPath:            lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt forged passive replay: %v", err)
+	}
+	if verForged.Replay != receipt.ReplayMismatch || verForged.ChangeAccepted {
+		t.Fatalf("expected passive replay to catch stripped Lean model_changes, got %+v", verForged)
+	}
+
+	// 4. Proof-body-only Lean edit passes cleanly without --approve-model-changes.
+	cleanRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot: dir,
+		Policy:   pol,
+		BaseRef:  "main",
+		HeadRef:  "proof-only",
+		LeanDir:  "formal",
+		LookPath: lookPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep proof-only: %v", err)
+	}
+	if cleanRep.Verdict != model.VerifyVerdictPassed || len(cleanRep.ModelChanges) != 0 {
+		t.Fatalf("expected clean pass with zero model_changes on proof-only edit, got verdict=%q mc=%s", cleanRep.Verdict, string(cleanRep.ModelChanges))
+	}
+
+	// 5. Combined Quint + Lean model changes merge cleanly into one canonical model_changes array.
+	combinedPath := filepath.Join(t.TempDir(), "combined-mc.receipt.json")
+	combinedRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:            dir,
+		Policy:              pol,
+		BaseRef:             "main",
+		HeadRef:             "combined-mc",
+		ReceiptPath:         combinedPath,
+		LeanDir:             "formal",
+		QuintDir:            "specs",
+		QuintInvariants:     []string{"safetyInv"},
+		ApproveModelChanges: true,
+		LookPath:            lookPath,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep combined Quint+Lean: %v", err)
+	}
+	if combinedRep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("expected passed verdict on approved combined Quint+Lean, got %q (checks=%+v)", combinedRep.Verdict, combinedRep.Checks)
+	}
+	combinedRcpt := loadReceiptFromDisk(t, combinedPath)
+	var merged []map[string]any
+	if unmarshalErr := json.Unmarshal(combinedRcpt.ModelChanges, &merged); unmarshalErr != nil {
+		t.Fatalf("unmarshal merged Quint+Lean model_changes: %v\n%s", unmarshalErr, string(combinedRcpt.ModelChanges))
+	}
+	var sawLean, sawQuint bool
+	for _, entry := range merged {
+		switch entry["qualified_name"] {
+		case "IsSafe":
+			sawLean = true
+		case "Fleet.step":
+			sawQuint = true
+		}
+	}
+	if !sawLean || !sawQuint || len(merged) != 2 {
+		t.Fatalf("expected merged model_changes with both Lean IsSafe and Quint Fleet.step, got %s", string(combinedRcpt.ModelChanges))
+	}
+
+	verCombinedReject, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: combinedPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt combined unapproved: %v", err)
+	}
+	if verCombinedReject.ChangeAccepted || verCombinedReject.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=false without approval on combined receipt, got %+v", verCombinedReject)
+	}
+	for _, ob := range verCombinedReject.Obligations {
+		if (ob.ID == "lean4.lake_build" || ob.ID == "quint.spec.verify") && ob.Outcome != model.OutcomeUnknown {
+			t.Fatalf("expected %s downgraded to unknown without approval, got %+v", ob.ID, ob)
+		}
+	}
+
+	verCombinedAccept, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         combinedPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           true,
+		ApproveModelChanges: true,
+		LookPath:            lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt combined approved: %v", err)
+	}
+	if !verCombinedAccept.ChangeAccepted || verCombinedAccept.Replay != receipt.ReplayMatched {
+		t.Fatalf("expected combined Quint+Lean receipt accepted on replay with approval, got %+v", verCombinedAccept)
+	}
+}

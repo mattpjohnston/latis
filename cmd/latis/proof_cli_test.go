@@ -1040,3 +1040,128 @@ func TestCLIProofQuintModelChangesDisclosureAndGating(t *testing.T) {
 		t.Fatalf("expected change_accepted=true with --approve-model-changes:\n%s", rvAccept.stdout)
 	}
 }
+
+func TestCLIProofLeanModelChangesDisclosureAndGating(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake lake/lean requires POSIX sh")
+	}
+
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	libDir := filepath.Join(tmp, "lean-lib")
+	for _, d := range []string{binDir, libDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escLib := strings.ReplaceAll(libDir, "'", "'\\''")
+	lakeScript := "#!/bin/sh\nif [ \"$1\" = \"env\" ] || { [ \"$1\" = \"-R\" ] && [ \"$2\" = \"env\" ]; }; then\n  printf 'LEAN_PATH=%s\\n' '" + escLib + "'\n  exit 0\nfi\nif [ \"$1\" = \"build\" ] || { [ \"$1\" = \"-R\" ] && [ \"$2\" = \"build\" ]; }; then\n  echo 'Build completed successfully.'\n  exit 0\nfi\nexit 2\n"
+	leanScript := "#!/bin/sh\nif [ \"$1\" = \"--print-libdir\" ]; then\n  printf '%s\\n' '" + escLib + "'\n  exit 0\nfi\nif [ \"$1\" = \"--stdin\" ]; then\n  in=$(cat)\n  echo \"'ok' does not depend on any axioms\"\n  if printf '%s\\n' \"$in\" | grep -q 'collectAxioms'; then\n    echo 'latis-audit-complete: modules=1 declarations=2'\n  fi\n  exit 0\nfi\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(binDir, "lake"), []byte(lakeScript), 0o700); err != nil {
+		t.Fatalf("write fake lake: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "lean"), []byte(leanScript), 0o700); err != nil {
+		t.Fatalf("write fake lean: %v", err)
+	}
+
+	runWithFakeLean := func(args ...string) cliResult {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), latisBin, args...)
+		cmd.Dir = tmp
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("exec latis %v failed unexpectedly: %v", args, err)
+			}
+			code = exitErr.ExitCode()
+		}
+		return cliResult{exitCode: code, stdout: stdout.String(), stderr: stderr.String()}
+	}
+
+	repo := filepath.Join(tmp, "lean-mc-repo")
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "formal/lakefile.lean", "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo\n")
+	writeTestFile(t, repo, "formal/Demo.lean", "def IsSafe (n : Nat) : Prop := n < 10\ntheorem ok : IsSafe 5 := by decide\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "baseline lean model")
+
+	mustGit("checkout", "-b", "weak-def")
+	writeTestFile(t, repo, "formal/Demo.lean", "def IsSafe (n : Nat) : Prop := True\ntheorem ok : IsSafe 5 := by trivial\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "weaken IsSafe def")
+
+	mustGit("checkout", "main")
+	mustGit("checkout", "-b", "proof-only")
+	writeTestFile(t, repo, "formal/Demo.lean", "def IsSafe (n : Nat) : Prop := n < 10\ntheorem ok : IsSafe 5 := by\n  show 5 < 10\n  decide\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "proof body edit only")
+	mustGit("checkout", "main")
+
+	// Standalone `latis proof lean` preserves PROVEN exit 0, prints warning banner, and emits model_changes[] + assumption.
+	txtRes := runWithFakeLean("proof", "lean", "formal", "--repo", repo, "--base", "main", "--head", "weak-def")
+	assertExitCode(t, txtRes, 0)
+	if !strings.Contains(txtRes.stdout, "WARNING: Model changed since base (result covers head model only; owner review required)") ||
+		!strings.Contains(txtRes.stdout, "Model changes:") ||
+		!strings.Contains(txtRes.stdout, "IsSafe") {
+		t.Fatalf("expected warning banner and IsSafe in standalone text output:\n%s", txtRes.stdout)
+	}
+	jsonRes := runWithFakeLean("proof", "lean", "formal", "--repo", repo, "--base", "main", "--head", "weak-def", "--json")
+	assertExitCode(t, jsonRes, 0)
+	var parsed lean4.Result
+	if err := json.Unmarshal([]byte(jsonRes.stdout), &parsed); err != nil {
+		t.Fatalf("unmarshal standalone lean JSON: %v\n%s", err, jsonRes.stdout)
+	}
+	if parsed.Outcome != model.OutcomeProven || len(parsed.ModelChanges) != 1 || parsed.ModelChanges[0].QualifiedName != "IsSafe" ||
+		!slices.Contains(parsed.Obligation.Assumptions, receipt.ModelChangedAssumption) {
+		t.Fatalf("unexpected standalone lean JSON result: %+v", parsed)
+	}
+
+	// Proof-body-only edit emits zero model_changes.
+	cleanRes := runWithFakeLean("proof", "lean", "formal", "--repo", repo, "--base", "main", "--head", "proof-only", "--json")
+	assertExitCode(t, cleanRes, 0)
+	var cleanParsed lean4.Result
+	if err := json.Unmarshal([]byte(cleanRes.stdout), &cleanParsed); err != nil {
+		t.Fatalf("unmarshal proof-only lean JSON: %v\n%s", err, cleanRes.stdout)
+	}
+	if cleanParsed.Outcome != model.OutcomeProven || len(cleanParsed.ModelChanges) != 0 {
+		t.Fatalf("expected clean proven result with zero model_changes on proof-only edit, got %+v", cleanParsed)
+	}
+
+	// `latis verify-step` fails closed (exit 1, review_required) on weakened def without --approve-model-changes.
+	rcptUnapproved := filepath.Join(tmp, "lean-unapproved.receipt.json")
+	vsFail := runWithFakeLean("verify-step", repo, "--base", "main", "--head", "weak-def", "--lean-dir", "formal", "--receipt", rcptUnapproved)
+	assertExitCode(t, vsFail, 1)
+	if !strings.Contains(vsFail.stdout, `"review_required"`) || !strings.Contains(vsFail.stdout, `"model_changes"`) || !strings.Contains(vsFail.stdout, `"IsSafe"`) {
+		t.Fatalf("expected review_required and IsSafe model_changes in verify-step output:\n%s", vsFail.stdout)
+	}
+
+	// `latis verify-step --approve-model-changes` passes (exit 0), and signed receipt verification requires
+	// explicit owner --approve-model-changes to accept.
+	rcptApproved := filepath.Join(tmp, "lean-approved.receipt.json")
+	vsApproved := runWithFakeLean("verify-step", repo, "--base", "main", "--head", "weak-def", "--lean-dir", "formal", "--approve-model-changes", "--receipt", rcptApproved)
+	assertExitCode(t, vsApproved, 0)
+
+	privKey := filepath.Join(tmp, "producer.key")
+	pubKey := filepath.Join(tmp, "producer.pub")
+	assertExitCode(t, runWithFakeLean("receipt", "keygen", "--out-private", privKey, "--out-public", pubKey), 0)
+	assertExitCode(t, runWithFakeLean("receipt", "sign", "--receipt", rcptApproved, "--key", privKey), 0)
+
+	rvReject := runWithFakeLean("receipt", "verify", rcptApproved, "--public-key", pubKey, "--repo", repo, "--require-verified", "--json")
+	assertExitCode(t, rvReject, 1)
+	if !strings.Contains(rvReject.stdout, `"change_accepted": false`) {
+		t.Fatalf("expected change_accepted=false without --approve-model-changes:\n%s", rvReject.stdout)
+	}
+
+	rvAccept := runWithFakeLean("receipt", "verify", rcptApproved, "--public-key", pubKey, "--repo", repo, "--approve-model-changes", "--require-verified", "--json")
+	assertExitCode(t, rvAccept, 0)
+	if !strings.Contains(rvAccept.stdout, `"change_accepted": true`) {
+		t.Fatalf("expected change_accepted=true with --approve-model-changes:\n%s", rvAccept.stdout)
+	}
+}
