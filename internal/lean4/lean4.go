@@ -68,13 +68,21 @@ type ForbiddenConstruct struct {
 	Snippet string `json:"snippet"`
 }
 
-// ParsedFile holds extracted declarations, sorry/admit findings, and forbidden constructs for one Lean 4 source file.
+// ParsedFile holds extracted declarations, imports, sorry/admit findings, and forbidden constructs for one Lean 4 source file.
 type ParsedFile struct {
 	RelPath             string               `json:"rel_path"`
+	Imports             []string             `json:"imports,omitempty"`
 	Declarations        []Declaration        `json:"declarations,omitempty"`
 	HasSorryOrAdmit     bool                 `json:"has_sorry_or_admit"`
 	SorryMatches        []SorryMatch         `json:"sorry_matches,omitempty"`
 	ForbiddenConstructs []ForbiddenConstruct `json:"forbidden_constructs,omitempty"`
+}
+
+// UnimportedModule records a Lean 4 source file present under the project root that
+// is not transitively imported by any verified entry root module.
+type UnimportedModule struct {
+	File   string `json:"file"`
+	Module string `json:"module"`
 }
 
 // DriftViolation describes a base-vs-head theorem signature drift or unapproved axiom introduction.
@@ -104,35 +112,41 @@ type AxiomViolation struct {
 // Lean project directory to build (callers verifying a HeadSHA different from the
 // working tree should check out a detached worktree and pass its path as ProjectDir).
 type Options struct {
-	ProjectDir     string
-	RepoRoot       string
-	RelDir         string
-	BaseSHA        string
-	HeadSHA        string
-	ApprovedAxioms []string
-	NoExec         bool
-	Timeout        time.Duration
-	ObligationID   string
-	LatisVersion   string
-	LookPath       func(string) (string, error)
+	ProjectDir       string
+	RepoRoot         string
+	RelDir           string
+	BaseSHA          string
+	HeadSHA          string
+	ApprovedAxioms   []string
+	RootModules      []string
+	RequireWitnesses bool
+	NoExec           bool
+	Timeout          time.Duration
+	ObligationID     string
+	LatisVersion     string
+	LookPath         func(string) (string, error)
 }
 
 // Result captures the full Lean 4 gate evaluation, violations, counterexample, and obligation entry.
 type Result struct {
-	Schema          string                  `json:"schema"`
-	Outcome         model.CheckOutcome      `json:"outcome"`
-	ReasonCode      model.ReasonCode        `json:"reason_code,omitempty"`
-	Summary         string                  `json:"summary"`
-	Toolchain       string                  `json:"toolchain,omitempty"`
-	ApprovedAxioms  []string                `json:"approved_axioms,omitempty"`
-	TheoremsChecked int                     `json:"theorems_checked"`
-	FilesChecked    int                     `json:"files_checked"`
-	DriftViolations []DriftViolation        `json:"drift_violations,omitempty"`
-	AxiomViolations []AxiomViolation        `json:"axiom_violations,omitempty"`
-	Counterexample  *model.Counterexample   `json:"counterexample,omitempty"`
-	BuildOutput     string                  `json:"build_output,omitempty"`
-	ElapsedMS       float64                 `json:"elapsed_ms"`
-	Obligation      receipt.ObligationEntry `json:"obligation"`
+	Schema              string                  `json:"schema"`
+	Outcome             model.CheckOutcome      `json:"outcome"`
+	ReasonCode          model.ReasonCode        `json:"reason_code,omitempty"`
+	Summary             string                  `json:"summary"`
+	Toolchain           string                  `json:"toolchain,omitempty"`
+	ApprovedAxioms      []string                `json:"approved_axioms,omitempty"`
+	RootModules         []string                `json:"root_modules,omitempty"`
+	UnimportedModules   []UnimportedModule      `json:"unimported_modules,omitempty"`
+	TheoremsChecked     int                     `json:"theorems_checked"`
+	DeclarationsAudited int                     `json:"declarations_audited,omitempty"`
+	FilesChecked        int                     `json:"files_checked"`
+	WitnessesVerified   []string                `json:"witnesses_verified,omitempty"`
+	DriftViolations     []DriftViolation        `json:"drift_violations,omitempty"`
+	AxiomViolations     []AxiomViolation        `json:"axiom_violations,omitempty"`
+	Counterexample      *model.Counterexample   `json:"counterexample,omitempty"`
+	BuildOutput         string                  `json:"build_output,omitempty"`
+	ElapsedMS           float64                 `json:"elapsed_ms"`
+	Obligation          receipt.ObligationEntry `json:"obligation"`
 }
 
 // RenderText formats a Lean 4 gate Result as concise, decision-first plain text
@@ -156,6 +170,9 @@ func RenderText(res Result) string {
 	if len(res.DriftViolations) > 0 {
 		headlineParts = append(headlineParts, fmt.Sprintf("%d drift", len(res.DriftViolations)))
 	}
+	if len(res.UnimportedModules) > 0 {
+		headlineParts = append(headlineParts, model.FormatCount(len(res.UnimportedModules), "unimported module", "unimported modules"))
+	}
 	if len(res.AxiomViolations) > 0 {
 		headlineParts = append(headlineParts, model.FormatCount(len(res.AxiomViolations), "axiom violation", "axiom violations"))
 	}
@@ -173,6 +190,23 @@ func RenderText(res Result) string {
 	if res.Toolchain != "" {
 		fmt.Fprintf(&b, "Toolchain: %s\n", model.SanitizeDisplayText(res.Toolchain))
 	}
+	if len(res.RootModules) > 0 {
+		roots := make([]string, len(res.RootModules))
+		for i, r := range res.RootModules {
+			roots[i] = model.SanitizeDisplayText(r)
+		}
+		fmt.Fprintf(&b, "Root modules: %s\n", strings.Join(roots, ", "))
+	}
+	if res.DeclarationsAudited > 0 {
+		fmt.Fprintf(&b, "Declarations audited: %d\n", res.DeclarationsAudited)
+	}
+	if len(res.WitnessesVerified) > 0 {
+		witnesses := make([]string, len(res.WitnessesVerified))
+		for i, w := range res.WitnessesVerified {
+			witnesses[i] = model.SanitizeDisplayText(w)
+		}
+		fmt.Fprintf(&b, "Verified witnesses: %s\n", strings.Join(witnesses, ", "))
+	}
 	if len(res.ApprovedAxioms) > 0 {
 		axioms := make([]string, len(res.ApprovedAxioms))
 		for i, ax := range res.ApprovedAxioms {
@@ -181,6 +215,15 @@ func RenderText(res Result) string {
 		fmt.Fprintf(&b, "Allowed axioms: %s\n", strings.Join(axioms, ", "))
 	}
 	fmt.Fprintf(&b, "Elapsed: %.1f ms\n", res.ElapsedMS)
+
+	if len(res.UnimportedModules) > 0 {
+		b.WriteString("\nUnimported modules:\n")
+		for _, u := range res.UnimportedModules {
+			fmt.Fprintf(&b, "- %s (%s)\n",
+				model.SanitizeDisplayText(u.Module),
+				model.SanitizeDisplayText(u.File))
+		}
+	}
 
 	if len(res.DriftViolations) > 0 {
 		b.WriteString("\nDrift violations:\n")

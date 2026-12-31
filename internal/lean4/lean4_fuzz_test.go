@@ -40,6 +40,14 @@ func FuzzParseLeanSignaturesAndAxioms(f *testing.F) {
 					t.Fatalf("non-normalized whitespace in SignatureNormalized: %q", d.SignatureNormalized)
 				}
 			}
+			if !slices.IsSorted(parsed.Imports) {
+				t.Fatalf("parsed.Imports is not sorted: %v", parsed.Imports)
+			}
+			for _, imp := range parsed.Imports {
+				if err := lean4.ValidateModuleName(imp); err != nil {
+					t.Fatalf("ExtractDeclarations returned unsafe import %q: %v", imp, err)
+				}
+			}
 			// Identical base and head declarations must produce zero drift violations.
 			if drift := lean4.CompareSignatures(parsed.Declarations, parsed.Declarations); len(drift) != 0 {
 				t.Fatalf("self-comparison produced drift violations: %+v", drift)

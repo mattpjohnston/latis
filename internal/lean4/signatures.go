@@ -36,8 +36,11 @@ const maxInterpDepth = 64
 
 var leanModifiers = map[string]bool{
 	"private":       true,
+	"public":        true,
 	"protected":     true,
 	"noncomputable": true,
+	"nonrec":        true,
+	"meta":          true,
 	"unsafe":        true,
 	"partial":       true,
 	"local":         true,
@@ -160,6 +163,16 @@ var forbiddenLeanAttributes = map[string]bool{
 type scopeFrame struct {
 	kind     string // "namespace", "section", or "mutual"
 	segments []string
+	isPublic bool // true for Lean 4 `public section ... end`
+}
+
+func inPublicSection(scopes []scopeFrame) bool {
+	for _, sc := range scopes {
+		if sc.kind == "section" && sc.isPublic {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractDeclarations lexes a Lean 4 source file, extracts theorem/lemma/axiom
@@ -212,10 +225,11 @@ func ExtractDeclarations(relPath string, src []byte) (ParsedFile, error) {
 	}
 	forbiddenMeta = append(forbiddenMeta, scanForbiddenTokens(relPath, tokens, lines)...)
 
-	decls, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
+	decls, imports, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
 	if declErr != nil {
 		return parsed, fmt.Errorf("parse lean declarations in %q: %w", relPath, declErr)
 	}
+	parsed.Imports = imports
 	parsed.Declarations = decls
 	forbiddenMeta = append(forbiddenMeta, topLevelForbidden...)
 	parsed.ForbiddenConstructs = forbiddenMeta
@@ -900,12 +914,30 @@ func isTopLevelCommandStart(tokens []lexToken, idx int) bool {
 	return false
 }
 
-func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []ForbiddenConstruct, error) {
+func isHeaderImportModifier(tokens []lexToken, idx int) bool {
+	for j := idx; j < len(tokens); j++ {
+		t := tokens[j]
+		if t.kind != tokIdent || t.isGuillemet {
+			return false
+		}
+		if t.text == "public" || t.text == "meta" {
+			continue
+		}
+		return t.text == "import"
+	}
+	return false
+}
+
+func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, error) {
 	var decls []Declaration
+	var imports []string
 	var forbidden []ForbiddenConstruct
 	var scopes []scopeFrame
 	parenDepth := 0
 	pendingPrivate := false
+	pendingPublic := false
+	isModuleFile := false
+	inHeader := true
 
 	lineSnippet := func(lineNo int) string {
 		if lineNo >= 1 && lineNo <= len(lines) {
@@ -935,11 +967,45 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			continue
 		}
 
+		// Collect Lean 4 module header imports strictly before any non-header command
+		// so trailing `import` tokens inside expressions/bodies can never spoof coverage.
+		if inHeader {
+			if tok.kind == tokIdent && !tok.isGuillemet {
+				if tok.text == "module" {
+					isModuleFile = true
+					i++
+					continue
+				}
+				if (tok.text == "public" || tok.text == "meta") && isHeaderImportModifier(tokens, i) {
+					i++
+					continue
+				}
+				if tok.text == "import" {
+					importLine := tok.line
+					i++
+					if i < len(tokens) && tokens[i].kind == tokIdent && !tokens[i].isGuillemet && tokens[i].text == "all" {
+						i++
+					}
+					if i >= len(tokens) || tokens[i].kind != tokIdent {
+						return nil, nil, nil, fmt.Errorf("expected module name after import at line %d", importLine)
+					}
+					modName, ok := canonicalizeLeanModuleName(tokens[i].text)
+					if !ok {
+						return nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
+					}
+					imports = append(imports, modName)
+					i++
+					continue
+				}
+			}
+			inHeader = false
+		}
+
 		// Attributes: @[ ... ] (balanced brackets).
 		if tok.kind == tokPunct && tok.text == "@" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
 			nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			for _, ft := range attrForbidden {
 				recordForbidden(ft.line, "@["+ft.text+"]")
@@ -950,8 +1016,11 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 		if tok.kind == tokIdent && !tok.isGuillemet {
 			if leanModifiers[tok.text] {
-				if tok.text == "private" {
+				switch tok.text {
+				case "private":
 					pendingPrivate = true
+				case "public":
+					pendingPublic = true
 				}
 				i++
 				continue
@@ -959,9 +1028,10 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			if tok.text == "attribute" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
 				pendingPrivate = false
+				pendingPublic = false
 				nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				for _, ft := range attrForbidden {
 					recordForbidden(ft.line, "attribute["+ft.text+"]")
@@ -972,6 +1042,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			if forbiddenTopLevelMetaCommands[tok.text] {
 				pendingPrivate = false
+				pendingPublic = false
 				recordForbidden(tok.line, tok.text)
 				i++
 				continue
@@ -980,6 +1051,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			switch tok.text {
 			case "namespace":
 				pendingPrivate = false
+				pendingPublic = false
 				i++
 				if i < len(tokens) && tokens[i].kind == tokIdent && !leanCommandStarters[tokens[i].text] {
 					segs := splitLeanName(tokens[i].text)
@@ -991,26 +1063,30 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				continue
 
 			case "section":
+				isPubSec := pendingPublic && !pendingPrivate
 				pendingPrivate = false
+				pendingPublic = false
 				secLine := tok.line
 				i++
 				if i < len(tokens) && tokens[i].line == secLine && tokens[i].kind == tokIdent &&
 					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
-					scopes = append(scopes, scopeFrame{kind: "section", segments: splitLeanName(tokens[i].text)})
+					scopes = append(scopes, scopeFrame{kind: "section", segments: splitLeanName(tokens[i].text), isPublic: isPubSec})
 					i++
 				} else {
-					scopes = append(scopes, scopeFrame{kind: "section"})
+					scopes = append(scopes, scopeFrame{kind: "section", isPublic: isPubSec})
 				}
 				continue
 
 			case "mutual":
 				pendingPrivate = false
+				pendingPublic = false
 				scopes = append(scopes, scopeFrame{kind: "mutual"})
 				i++
 				continue
 
 			case "end":
 				pendingPrivate = false
+				pendingPublic = false
 				endLine := tok.line
 				i++
 				if i < len(tokens) && tokens[i].line == endLine && tokens[i].kind == tokIdent &&
@@ -1025,11 +1101,12 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			case "theorem", "lemma", "axiom":
 				declKind := DeclarationKind(tok.text)
 				declLine := tok.line
-				isPriv := pendingPrivate
+				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
 				pendingPrivate = false
+				pendingPublic = false
 				i++
 				if i >= len(tokens) || tokens[i].kind != tokIdent {
-					return nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
+					return nil, nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
 				}
 				rawName := tokens[i].text
 				i++
@@ -1037,7 +1114,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
 				if sigErr != nil {
-					return nil, nil, sigErr
+					return nil, nil, nil, sigErr
 				}
 				decls = append(decls, Declaration{
 					File:                relPath,
@@ -1054,19 +1131,22 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		}
 
 		pendingPrivate = false
+		pendingPublic = false
 		if isOpenDelim(tok) {
 			parenDepth++
 		} else if isCloseDelim(tok) {
-			return nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+			return nil, nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
 		}
 		i++
 	}
 
 	if parenDepth != 0 {
-		return nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+		return nil, nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
 	}
 
-	return decls, forbidden, nil
+	sort.Strings(imports)
+	imports = slices.Compact(imports)
+	return decls, imports, forbidden, nil
 }
 
 func isForbiddenLeanAttribute(ident string) bool {
@@ -1795,18 +1875,18 @@ func validateLakefileBytes(relPath string, src []byte) error {
 	return nil
 }
 
-func scanLakefileTOML(relPath string, src []byte) ([]ForbiddenConstruct, error) {
+func scanLakefileTOMLStripped(relPath string, src []byte) ([]ForbiddenConstruct, string, error) {
 	if err := validateLakefileBytes(relPath, src); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	origLines := splitSourceLines(src)
 	stripped, err := stripTOMLComments(relPath, strings.ReplaceAll(string(src), "\r\n", "\n"))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	found := scanLakefileEscapes(relPath, stripped, origLines, true)
 	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
-	return found, nil
+	return found, stripped, nil
 }
 
 func scanLakefileLean(relPath string, src []byte) ([]ForbiddenConstruct, error) {

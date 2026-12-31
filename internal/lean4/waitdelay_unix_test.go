@@ -21,7 +21,8 @@ func TestVerifyProjectLakeOutputCaptureIsCompleteOrFailsClosed(t *testing.T) {
 	t.Parallel()
 
 	const (
-		axioms = "echo \"'demo_ok' does not depend on any axioms\"\n"
+		axioms      = "echo \"'demo_ok' does not depend on any axioms\"\n"
+		auditAxioms = "echo \"'demo_ok' does not depend on any axioms\"\nif echo \"$stdin_data\" | grep -q collectAxioms; then echo 'latis-audit-complete: modules=1 declarations=1'; fi\n"
 		// Colored the way a terminal-aware checker prints it, including a charset reset.
 		ansiError = "printf '\\033[31m\\033(Berror:\\033[0m solver failed\\n'"
 		// Exceeds the 4 MiB capture limit without any disqualifying text.
@@ -37,7 +38,7 @@ func TestVerifyProjectLakeOutputCaptureIsCompleteOrFailsClosed(t *testing.T) {
 		wantUnsupported []string
 		wantSummary     string
 	}{
-		{"slow teardown reaches EOF", "sleep 0.7 &\n", axioms + "sleep 0.7 &\n", model.OutcomeProven, model.ReasonNone, nil, "verified 1 theorem"},
+		{"slow teardown reaches EOF", "sleep 0.7 &\n", auditAxioms + "sleep 0.7 &\n", model.OutcomeProven, model.ReasonNone, nil, "verified 1 theorem"},
 		{"build delayed sorry warning", "(sleep 0.9; echo \"warning: declaration uses 'sorry'\") &\n", axioms, model.OutcomeFailed, model.ReasonCertificateInvalid, nil, "uses 'sorry'"},
 		{"axiom check delayed stderr error", "", axioms + "(sleep 0.9; echo 'error: kernel rejected proof' >&2) &\n", model.OutcomeFailed, model.ReasonCertificateInvalid, nil, "lean axiom check output reported an error"},
 		{"build delayed error", "(sleep 0.9; echo 'error: Demo.lean:1:0: type mismatch') &\n", axioms, model.OutcomeFailed, model.ReasonCertificateInvalid, nil, "lake build output reported an error"},
@@ -78,7 +79,7 @@ func TestVerifyProjectLakeOutputCaptureIsCompleteOrFailsClosed(t *testing.T) {
 				"lakefile.lean":  "import Lake\nopen Lake DSL\npackage demo\n",
 				"Demo.lean":      "theorem demo_ok : True := trivial\n",
 			})
-			lakeBin := writeFakeLake(t, "if [ \"$1\" = build ]; then\n"+tc.build+"exit 0\nfi\ncat >/dev/null\n"+tc.axiomCheck)
+			lakeBin := writeFakeLake(t, "if [ \"$1\" = build ]; then\n"+tc.build+"exit 0\nfi\nstdin_data=$(cat)\n"+tc.axiomCheck)
 
 			res := lean4.VerifyProject(t.Context(), lean4.Options{
 				ProjectDir: projDir,
@@ -127,8 +128,12 @@ func TestVerifyProjectLakeInfoNamingErrorTheoremsIsNotADiagnostic(t *testing.T) 
   echo 'info: Demo.lean:2:0: Foo.error : True'
   exit 0
 fi
+stdin_data=$(cat)
 echo "'fatal' does not depend on any axioms"
 echo "'Foo.error' does not depend on any axioms"
+if echo "$stdin_data" | grep -q collectAxioms; then
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
 `)
 
 	res := lean4.VerifyProject(t.Context(), lean4.Options{
@@ -229,5 +234,35 @@ func TestVerifyProjectLakeHeldPipeEndsWithContext(t *testing.T) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			t.Fatalf("child pid %d survived the lake process group", pid)
 		})
+	}
+}
+
+func TestVerifyProjectLakeEnvProbeHeldPipeReturnsIncompleteInputs(t *testing.T) {
+	t.Parallel()
+	projDir := writeLeanProjectFixture(t, map[string]string{
+		"lean-toolchain": "leanprover/lean4:v4.14.0\n",
+		"lakefile.lean":  "import Lake\nopen Lake DSL\npackage demo\n",
+		"Demo.lean":      "theorem demo_ok : True := trivial\n",
+	})
+	lakeBin := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "env" ]; then
+  echo "/tmp/fake-lib"
+  sleep 20 &
+  exit 0
+fi
+exit 1
+`)
+	res := lean4.VerifyProject(t.Context(), lean4.Options{
+		ProjectDir: projDir,
+		LookPath:   func(string) (string, error) { return lakeBin, nil },
+	})
+	if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs ||
+		!strings.Contains(res.Summary, "exited 0 but output pipes remained open past wait delay") {
+		t.Fatalf("got %s (%s) %q, want unknown (incomplete_inputs) wait-delay summary",
+			res.Outcome, res.ReasonCode, res.Summary)
+	}
+	if res.Obligation.Coverage.CompleteForScope || !slices.Equal(res.Obligation.Coverage.Unsupported, []string{"incomplete_checker_output"}) {
+		t.Fatalf("got coverage %+v, want incomplete_checker_output", res.Obligation.Coverage)
 	}
 }
