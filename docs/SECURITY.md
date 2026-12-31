@@ -35,7 +35,7 @@ Latis scans repositories (`--pack pqc|hardening|agent-sec|supply-chain|all`), ev
 - Producer identity provisioning, hardware attestation, key custody, automated revocation, and legal certification.
 - Executing untrusted third-party repository build/test scripts once the caller explicitly opts into `--allow-exec=true` or omits `--no-exec`.
 - Executable `lakefile.lean` evaluation by `lake` when execution is enabled (prefer declarative `lakefile.toml` for untrusted repositories) and prebuilt artifacts inside external `require` / `.lake/packages` dependencies, which lie outside Latis's root verification boundary.
-- Custom Lean 4 syntax or command extensions imported from external packages, which lie outside Latis's static pure-Go `model_changes` extractor (in-repo syntax and metaprogramming commands are either rejected by `forbidden_construct` or reported as `model_changes`).
+- Custom Lean 4 syntax or command extensions imported from external packages, which lie outside Latis's static pure-Go `model_changes` extractor (recognized in-repo syntax and metaprogramming commands are either rejected by `forbidden_construct` or reported as `model_changes`; unrecognized macro-generating or custom commands share the same static-parser boundary).
 - Guaranteeing availability or security of external target endpoints probed via `latis probe` or `latis verify --tls`.
 
 ## Reporting

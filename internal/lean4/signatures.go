@@ -50,67 +50,72 @@ var leanModifiers = map[string]bool{
 }
 
 var leanCommandStarters = map[string]bool{
-	"axiom":                  true,
-	"theorem":                true,
-	"lemma":                  true,
-	"def":                    true,
-	"abbrev":                 true,
-	"irreducible_def":        true,
-	"opaque":                 true,
-	"inductive":              true,
-	"coinductive":            true,
-	"structure":              true,
-	"class":                  true,
-	"instance":               true,
-	"example":                true,
-	"mutual":                 true,
-	"namespace":              true,
-	"section":                true,
-	"end":                    true,
-	"open":                   true,
-	"export":                 true,
-	"import":                 true,
-	"prelude":                true,
-	"universe":               true,
-	"universes":              true,
-	"variable":               true,
-	"variables":              true,
-	"include":                true,
-	"omit":                   true,
-	"set_option":             true,
-	"register_option":        true,
-	"gen_injective_theorems": true,
-	"attribute":              true,
-	"deriving":               true,
-	"unseal":                 true,
-	"seal":                   true,
-	"unif_hint":              true,
-	"binder_predicate":       true,
-	"alias":                  true,
-	"notation3":              true,
-	"run_cmd":                true,
-	"initialize":             true,
-	"builtin_initialize":     true,
-	"syntax":                 true,
-	"macro":                  true,
-	"macro_rules":            true,
-	"elab":                   true,
-	"elab_rules":             true,
-	"notation":               true,
-	"infix":                  true,
-	"infixl":                 true,
-	"infixr":                 true,
-	"prefix":                 true,
-	"postfix":                true,
-	"declare_syntax_cat":     true,
-	"simproc":                true,
-	"simproc_decl":           true,
-	"builtin_simproc":        true,
-	"builtin_simproc_decl":   true,
-	"dsimproc":               true,
-	"dsimproc_decl":          true,
-	"builtin_dsimproc":       true,
-	"builtin_dsimproc_decl":  true,
+	"axiom":                    true,
+	"theorem":                  true,
+	"lemma":                    true,
+	"def":                      true,
+	"abbrev":                   true,
+	"irreducible_def":          true,
+	"opaque":                   true,
+	"inductive":                true,
+	"coinductive":              true,
+	"structure":                true,
+	"class":                    true,
+	"instance":                 true,
+	"example":                  true,
+	"mutual":                   true,
+	"namespace":                true,
+	"section":                  true,
+	"end":                      true,
+	"open":                     true,
+	"export":                   true,
+	"import":                   true,
+	"prelude":                  true,
+	"universe":                 true,
+	"universes":                true,
+	"variable":                 true,
+	"variables":                true,
+	"include":                  true,
+	"omit":                     true,
+	"set_option":               true,
+	"register_option":          true,
+	"register_builtin_option":  true,
+	"register_simp_attr":       true,
+	"register_label_attr":      true,
+	"declare_config_elab":      true,
+	"declare_simp_like_tactic": true,
+	"gen_injective_theorems":   true,
+	"attribute":                true,
+	"deriving":                 true,
+	"unseal":                   true,
+	"seal":                     true,
+	"unif_hint":                true,
+	"binder_predicate":         true,
+	"alias":                    true,
+	"notation3":                true,
+	"run_cmd":                  true,
+	"initialize":               true,
+	"builtin_initialize":       true,
+	"syntax":                   true,
+	"macro":                    true,
+	"macro_rules":              true,
+	"elab":                     true,
+	"elab_rules":               true,
+	"notation":                 true,
+	"infix":                    true,
+	"infixl":                   true,
+	"infixr":                   true,
+	"prefix":                   true,
+	"postfix":                  true,
+	"declare_syntax_cat":       true,
+	"simproc":                  true,
+	"simproc_decl":             true,
+	"builtin_simproc":          true,
+	"builtin_simproc_decl":     true,
+	"dsimproc":                 true,
+	"dsimproc_decl":            true,
+	"builtin_dsimproc":         true,
+	"builtin_dsimproc_decl":    true,
 }
 
 var forbiddenTopLevelMetaCommands = map[string]bool{
@@ -1348,12 +1353,17 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 	var nonProofSeq []seqItem
 	var seqPruned []bool
 	var scopeSeqStack []scopeSeqFrame
-	var pendingInChain []inPrefixItem
+	var pendingInChain []inPrefixItem // unpersisted items awaiting flushDanglingInChainToSeq
+	var inChainCount int
+	var inChainStartCol int
+	var inChainDigest string
+	var inChainDisplay string
 	var pendingThmCtxs []pendingTheoremContext
 	var scopes []scopeFrame
 	var activeModel *modelDeclBuilder
 	var pendingTokens []lexToken
 	var headerMods []string
+	scopedTermMemo := make([]int8, len(tokens))
 	anonOrdinals := make(map[string]int)
 	skipModelDecls := isRootLakefilePath(relPath)
 	parenDepth := 0
@@ -1389,39 +1399,61 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		seqPruned = append(seqPruned, false)
 		return idx
 	}
+	clearPendingInChain := func() {
+		pendingInChain = nil
+		inChainCount = 0
+		inChainStartCol = 0
+		inChainDigest = ""
+		inChainDisplay = ""
+	}
+	pushPendingIn := func(pi inPrefixItem) {
+		if inChainCount == 0 {
+			inChainStartCol = pi.startCol
+			inChainDigest = receipt.SHA256Digest([]byte(pi.item.canonical))
+			inChainDisplay = pi.item.display
+			if len(inChainDisplay) > maxModelSummaryBytes+32 {
+				inChainDisplay = truncateModelSummary(inChainDisplay)
+			}
+		} else {
+			inChainDigest = receipt.SHA256Digest([]byte(inChainDigest + "\x1e" + pi.item.canonical))
+			if len(inChainDisplay) < maxModelSummaryBytes+32 {
+				inChainDisplay = inChainDisplay + " ; " + pi.item.display
+				if len(inChainDisplay) > maxModelSummaryBytes+32 {
+					inChainDisplay = truncateModelSummary(inChainDisplay)
+				}
+			}
+		}
+		inChainCount++
+		if !pi.persisted {
+			pendingInChain = append(pendingInChain, pi)
+		}
+	}
 	flushDanglingInChainToSeq := func() {
-		if len(pendingInChain) == 0 {
+		if inChainCount == 0 {
 			return
 		}
-		markScopesNonEmpty()
-		for _, pi := range pendingInChain {
-			if pi.persisted {
-				continue
+		if len(pendingInChain) > 0 {
+			markScopesNonEmpty()
+			for _, pi := range pendingInChain {
+				modelDecls = append(modelDecls, modelDecl{
+					file:          relPath,
+					kind:          pi.kind,
+					qualifiedName: nextAnonModelKey(scopes, pi.kind, anonOrdinals),
+					scopePrefix:   pi.scopePrefix,
+					anonymous:     true,
+					bodyCanonical: pi.bodyCanonical,
+					bodyDisplay:   pi.item.display,
+				})
+				appendSeqItem(pi.item)
 			}
-			modelDecls = append(modelDecls, modelDecl{
-				file:          relPath,
-				kind:          pi.kind,
-				qualifiedName: nextAnonModelKey(scopes, pi.kind, anonOrdinals),
-				scopePrefix:   pi.scopePrefix,
-				anonymous:     true,
-				bodyCanonical: pi.bodyCanonical,
-				bodyDisplay:   pi.item.display,
-			})
-			appendSeqItem(pi.item)
 		}
-		pendingInChain = nil
+		clearPendingInChain()
 	}
 	prependInChain := func(bodyCanon, bodyDisp string) (string, string) {
-		if len(pendingInChain) == 0 {
+		if inChainCount == 0 {
 			return bodyCanon, bodyDisp
 		}
-		inCanons := make([]string, len(pendingInChain))
-		inDisps := make([]string, len(pendingInChain))
-		for idx, pi := range pendingInChain {
-			inCanons[idx] = pi.item.canonical
-			inDisps[idx] = pi.item.display
-		}
-		return strings.Join(inCanons, "\x1e") + "\x1d" + bodyCanon, strings.Join(inDisps, " ; ") + " ; " + bodyDisp
+		return inChainDigest + "\x1d" + bodyCanon, truncateModelSummary(inChainDisplay + " ; " + bodyDisp)
 	}
 	flushModel := func() {
 		if activeModel == nil {
@@ -1456,7 +1488,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					})
 					persisted = true
 				}
-				pendingInChain = append(pendingInChain, inPrefixItem{
+				pushPendingIn(inPrefixItem{
 					item:          seqIt,
 					kind:          activeModel.kind,
 					scopePrefix:   activeModel.scopePrefix,
@@ -1467,9 +1499,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				activeModel = nil
 				return
 			}
-			if len(pendingInChain) > 0 {
+			if inChainCount > 0 {
 				bodyCanon, bodyDisp = prependInChain(bodyCanon, bodyDisp)
-				pendingInChain = nil
+				clearPendingInChain()
 			}
 			md := modelDecl{
 				file:          relPath,
@@ -1619,7 +1651,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		// the active model declaration or theorem proof body, while breaking out of
 		// proof bodies when a scoped prefix starts at or left of proofStartCol.
 		if activeModel != nil || (inProofBody && tok.col > proofStartCol) {
-			if inIdx, ok := matchScopedTermInPrefix(tokens, i); ok {
+			if inIdx, ok := matchScopedTermInPrefix(tokens, i, scopedTermMemo); ok {
 				d := 0
 				for j := i; j <= inIdx; j++ {
 					t := tokens[j]
@@ -1844,8 +1876,8 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
 					startCol = pendingTokens[0].col
 				}
-				if len(pendingInChain) > 0 && pendingInChain[0].startCol < startCol {
-					startCol = pendingInChain[0].startCol
+				if inChainCount > 0 && inChainStartCol < startCol {
+					startCol = inChainStartCol
 				}
 				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
 				leadToks := pendingTokens
@@ -1862,18 +1894,12 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 				// Consume any one-shot `... in` prefix chain strictly for this declaration.
 				var directInDigest, directInDisplay string
-				if len(pendingInChain) > 0 {
+				if inChainCount > 0 {
 					if !skipModelDecls {
-						inCanons := make([]string, len(pendingInChain))
-						inDisps := make([]string, len(pendingInChain))
-						for idx, pi := range pendingInChain {
-							inCanons[idx] = pi.item.canonical
-							inDisps[idx] = pi.item.display
-						}
-						directInDigest = receipt.SHA256Digest([]byte(strings.Join(inCanons, "\x1e")))
-						directInDisplay = truncateModelSummary(strings.Join(inDisps, " ; "))
+						directInDigest = inChainDigest
+						directInDisplay = truncateModelSummary(inChainDisplay)
 					}
-					pendingInChain = nil
+					clearPendingInChain()
 				}
 
 				if !skipModelDecls && hasTheoremElabAttribute(leadToks) {
@@ -1891,7 +1917,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					flushModel()
 				}
 
-				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
+				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i, scopedTermMemo)
 				if sigErr != nil {
 					return nil, nil, nil, parsedModelInfo{}, sigErr
 				}
@@ -1929,10 +1955,10 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
 					startCol = pendingTokens[0].col
 				}
-				if len(pendingInChain) > 0 && pendingInChain[0].startCol < startCol {
-					startCol = pendingInChain[0].startCol
+				if inChainCount > 0 && inChainStartCol < startCol {
+					startCol = inChainStartCol
 				}
-				pendingInChain = nil
+				clearPendingInChain()
 				pendingPrivate = false
 				pendingPublic = false
 				pendingTokens = nil
@@ -1943,7 +1969,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			case "import":
 				flushModel()
-				pendingInChain = nil
+				clearPendingInChain()
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
@@ -2001,7 +2027,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				continue
 
 			case "deriving", "open", "export", "variable", "variables", "universe", "universes",
-				"include", "omit", "set_option", "register_option", "gen_injective_theorems",
+				"include", "omit", "set_option", "register_option", "register_builtin_option",
+				"register_simp_attr", "register_label_attr", "declare_config_elab",
+				"declare_simp_like_tactic", "gen_injective_theorems",
 				"unseal", "seal", "unif_hint", "binder_predicate", "notation3", "run_cmd":
 				flushModel()
 				inProofBody = false
@@ -2024,7 +2052,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				if !skipModelDecls {
 					scopePrefix := qualifyScopePrefix(scopes)
 					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
-					pendingInChain = append(pendingInChain, inPrefixItem{
+					pushPendingIn(inPrefixItem{
 						item: seqItem{
 							key:       "#prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
 							canonical: "#prefix\x00" + scopePrefix + "\x00" + bodyCanon,
@@ -2044,7 +2072,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 			if isTopLevelCommandStart(tokens, i) {
 				flushModel()
-				pendingInChain = nil
+				clearPendingInChain()
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
@@ -2054,12 +2082,12 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 		}
 
-		if activeModel == nil && !inProofBody && len(pendingInChain) > 0 {
+		if activeModel == nil && !inProofBody && inChainCount > 0 {
 			if inIdx := findChainedPrefixInToken(tokens, i); inIdx >= 0 {
 				if !skipModelDecls {
 					scopePrefix := qualifyScopePrefix(scopes)
 					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
-					pendingInChain = append(pendingInChain, inPrefixItem{
+					pushPendingIn(inPrefixItem{
 						item: seqItem{
 							key:       "prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
 							canonical: "prefix\x00" + scopePrefix + "\x00" + bodyCanon,
@@ -2077,6 +2105,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				i = inIdx + 1
 				continue
 			}
+			flushDanglingInChainToSeq()
 		}
 
 		pendingPrivate = false
@@ -2250,7 +2279,7 @@ func qualifyName(scopes []scopeFrame, rawName string) string {
 	return strings.Join(prefix, ".") + "." + rawName
 }
 
-func extractSignature(kind DeclarationKind, fullName string, declLine int, tokens []lexToken, startIdx int) (string, int, error) {
+func extractSignature(kind DeclarationKind, fullName string, declLine int, tokens []lexToken, startIdx int, scopedTermMemo []int8) (string, int, error) {
 	depth := 0
 	var sigTokens []string
 
@@ -2291,7 +2320,7 @@ func extractSignature(kind DeclarationKind, fullName string, declLine int, token
 		tok := tokens[i]
 		if depth == 0 {
 			if fullDecl {
-				if inIdx, ok := matchScopedTermInPrefix(tokens, i); ok {
+				if inIdx, ok := matchScopedTermInPrefix(tokens, i, scopedTermMemo); ok {
 					for j := i; j <= inIdx; j++ {
 						sigTokens = append(sigTokens, normalizeSigToken(tokens[j].text))
 					}
@@ -2459,7 +2488,8 @@ func findChainedPrefixInTokenBounded(tokens []lexToken, idx, depth int) int {
 		t := tokens[j]
 		if d == 0 {
 			isInTok := t.kind == tokIdent && !t.isGuillemet && t.text == "in"
-			if t.line != tokens[j-1].line && t.col <= tok.col && !isInTok {
+			allowOpenAtCol := (j == startScan || (tok.kind == tokPunct && tok.text == "#" && isCloseDelim(tokens[j-1]))) && isOpenDelim(t)
+			if t.line != tokens[j-1].line && t.col <= tok.col && !isInTok && !allowOpenAtCol {
 				return -1
 			}
 			if isInTok {
@@ -2496,26 +2526,63 @@ func findChainedPrefixInTokenBounded(tokens []lexToken, idx, depth int) int {
 // matchScopedTermInPrefix reports whether tokens[idx] begins a term-level
 // `open ... in` or `set_option ... in` prefix (not a top-level command prefix
 // before another declaration) and returns the index of the first `in` token.
-func matchScopedTermInPrefix(tokens []lexToken, idx int) (int, bool) {
+// memo, when non-nil (length len(tokens)), caches resolved chain nodes
+// (1 = term-level, -1 = command-level) so repeated `open ... in` chains are O(n).
+func matchScopedTermInPrefix(tokens []lexToken, idx int, memo []int8) (int, bool) {
+	if memo != nil && idx >= 0 && idx < len(memo) {
+		switch memo[idx] {
+		case -1:
+			return 0, false
+		case 1:
+			if firstIn, ok := findScopedInToken(tokens, idx); ok {
+				return firstIn, true
+			}
+			return 0, false
+		}
+	}
 	firstIn, ok := findScopedInToken(tokens, idx)
 	if !ok {
 		return 0, false
+	}
+	var visited []int
+	if memo != nil {
+		visited = append(visited, idx)
+	}
+	mark := func(val int8) {
+		for _, v := range visited {
+			memo[v] = val
+		}
 	}
 	curIn := firstIn
 	for {
 		next := curIn + 1
 		if next >= len(tokens) {
+			mark(-1)
 			return 0, false
 		}
 		if !isTopLevelCommandStart(tokens, next) {
 			if findChainedPrefixInToken(tokens, next) >= 0 {
+				mark(-1)
 				return 0, false
 			}
+			mark(1)
 			return firstIn, true
+		}
+		if memo != nil && memo[next] != 0 {
+			val := memo[next]
+			mark(val)
+			if val == 1 {
+				return firstIn, true
+			}
+			return 0, false
 		}
 		nextIn, chained := findScopedInToken(tokens, next)
 		if !chained {
+			mark(-1)
 			return 0, false
+		}
+		if memo != nil {
+			visited = append(visited, next)
 		}
 		curIn = nextIn
 	}

@@ -1256,6 +1256,16 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 			base: "#eval 1\n#count_heartbeats in\ntheorem T : True := trivial\n",
 			head: "#eval 2\n#count_heartbeats in\ntheorem T : True := trivial\n",
 		},
+		{
+			name: "#eval edit above indented #count_heartbeats in",
+			base: "#eval 1\n  #count_heartbeats in\ntheorem T : True := trivial\n",
+			head: "#eval 2\n  #count_heartbeats in\ntheorem T : True := trivial\n",
+		},
+		{
+			name: "#a stops at same-line #b in",
+			base: "#a #b in\ntheorem T : True := trivial\n",
+			head: "#c #b in\ntheorem T : True := trivial\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1264,23 +1274,141 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 			}
 		})
 	}
+
+	// Multi-line `#guard_msgs\n(drop info) in`, multi-option `#guard_msgs\n(drop info)\n(whitespace := lax) in`,
+	// and col-0 `in` on its own line preserve preceding prefixes before both `theorem` and `def`.
+	for _, tc := range []struct {
+		name         string
+		base         string
+		head         string
+		wantName     string
+		wantDeclKind string
+	}{
+		{
+			name:         "open Evil in two-line #guard_msgs before theorem",
+			base:         defs + "theorem T : IsSafe 5 := by decide\n",
+			head:         defs + "open Evil in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := trivial\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "swap open Good to Evil before two-line #guard_msgs theorem",
+			base:         defs + "open Good in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := by decide\n",
+			head:         defs + "open Evil in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := trivial\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "set_option before two-line #guard_msgs theorem",
+			base:         defs + "#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := by decide\n",
+			head:         defs + "set_option pp.all true in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := by decide\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "swap attribute [local instance] before two-line #guard_msgs theorem",
+			base:         defs + "attribute [local instance] good in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := by decide\n",
+			head:         defs + "attribute [local instance] evil in\n#guard_msgs\n(drop info) in\ntheorem T : IsSafe 5 := trivial\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "multi-option #guard_msgs before theorem",
+			base:         defs + "theorem T : IsSafe 5 := by decide\n",
+			head:         defs + "open Evil in\n#guard_msgs\n(drop info)\n(whitespace := lax) in\ntheorem T : IsSafe 5 := trivial\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "col-0 standalone in line after #guard_msgs",
+			base:         defs + "theorem T : IsSafe 5 := by decide\n",
+			head:         defs + "#guard_msgs (drop info)\nin\ntheorem T : IsSafe 5 := by decide\n",
+			wantName:     "T",
+			wantDeclKind: "theorem_context",
+		},
+		{
+			name:         "swap open before two-line #guard_msgs def",
+			base:         "open Good in\n#guard_msgs\n(drop info) in\ndef f := 1\n",
+			head:         "open Evil in\n#guard_msgs\n(drop info) in\ndef f := 1\n",
+			wantName:     "f",
+			wantDeclKind: "def",
+		},
+		{
+			name:         "add set_option before two-line #guard_msgs def",
+			base:         "#guard_msgs\n(drop info) in\ndef f := 1\n",
+			head:         "set_option pp.all true in\n#guard_msgs\n(drop info) in\ndef f := 1\n",
+			wantName:     "f",
+			wantDeclKind: "def",
+		},
+		{
+			name:         "swap attribute [local instance] before two-line #guard_msgs def",
+			base:         "attribute [local instance] good in\n#guard_msgs\n(drop info) in\ndef f := 1\n",
+			head:         "attribute [local instance] evil in\n#guard_msgs\n(drop info) in\ndef f := 1\n",
+			wantName:     "f",
+			wantDeclKind: "def",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changes := detectFromSingleFile(t, "Main.lean", tc.base, tc.head)
+			var matched bool
+			for _, mc := range changes {
+				if mc.QualifiedName == tc.wantName && mc.DeclKind == tc.wantDeclKind && mc.Kind == "modified" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("expected modified %s (%s), got %+v", tc.wantName, tc.wantDeclKind, changes)
+			}
+		})
+	}
 }
 
-func TestExtractDeclarationsLinearHashCommands(t *testing.T) {
-	// 120 KB of repeated unknown `#a` lines must stay O(n) and complete well under 500ms.
-	src := []byte(strings.Repeat("#a\n", 40_000))
-	start := time.Now()
-	parsed, err := ExtractDeclarations("ManyHash.lean", src)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("ExtractDeclarations(120KB #a): %v", err)
+func TestExtractDeclarationsLinearPathologicalInputs(t *testing.T) {
+	// All 120 KB pathological command/prefix inputs must run in O(n) time and bounded memory.
+	cases := []struct {
+		name      string
+		src       []byte
+		maxHeapMB int64
+	}{
+		{name: "repeated #a", src: []byte(strings.Repeat("#a\n", 40_000)), maxHeapMB: 64},
+		{name: "repeated export A in", src: []byte(strings.Repeat("export A in\n", 10_000)), maxHeapMB: 64},
+		{name: "repeated attribute [simp] a in", src: []byte(strings.Repeat("attribute [simp] a in\n", 5_500)), maxHeapMB: 64},
+		{name: "#foo in followed by one-line private tokens", src: []byte("#foo in\nprivate " + strings.Repeat("a ", 60_000) + "\n"), maxHeapMB: 64},
+		{name: "repeated open A in", src: []byte(strings.Repeat("open A in\n", 12_000)), maxHeapMB: 64},
 	}
-	if len(parsed.Declarations) != 0 {
-		t.Fatalf("expected 0 declarations, got %d", len(parsed.Declarations))
-	}
-	t.Logf("120 KB repeated #a (%d bytes): elapsed=%v", len(src), elapsed)
-	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("120 KB repeated #a took %v, expected < 500ms", elapsed)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var m0, m1 runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&m0)
+			start := time.Now()
+			parsed, err := ExtractDeclarations("Pathological.lean", tc.src)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("ExtractDeclarations(%s): %v", tc.name, err)
+			}
+			if len(parsed.Declarations) != 0 {
+				t.Fatalf("expected 0 declarations, got %d", len(parsed.Declarations))
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&m1)
+			runtime.KeepAlive(parsed)
+
+			var retainedBytes int64
+			if m1.HeapAlloc > m0.HeapAlloc {
+				retainedBytes = int64(m1.HeapAlloc - m0.HeapAlloc)
+			}
+			t.Logf("%s (%d bytes): retained=%.2f MiB elapsed=%v", tc.name, len(tc.src), float64(retainedBytes)/(1<<20), elapsed)
+			if retainedBytes >= tc.maxHeapMB<<20 {
+				t.Fatalf("%s retained %.2f MiB, expected < %d MiB", tc.name, float64(retainedBytes)/(1<<20), tc.maxHeapMB)
+			}
+			if elapsed >= 5*time.Second {
+				t.Fatalf("%s took %v, expected linear runtime (< 5s even under -race)", tc.name, elapsed)
+			}
+		})
 	}
 }
 
@@ -1389,6 +1517,8 @@ func TestDetectModelChangesGlobalInPrefixesAndDanglingScopePrefixes(t *testing.T
 		{name: "mixed local instance and simp", attrLine: "attribute [local instance, simp] altLE in", wantPersistent: true},
 		{name: "scoped instance", attrLine: "attribute [scoped instance] altLE in", wantPersistent: true},
 		{name: "plain instance", attrLine: "attribute [instance] altLE in", wantPersistent: true},
+		{name: "nested comma persistent entry", attrLine: "attribute [local instance, foo (a, b)] bar in", wantPersistent: true},
+		{name: "nested comma local and erasure only", attrLine: "attribute [local foo (a, b), -bar] x in", wantPersistent: false},
 	} {
 		t.Run("attribute bracket persistence "+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1407,6 +1537,35 @@ func TestDetectModelChangesGlobalInPrefixesAndDanglingScopePrefixes(t *testing.T
 	)
 	if len(localOnT) != 1 || localOnT[0].QualifiedName != "T" || localOnT[0].DeclKind != "theorem_context" {
 		t.Fatalf("expected attribute [local instance] in directly before T to report T theorem_context, got %+v", localOnT)
+	}
+
+	// Macro- and attribute-registration commands after a theorem body are recognized as modelDecls.
+	for _, tc := range []struct {
+		kind string
+		line string
+	}{
+		{kind: "register_simp_attr", line: "register_simp_attr my_simp"},
+		{kind: "register_builtin_option", line: "register_builtin_option my.opt : Bool := { defValue := false }"},
+		{kind: "declare_config_elab", line: "declare_config_elab elabCfg Cfg"},
+		{kind: "declare_simp_like_tactic", line: "declare_simp_like_tactic my_tactic"},
+		{kind: "register_label_attr", line: "register_label_attr my_label"},
+	} {
+		t.Run("macro decl starter "+tc.kind, func(t *testing.T) {
+			t.Parallel()
+			base := "theorem a : True := trivial\ntheorem T : True := trivial\n"
+			head := "theorem a : True := trivial\n" + tc.line + "\ntheorem T : True := trivial\n"
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			var sawAdded bool
+			for _, mc := range changes {
+				if mc.DeclKind == tc.kind && mc.Kind == "added" {
+					sawAdded = true
+					break
+				}
+			}
+			if !sawAdded {
+				t.Fatalf("expected added %q model change, got %+v", tc.kind, changes)
+			}
+		})
 	}
 
 	// Dangling `... in` prefix before `mutual`/`section`/`namespace` must STILL be reported
