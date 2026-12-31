@@ -194,6 +194,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	targetsCSV := fs.String("targets", "", "comma-separated target file paths or globs")
 	rulesCSV := fs.String("rules", "", "comma-separated expected rule IDs")
 	noExec := fs.Bool("no-exec", false, "skip working-dir build/test/custom verify commands (emits unknown with reason_code exec_disabled)")
+	approveModelChanges := fs.Bool("approve-model-changes", false, "explicitly approve disclosed proof model changes since base for this verification")
 	challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent")
 	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template")
 	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
@@ -345,6 +346,7 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		Targets:                 targets,
 		Rules:                   rules,
 		NoExec:                  *noExec,
+		ApproveModelChanges:     *approveModelChanges,
 		Challenger:              *challenger,
 		ChallengerCmd:           *challengerCmd,
 		ChallengerModel:         *challengerModel,

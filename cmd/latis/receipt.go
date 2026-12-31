@@ -46,6 +46,7 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 	requireSignature := fs.Bool("require-signature", false, "reject receipts without a verified signature")
 	requireVerified := fs.Bool("require-verified", false, "exit 0 only when the receipt satisfies full change acceptance")
 	allowExec := fs.Bool("allow-exec", false, "permit executing environmental verify commands during --replay (requires --replay)")
+	approveModelChanges := fs.Bool("approve-model-changes", false, "explicitly approve disclosed model_changes carried by the receipt (requires owner review)")
 	jsonOut := fs.Bool("json", false, "print structured JSON verification result to stdout")
 
 	posArgs, err := parseInterleavedFlags(fs, args)
@@ -90,6 +91,7 @@ func runReceiptVerify(ctx context.Context, args []string) (int, error) {
 		RequiredManifestPath: *requiredManifest,
 		Replay:               *replay,
 		AllowExec:            *allowExec,
+		ApproveModelChanges:  *approveModelChanges,
 	})
 	if err != nil {
 		return 2, err

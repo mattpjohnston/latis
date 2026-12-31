@@ -67,15 +67,11 @@ func ParseSpec(relPath string, data []byte) (ParsedFile, error) {
 		return ParsedFile{}, err
 	}
 
-	decls, imports, err := extractQuintDeclarations(relPath, tokens)
+	parsed, err := extractQuintDeclarations(relPath, tokens)
 	if err != nil {
 		return ParsedFile{}, err
 	}
-	return ParsedFile{
-		RelPath:      relPath,
-		Declarations: decls,
-		Imports:      imports,
-	}, nil
+	return parsed, nil
 }
 
 func isASCIIHex(b byte) bool {
@@ -427,12 +423,61 @@ func bracketsMatch(open, close byte) bool {
 		(open == '[' && close == ']')
 }
 
+// isObservationDeclStart reports whether tokens[idx] starts a module-level
+// `observation` declaration (`observation name [(params)] [: type] = ...`)
+// rather than an identifier named `observation` inside an expression.
+func isObservationDeclStart(tokens []qntToken, idx int) bool {
+	if idx >= len(tokens) || tokens[idx].kind != tokIdent || tokens[idx].text != "observation" {
+		return false
+	}
+	if idx+1 >= len(tokens) || tokens[idx+1].kind != tokIdent ||
+		quintDeclStarters[tokens[idx+1].text] || tokens[idx+1].text == "pure" {
+		return false
+	}
+	_, k, ok := consumeQualifiedIdent(tokens, idx+1)
+	if !ok {
+		return false
+	}
+	if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "(" {
+		endP, ok := findMatchingDelimiter(tokens, k, "(", ")")
+		if !ok {
+			return false
+		}
+		k = endP + 1
+	}
+	if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == ":" {
+		k++
+		for d := 0; k < len(tokens); k++ {
+			t := tokens[k]
+			if d == 0 {
+				if t.kind == tokPunct && t.text == "=" {
+					return true
+				}
+				if (t.kind == tokPunct && (t.text == "}" || t.text == ";")) ||
+					(t.kind == tokIdent && quintDeclStarters[t.text]) ||
+					(t.kind == tokIdent && t.text == "observation" && k+1 < len(tokens) && tokens[k+1].kind == tokIdent) {
+					return false
+				}
+			}
+			if t.kind == tokPunct {
+				if t.text == "{" || t.text == "(" || t.text == "[" {
+					d++
+				} else if (t.text == "}" || t.text == ")" || t.text == "]") && d > 0 {
+					d--
+				}
+			}
+		}
+		return false
+	}
+	return k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "="
+}
+
 func isModuleDeclBoundary(tokens []qntToken, idx int) bool {
 	tok := tokens[idx]
 	if tok.kind != tokIdent {
 		return false
 	}
-	if quintDeclStarters[tok.text] {
+	if quintDeclStarters[tok.text] || isObservationDeclStart(tokens, idx) {
 		return true
 	}
 	// Treat `pure` as a declaration starter only when followed by `val` or `def`.
@@ -457,9 +502,46 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 	return strings.Join(parts, "::"), i, true
 }
 
-func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration, []string, error) {
+// scanRunDeclEnd advances linearly past a module-level `run` declaration
+// header and body, skipping balanced delimiter groups and stopping at depth 0
+// on `}`, `;` (consuming one optional trailing `;`), or any module declaration
+// boundary. This is an intentional fail-closed boundary: unbraced `run` bodies
+// containing local `val`/`def`/`action` bindings stop conservatively so a
+// following module-level `val`/`invariant`/helper can never be swallowed,
+// while braced `run` bodies (`run name = { ... }`) and simple unbraced `run`
+// expressions emit zero model_changes.
+func scanRunDeclEnd(tokens []qntToken, runIdx int) int {
+	j := runIdx + 1
+	for brDepth := 0; j < len(tokens); j++ {
+		t := tokens[j]
+		if brDepth == 0 {
+			if t.kind == tokPunct && t.text == "}" {
+				return j
+			}
+			if t.kind == tokPunct && t.text == ";" {
+				return j + 1
+			}
+			if isModuleDeclBoundary(tokens, j) {
+				return j
+			}
+		}
+		if t.kind == tokPunct {
+			switch t.text {
+			case "{", "(", "[":
+				brDepth++
+			case "}", ")", "]":
+				if brDepth > 0 {
+					brDepth--
+				}
+			}
+		}
+	}
+	return j
+}
+
+func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, error) {
 	var decls []Declaration
-	var imports []string
+	var imports, rawImports, declaredModules, modelExtras []string
 	var modules []moduleFrame
 	depth := 0
 
@@ -487,47 +569,104 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 			if tok.kind == tokIdent && tok.text == "module" {
 				modName, nextIdx, ok := consumeQualifiedIdent(tokens, i+1)
 				if !ok {
-					return nil, nil, fmt.Errorf("%s:%d: malformed module declaration (missing name)", relPath, tok.line)
+					return ParsedFile{}, fmt.Errorf("%s:%d: malformed module declaration (missing name)", relPath, tok.line)
 				}
 				if nextIdx < len(tokens) && tokens[nextIdx].kind == tokPunct && tokens[nextIdx].text == "{" {
 					depth++
 					modules = append(modules, moduleFrame{name: modName, depth: depth})
+					declaredModules = append(declaredModules, currentModuleName())
 					i = nextIdx + 1
 					continue
 				}
-				// Module instantiation/alias (`module M = Base(...)`) does not open a brace scope.
-				i = nextIdx
+				if nextIdx >= len(tokens) || tokens[nextIdx].kind != tokPunct || tokens[nextIdx].text != "=" {
+					i = nextIdx
+					continue
+				}
+				// Fall through to shared import/export/module-instantiation scanner below.
+			}
+
+			if tok.kind == tokIdent && tok.text == "run" {
+				i = scanRunDeclEnd(tokens, i)
 				continue
 			}
 
-			if tok.kind == tokIdent && tok.text == "import" {
+			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module" ||
+				tok.text == "const" || tok.text == "var" || tok.text == "type" || isObservationDeclStart(tokens, i)) {
 				j := i + 1
-				impDepth := 0
+				brDepth := 0
+				fromPath := ""
+				stmtEnd := -1
+				var hdr []string
+				isDir := tok.text == "import" || tok.text == "export" || tok.text == "module"
+				if isDir {
+					hdr = []string{tok.text}
+				}
+				joinNext := false
 				for j < len(tokens) {
 					t := tokens[j]
-					if impDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
+					if brDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
 						break
 					}
 					if t.kind == tokPunct {
 						if t.text == "{" || t.text == "(" || t.text == "[" {
-							impDepth++
-						} else if (t.text == "}" || t.text == ")" || t.text == "]") && impDepth > 0 {
-							impDepth--
+							brDepth++
+						} else if (t.text == "}" || t.text == ")" || t.text == "]") && brDepth > 0 {
+							brDepth--
 						}
 					}
-					if impDepth == 0 && t.kind == tokIdent && t.text == "from" {
+					if tok.text == "import" && brDepth == 0 && t.kind == tokIdent && t.text == "from" {
 						if j+1 >= len(tokens) || tokens[j+1].kind != tokString {
-							return nil, nil, fmt.Errorf("%s:%d: malformed import from clause (expected string literal)", relPath, t.line)
+							return ParsedFile{}, fmt.Errorf("%s:%d: malformed import from clause (expected string literal)", relPath, t.line)
 						}
 						unquoted, uErr := unquoteQuintString(tokens[j+1].text)
 						if uErr != nil || unquoted == "" {
-							return nil, nil, fmt.Errorf("%s:%d: invalid import path %s", relPath, t.line, tokens[j+1].text)
+							return ParsedFile{}, fmt.Errorf("%s:%d: invalid import path %s", relPath, t.line, tokens[j+1].text)
 						}
 						imports = append(imports, unquoted)
+						fromPath = unquoted
+						stmtEnd = j
 						j += 2
 						continue
 					}
+					if isDir && brDepth == 0 && stmtEnd < 0 && (t.kind != tokPunct || (t.text != "(" && t.text != ")")) {
+						switch {
+						case t.kind == tokPunct && t.text == "::":
+							joinNext = true
+						case joinNext:
+							hdr[len(hdr)-1] += "::" + t.text
+							joinNext = false
+						default:
+							hdr = append(hdr, t.text)
+						}
+					}
 					j++
+				}
+				if stmtEnd < 0 {
+					stmtEnd = j
+				}
+				if isDir {
+					src, alias := "", ""
+					if len(hdr) >= 4 && hdr[0] == "module" && hdr[2] == "=" {
+						src, alias = hdr[3], hdr[1]
+					} else if len(hdr) >= 2 && hdr[0] != "module" {
+						src = hdr[1]
+						if len(hdr) >= 4 && hdr[2] == "as" {
+							alias = hdr[3]
+						} else if len(hdr) == 2 {
+							alias = src
+						}
+					}
+					stmt := joinNormalizedTokens(tokens[i:stmtEnd])
+					if fromPath != "" {
+						stmt += " from " + strconv.Quote(fromPath)
+					}
+					rawImports = append(rawImports, currentModuleName()+"\x00"+fromPath+"\x00"+src+"\x00"+alias+"\x00"+stmt)
+				} else {
+					name, _, ok := consumeQualifiedIdent(tokens, i+1)
+					if !ok {
+						name = tok.text
+					}
+					modelExtras = append(modelExtras, currentModuleName()+"\x00"+tok.text+"\x00"+name+"\x00"+joinNormalizedTokens(tokens[i:j]))
 				}
 				i = j
 				continue
@@ -547,7 +686,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 				if kind, ok := trackedKeywordKind(tok.text); ok {
 					decl, nextIdx, err := parseTrackedDeclaration(relPath, currentModuleName(), kind, pure, declLine, tokens, i, depth)
 					if err != nil {
-						return nil, nil, err
+						return ParsedFile{}, err
 					}
 					decls = append(decls, decl)
 					i = nextIdx
@@ -574,7 +713,15 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) ([]Declaration,
 	}
 
 	sort.Strings(imports)
-	return decls, compactStrings(imports), nil
+	sort.Strings(declaredModules)
+	return ParsedFile{
+		RelPath:      relPath,
+		Declarations: decls,
+		Imports:      compactStrings(imports),
+		modules:      compactStrings(declaredModules),
+		modelExtras:  modelExtras,
+		rawImports:   rawImports,
+	}, nil
 }
 
 func compactStrings(sorted []string) []string {
@@ -679,8 +826,7 @@ func parseTrackedDeclaration(
 	bodyStart := eqIdx + 1
 	bodyEnd := bodyStart
 	depth = baseDepth
-	inLocalBinding := false
-	localOK := true // Allow unbraced local `val`/`def`/`pure`/`nondet` immediately after '=' or after ';' ending a local binding.
+	localOK := true // Allow a single unbraced local `val`/`def`/`pure`/`nondet` only immediately after '='.
 	for bodyEnd < len(tokens) {
 		t := tokens[bodyEnd]
 		if depth == baseDepth {
@@ -691,20 +837,18 @@ func parseTrackedDeclaration(
 				(t.text == "pure" && bodyEnd+1 < len(tokens) && tokens[bodyEnd+1].kind == tokIdent &&
 					(tokens[bodyEnd+1].text == "val" || tokens[bodyEnd+1].text == "def")))
 			if localOK && isLocalStarter {
-				inLocalBinding = true
 				localOK = false
-				bodyEnd++
+				if t.text == "pure" {
+					bodyEnd += 2
+				} else {
+					bodyEnd++
+				}
 				continue
 			}
 			if isModuleDeclBoundary(tokens, bodyEnd) {
 				break
 			}
-			if t.kind == tokPunct && t.text == ";" {
-				localOK = inLocalBinding
-				inLocalBinding = false
-			} else {
-				localOK = false
-			}
+			localOK = false
 		}
 		if t.kind == tokPunct {
 			switch t.text {
@@ -797,7 +941,7 @@ func IsInvariantNamedVal(name string) bool {
 		strings.HasSuffix(name, "_inv")
 }
 
-func matchesRequestedInvariant(d Declaration, requested []string) bool {
+func matchesRequestedInvariant(d *Declaration, requested []string) bool {
 	for _, req := range requested {
 		if d.FullName == req {
 			return true
@@ -809,10 +953,10 @@ func matchesRequestedInvariant(d Declaration, requested []string) bool {
 	return false
 }
 
-// IsTrackedSpecDeclaration reports whether d is protected by base-ref anti-drift
+// isTrackedSpecDecl reports whether d is protected by base-ref anti-drift
 // and static vacuity checks. Changes to `action` and helper `def` declarations
 // remain allowed unless explicitly listed in requestedInvariants.
-func IsTrackedSpecDeclaration(d Declaration, requestedInvariants []string) bool {
+func isTrackedSpecDecl(d *Declaration, requestedInvariants []string) bool {
 	if d.Kind == DeclInvariant || d.Kind == DeclTemporal || d.Kind == DeclAssume {
 		return true
 	}
@@ -1055,8 +1199,9 @@ func CheckVacuity(decls []Declaration, requestedInvariants []string) []VacuityVi
 		return sortedDecls[i].FullName < sortedDecls[j].FullName
 	})
 
-	for _, d := range sortedDecls {
-		if !IsTrackedSpecDeclaration(d, requestedInvariants) {
+	for i := range sortedDecls {
+		d := &sortedDecls[i]
+		if !isTrackedSpecDecl(d, requestedInvariants) {
 			continue
 		}
 		if isVacuouslyTrueBody(d.BodyNormalized) {
@@ -1088,12 +1233,13 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 
 	group := func(decls []Declaration) map[declKey][]Declaration {
 		m := make(map[declKey][]Declaration)
-		for _, d := range decls {
-			if !IsTrackedSpecDeclaration(d, requestedInvariants) {
+		for i := range decls {
+			d := &decls[i]
+			if !isTrackedSpecDecl(d, requestedInvariants) {
 				continue
 			}
 			k := declKey{file: d.File, module: d.Module, kind: d.Kind, name: d.Name}
-			m[k] = append(m[k], d)
+			m[k] = append(m[k], *d)
 		}
 		for k := range m {
 			list := m[k]
@@ -1114,6 +1260,13 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 	keys := make([]declKey, 0, len(baseMap))
 	for k := range baseMap {
 		keys = append(keys, k)
+	}
+	for k := range headMap {
+		if k.kind == DeclAssume {
+			if _, exists := baseMap[k]; !exists {
+				keys = append(keys, k)
+			}
+		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].file != keys[j].file {
@@ -1154,7 +1307,7 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 			continue
 		}
 
-		if k.name != "_" && len(headList) > len(baseList) {
+		if k.kind != DeclAssume && k.name != "_" && len(headList) > len(baseList) {
 			violations = append(violations, DriftViolation{
 				Kind:          "duplicate_shadow",
 				Name:          name,
@@ -1220,6 +1373,24 @@ func CompareSpecDeclarations(baseDecls, headDecls []Declaration, requestedInvari
 				HeadSignature: headSig,
 				Detail:        detail,
 			})
+		}
+
+		// Adding assumptions weakens verified requirements, so any extra anonymous
+		// or duplicate assume entries in head fail anti-drift.
+		if k.kind == DeclAssume {
+			for j, h := range headList {
+				if matched[j] {
+					continue
+				}
+				violations = append(violations, DriftViolation{
+					Kind:          "added",
+					Name:          name,
+					DeclKind:      DeclAssume,
+					HeadFile:      h.File,
+					HeadSignature: h.SignatureNormalized,
+					Detail:        fmt.Sprintf("assume %s in %s was added relative to base", name, k.file),
+				})
+			}
 		}
 	}
 

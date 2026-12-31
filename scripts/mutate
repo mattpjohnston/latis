@@ -653,8 +653,8 @@ run_mutant \
 run_mutant \
   "receipt-scope-narrowed-guard" \
   "internal/receipt/verify.go" \
-  "if in.ScopeCompleteness != ScopeComplete {" \
-  "if false && in.ScopeCompleteness != ScopeComplete {" \
+  "if res.ScopeCompleteness != ScopeComplete {" \
+  "if false && res.ScopeCompleteness != ScopeComplete {" \
   "./internal/receipt" \
   "-run" "TestEvaluateAcceptance"
 
@@ -845,8 +845,8 @@ run_mutant \
 run_mutant \
   "quintgate-invariant-antidrift-guard" \
   "internal/quintgate/verify.go" \
-  "if len(drift) > 0 {" \
-  "if false && len(drift) > 0 {" \
+  "if d := CompareSpecDeclarations(baseProj.decls, headProj.decls, trackedNames); len(d) > 0 {" \
+  "if d := CompareSpecDeclarations(baseProj.decls, headProj.decls, trackedNames); false && len(d) > 0 {" \
   "./internal/quintgate" \
   "-run" "TestVerifyProjectGitAntiDriftPriority"
 

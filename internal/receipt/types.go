@@ -31,6 +31,10 @@ const (
 	MaxReceiptBytes = 8 * 1024 * 1024
 	// MaxManifestBytes caps the maximum size of a required-checks manifest read from disk.
 	MaxManifestBytes = 1 * 1024 * 1024
+	// ModelChangedAssumption records that verified transition-system or model declarations
+	// changed between base and head and therefore require explicit owner approval before
+	// automated change acceptance.
+	ModelChangedAssumption = "model_changed_since_base"
 )
 
 // DefaultCoreChecks returns the baseline core verification checks required in every receipt.

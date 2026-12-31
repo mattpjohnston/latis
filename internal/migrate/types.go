@@ -3,6 +3,7 @@ package migrate
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -190,6 +191,7 @@ type CheckResult struct {
 	basePolicyDigest string
 	headPolicyDigest string
 	obligation       *receipt.ObligationEntry
+	modelChanges     json.RawMessage
 }
 
 // AttemptTrace preserves the full factual evidence trace of a single remediation attempt.

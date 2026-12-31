@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -39,6 +40,7 @@ type VerifyStepOptions struct {
 	Targets                 []string
 	Rules                   []model.RuleID
 	NoExec                  bool
+	ApproveModelChanges     bool
 	Challenger              string
 	ChallengerCmd           string
 	ChallengerModel         string
@@ -105,6 +107,7 @@ type VerifyStepReport struct {
 	ScopeOverridden  bool                       `json:"scope_overridden,omitempty"`
 	ChangedFiles     []string                   `json:"changed_files"`
 	ProofConfig      *receipt.ProofConfig       `json:"proof_config,omitempty"`
+	ModelChanges     json.RawMessage            `json:"model_changes,omitempty"`
 	Checks           []CheckResult              `json:"checks"`
 	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
 	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
@@ -406,11 +409,13 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 
 	checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{
-		noExec:           opts.NoExec,
-		evalNow:          evalNow,
-		requiredManifest: explicitManifest,
-		proofConfig:      cloneProofConfig(proofCfg),
-		latisVersion:     opts.LatisVersion,
+		noExec:              opts.NoExec,
+		approveModelChanges: opts.ApproveModelChanges,
+		evalNow:             evalNow,
+		requiredManifest:    explicitManifest,
+		proofConfig:         cloneProofConfig(proofCfg),
+		latisVersion:        opts.LatisVersion,
+		lookPath:            opts.LookPath,
 	})
 	if proofCfg != nil && proofCfg.SSHDSemanticDiff {
 		proofCfg.SSHDConfigs = extractSSHDSemanticDiffConfigs(checks)
@@ -441,6 +446,11 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		changed = []string{}
 	}
 
+	modelChanges, mcErr := canonicalModelChanges(nil, checks)
+	if mcErr != nil {
+		return nil, fmt.Errorf("encode model_changes: %w", mcErr)
+	}
+
 	rep := &VerifyStepReport{
 		SchemaVersion:    VerifyStepSchemaVersion,
 		Verdict:          computeVerifyVerdict(checks),
@@ -463,6 +473,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		ScopeOverridden:  scopeOverridden,
 		ChangedFiles:     changed,
 		ProofConfig:      cloneProofConfig(proofCfg),
+		ModelChanges:     modelChanges,
 		Checks:           checks,
 		Challenger:       chalRes,
 		ElapsedMS:        elapsedMS(start),
@@ -855,6 +866,9 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		if hasUnknownAgentPolicyDiff(r.Checks) {
 			b.WriteString("\nNext: review the repaired `.latis/agent-policy.json` with a human reviewer and merge manually (automatic non-expansion proof requires a valid base policy).\n")
 		}
+		if len(r.ModelChanges) > 0 {
+			b.WriteString("\nNext: proof model declarations changed since base; inspect `model_changes` and re-run with `--approve-model-changes` only after owner review.\n")
+		}
 		if r.ExecutionMode == "passive" && hasCheckWithReason(r.Checks, model.ReasonExecDisabled) {
 			if r.RetryCommand == "" && r.inMemoryPlan {
 				b.WriteString("\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment with the original plan file.\n")
@@ -950,6 +964,9 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--policy-diff-path", opts.PolicyDiffPath)
 	add("--policy-diff-format", opts.PolicyDiffFormat)
 	add("--policy-diff-obligation-id", opts.PolicyDiffObligationID)
+	if opts.ApproveModelChanges {
+		args = append(args, "--approve-model-changes")
+	}
 	add("--receipt", opts.ReceiptPath)
 	return strings.Join(args, " ")
 }

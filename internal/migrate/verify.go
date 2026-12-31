@@ -254,11 +254,13 @@ func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy
 }
 
 type verifyStepOptions struct {
-	noExec           bool
-	evalNow          time.Time
-	requiredManifest *receipt.RequiredManifest
-	proofConfig      *receipt.ProofConfig
-	latisVersion     string
+	noExec              bool
+	approveModelChanges bool
+	evalNow             time.Time
+	requiredManifest    *receipt.RequiredManifest
+	proofConfig         *receipt.ProofConfig
+	latisVersion        string
+	lookPath            func(string) (string, error)
 }
 
 // verifyStepAtCommit binds every deterministic verification check to exact immutable
@@ -440,7 +442,7 @@ func runProofChecksAtCommit(
 	}
 
 	if cfg.QuintDir != "" {
-		checks = append(checks, checkQuintGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
+		checks = append(checks, checkQuintGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec, vopts.approveModelChanges, vopts.lookPath))
 	}
 
 	if cfg.VerusDir != "" {
@@ -1120,6 +1122,8 @@ func checkQuintGateAtCommit(
 	cfg *receipt.ProofConfig,
 	latisVersion string,
 	noExec bool,
+	approveModelChanges bool,
+	lookPath func(string) (string, error),
 ) CheckResult {
 	quintRelDir := cfg.QuintDir
 	if quintRelDir == "." {
@@ -1140,16 +1144,38 @@ func checkQuintGateAtCommit(
 		InductiveInvariant: cfg.QuintInductiveInvariant,
 		NoExec:             noExec,
 		LatisVersion:       latisVersion,
+		LookPath:           lookPath,
 	})
 	ob := res.Obligation
+	var modelChangesRaw []byte
+	if len(res.ModelChanges) > 0 {
+		if raw, err := receipt.CanonicalJSON(res.ModelChanges); err == nil {
+			modelChangesRaw = raw
+		}
+		if !approveModelChanges && (res.Outcome == model.OutcomeProven || res.Outcome == model.OutcomeUnknown) {
+			ob.Coverage.CompleteForScope = false
+			ob.Coverage.Unsupported = sortedUniqueStrings(append(slices.Clone(ob.Coverage.Unsupported), receipt.ModelChangedAssumption))
+			countLabel := model.FormatCount(len(res.ModelChanges), "model change", "model changes")
+			if res.Outcome == model.OutcomeProven {
+				res.Outcome = model.OutcomeUnknown
+				res.ReasonCode = model.ReasonIncompleteInputs
+				res.Summary = "quint model changed since base (" + countLabel + "); head model verified, but owner review and explicit --approve-model-changes are required"
+				ob.Outcome = model.OutcomeUnknown
+				ob.ReasonCode = model.ReasonIncompleteInputs
+			} else {
+				res.Summary += " (" + countLabel + " since base require owner review)"
+			}
+		}
+	}
 	chk := CheckResult{
 		Name:           "quint-gate",
 		Passed:         res.Outcome == model.OutcomeProven,
 		Outcome:        res.Outcome,
 		ReasonCode:     res.ReasonCode,
-		EvidenceMethod: res.Obligation.Method,
+		EvidenceMethod: ob.Method,
 		Counterexample: res.Counterexample,
 		obligation:     &ob,
+		modelChanges:   modelChangesRaw,
 	}
 	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
 		chk.FailureCode = model.FailureSpecDrift

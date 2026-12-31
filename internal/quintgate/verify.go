@@ -94,6 +94,12 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	var invariants []string
 	var inductiveInv string
+	var modelChanges []ModelChange
+	var baseProj, headProj loadedProject
+	var drift []DriftViolation
+	var vacuity []VacuityViolation
+	var ce *model.Counterexample
+	var combined strings.Builder
 	verMode := "bounded"
 
 	finalize := func(
@@ -101,17 +107,18 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		reason model.ReasonCode,
 		method model.EvidenceMethod,
 		summary string,
-		filesChecked int,
-		declsChecked int,
-		drift []DriftViolation,
-		vacuity []VacuityViolation,
-		ce *model.Counterexample,
-		buildOut string,
-		complete bool,
-		unsupported []string,
+		unsupportedTag string,
 		evidenceDigest string,
 	) Result {
 		assumptions := buildAssumptions(verMode, invariants, opts.MaxSteps, inductiveInv)
+		if len(modelChanges) > 0 {
+			assumptions = append(assumptions, receipt.ModelChangedAssumption)
+			sort.Strings(assumptions)
+		}
+		var unsupported []string
+		if unsupportedTag != "" {
+			unsupported = []string{unsupportedTag}
+		}
 		ob := receipt.ObligationEntry{
 			ID:              obligationID,
 			ProvenanceClass: model.ProvenanceIndependentlyVerified,
@@ -123,7 +130,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				Name: "quint",
 			},
 			Coverage: receipt.ObligationCoverage{
-				CompleteForScope: complete,
+				CompleteForScope: outcome == model.OutcomeProven,
 				Unsupported:      unsupported,
 			},
 			Assumptions: assumptions,
@@ -146,12 +153,13 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			Invariants:          slices.Clone(invariants),
 			MaxSteps:            opts.MaxSteps,
 			InductiveInvariant:  inductiveInv,
-			FilesChecked:        filesChecked,
-			DeclarationsChecked: declsChecked,
+			FilesChecked:        len(headProj.files),
+			DeclarationsChecked: len(headProj.decls),
 			DriftViolations:     drift,
 			VacuityViolations:   vacuity,
+			ModelChanges:        modelChanges,
 			Counterexample:      ce,
-			BuildOutput:         model.TruncateUTF8(buildOut, MaxBuildOutputBytes, "\n... (output truncated)"),
+			BuildOutput:         model.TruncateUTF8(combined.String(), MaxBuildOutputBytes, "\n... (output truncated)"),
 			ElapsedMS:           float64(time.Since(start).Microseconds()) / 1000.0,
 			Obligation:          ob,
 		}
@@ -160,16 +168,16 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	var err error
 	invariants, err = validateNameList("invariants", opts.Invariants)
 	if err != nil {
-		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, err.Error(), 0, 0, nil, nil, nil, "", false, nil, "")
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, err.Error(), "", "")
 	}
 	for _, inv := range invariants {
 		if nameErr := ValidateInvariantName(inv); nameErr != nil {
-			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, nameErr.Error(), 0, 0, nil, nil, nil, "", false, nil, "")
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, nameErr.Error(), "", "")
 		}
 	}
 	inductiveInv, err = validateSingleOptionalName("inductive_invariant", opts.InductiveInvariant)
 	if err != nil {
-		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, err.Error(), 0, 0, nil, nil, nil, "", false, nil, "")
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, err.Error(), "", "")
 	}
 	if inductiveInv != "" && len(invariants) > 0 {
 		verMode = "inductive+bounded"
@@ -177,11 +185,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		verMode = "inductive"
 	}
 	if opts.MaxSteps < 0 {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-			fmt.Sprintf("max_steps %d must be >= 0", opts.MaxSteps),
-			0, 0, nil, nil, nil, "", false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, fmt.Sprintf("max_steps %d must be >= 0", opts.MaxSteps), "", "")
 	}
 
 	trackedNames := slices.Clone(invariants)
@@ -195,315 +199,171 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	gitMode := hasRepo && hasBase && hasHead
 
 	if (hasBase || hasHead) && !gitMode {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-			"git anti-drift requires repo_root, base_sha, and head_sha together",
-			0, 0, nil, nil, nil, "", false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, "git anti-drift requires repo_root, base_sha, and head_sha together", "", "")
 	}
 
-	var baseProj, headProj loadedProject
 	if gitMode {
 		relDir, relErr := normalizeOptionalRelDir(opts.RelDir)
 		if relErr != nil {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-				fmt.Sprintf("invalid quint project rel_dir: %v", relErr),
-				0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, fmt.Sprintf("invalid quint project rel_dir: %v", relErr), "", "")
 		}
 		baseProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.BaseSHA, relDir)
 		if err != nil {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-				fmt.Sprintf("load base quint spec at %s: %v", gitutil.ShortSHA(opts.BaseSHA), err),
-				0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, fmt.Sprintf("load base quint spec at %s: %v", gitutil.ShortSHA(opts.BaseSHA), err), "", "")
 		}
-		headProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.HeadSHA, relDir)
+		var hp loadedProject
+		hp, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.HeadSHA, relDir)
 		if err != nil {
+			msg := fmt.Sprintf("load head quint spec at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err)
 			if errors.Is(err, gitutil.ErrTreeIO) {
-				return finalize(
-					model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-					fmt.Sprintf("load head quint spec at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err),
-					0, 0, nil, nil, nil, "", false, nil, "",
-				)
+				return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, msg, "", "")
 			}
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree,
-				fmt.Sprintf("load head quint spec at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err),
-				0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree, msg, "", "")
 		}
+		headProj = hp
 	} else {
 		if strings.TrimSpace(opts.ProjectDir) == "" {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-				"quint spec directory is empty",
-				0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, "quint spec directory is empty", "", "")
 		}
-		headProj, err = loadProjectFromDir(opts.ProjectDir)
+		var hp loadedProject
+		hp, err = loadProjectFromDir(opts.ProjectDir)
 		if err != nil {
+			msg := fmt.Sprintf("load quint spec %q: %v", opts.ProjectDir, err)
 			if errors.Is(err, errSpecIO) {
-				return finalize(
-					model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-					fmt.Sprintf("load quint spec %q: %v", opts.ProjectDir, err),
-					0, 0, nil, nil, nil, "", false, nil, "",
-				)
+				return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, msg, "", "")
 			}
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree,
-				fmt.Sprintf("load quint spec %q: %v", opts.ProjectDir, err),
-				0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree, msg, "", "")
 		}
+		headProj = hp
 	}
 
 	digest := computeEvidenceDigest(headProj, invariants, opts.MaxSteps, inductiveInv)
 
-	// Run base-ref anti-drift FIRST before vacuity, NoExec, or quint lookup.
+	// Run base-ref anti-drift FIRST before vacuity, model-change tracking, NoExec, or quint lookup.
 	if gitMode {
-		drift := CompareSpecDeclarations(baseProj.decls, headProj.decls, trackedNames)
-		if len(drift) > 0 {
-			ce := buildDriftCounterexample(drift)
-			return finalize(
-				model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree,
-				fmt.Sprintf("quint spec anti-drift failed (%d violation(s)): %s", len(drift), drift[0].Detail),
-				len(headProj.files), len(headProj.decls), drift, nil, ce, "", false, nil, digest,
-			)
+		if d := CompareSpecDeclarations(baseProj.decls, headProj.decls, trackedNames); len(d) > 0 {
+			drift = d
+			ce = buildDriftCounterexample(d)
+			return finalize(model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree, fmt.Sprintf("quint spec anti-drift failed (%d violation(s)): %s", len(d), d[0].Detail), "", digest)
 		}
+		modelChanges = detectModelChanges(&baseProj, &headProj, invariants, inductiveInv)
 	}
 
 	// Run static hygiene / vacuity guard before NoExec or quint lookup.
-	vacuity := CheckVacuity(headProj.decls, trackedNames)
-	if len(vacuity) > 0 {
-		ce := buildVacuityCounterexample(vacuity)
-		return finalize(
-			model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree,
-			fmt.Sprintf("quint spec vacuity check failed (%d violation(s)): %s", len(vacuity), vacuity[0].Detail),
-			len(headProj.files), len(headProj.decls), nil, vacuity, ce, "", false, nil, digest,
-		)
+	if v := CheckVacuity(headProj.decls, trackedNames); len(v) > 0 {
+		vacuity = v
+		ce = buildVacuityCounterexample(v)
+		return finalize(model.OutcomeDisproven, model.ReasonSpecWeakened, model.MethodDeterministicGitTree, fmt.Sprintf("quint spec vacuity check failed (%d violation(s)): %s", len(v), v[0].Detail), "", digest)
 	}
 
 	if len(headProj.files) == 0 {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-			"no .qnt files found in project",
-			0, 0, nil, nil, nil, "", false, []string{"no_quint_files"}, "",
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, "no .qnt files found in project", "no_quint_files", "")
 	}
 
 	// Verify relative imports stay inside the snapshot and property bindings are unambiguous and non-empty.
 	if importErr := validateSnapshotImports(headProj); importErr != nil {
-		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree,
-			importErr.Error(),
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, nil, digest,
-		)
+		return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree, importErr.Error(), "", digest)
 	}
 	invocations, selErr := buildVerifyInvocations(headProj, invariants, opts.MaxSteps, inductiveInv)
 	if selErr != nil {
-		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree,
-			selErr.Error(),
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, nil, digest,
-		)
+		return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodDeterministicGitTree, selErr.Error(), "", digest)
 	}
 	if len(invocations) == 0 {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree,
-			"no Quint invariants or temporal properties found to verify; pass --invariants or --inductive-invariant",
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, []string{"no_properties_selected"}, digest,
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodDeterministicGitTree, "no Quint invariants or temporal properties found to verify; pass --invariants or --inductive-invariant", "no_properties_selected", digest)
 	}
 
 	if opts.NoExec {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonExecDisabled, model.MethodWorkingDirCommand,
-			"execution disabled; static anti-drift and vacuity checks passed, quint typecheck and verify not run",
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, []string{"exec_disabled"}, digest,
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonExecDisabled, model.MethodWorkingDirCommand, "execution disabled; static anti-drift and vacuity checks passed, quint typecheck and verify not run", "exec_disabled", digest)
 	}
 
 	quintPath, lookErr := lookPath("quint")
 	if lookErr != nil || strings.TrimSpace(quintPath) == "" {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonCheckerUnavailable, model.MethodWorkingDirCommand,
-			"quint executable not found in PATH",
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, []string{"quint_unavailable"}, digest,
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonCheckerUnavailable, model.MethodWorkingDirCommand, "quint executable not found in PATH", "quint_unavailable", digest)
 	}
 
 	// Materialize an isolated private snapshot strictly from the inspected bytes.
 	snapDir, snapErr := materializeSnapshot(headProj)
 	if snapErr != nil {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-			fmt.Sprintf("materialize isolated quint snapshot: %v", snapErr),
-			len(headProj.files), len(headProj.decls), nil, nil, nil, "", false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("materialize isolated quint snapshot: %v", snapErr), "", "")
 	}
 	defer func() { _ = os.RemoveAll(snapDir) }()
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var combined strings.Builder
-	appendOut := func(s string) {
-		if strings.TrimSpace(s) == "" {
-			return
+	// Common failure/error classification shared by typecheck and verify steps.
+	// phase: 0 = record rawOut + pre-trace checks, 1 = error checks, 2 = both.
+	classifyCmd := func(step, target, rawOut, out string, runErr error, phase int) (Result, bool) {
+		if phase != 1 {
+			if s := strings.TrimSpace(rawOut); s != "" {
+				if combined.Len() > 0 {
+					combined.WriteByte('\n')
+				}
+				combined.WriteString(s)
+			}
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, "quint verification canceled", "", ""), true
+			}
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) || hasTimeoutMarker(out) {
+				return finalize(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, model.MethodWorkingDirCommand, fmt.Sprintf("quint %s %s timed out after %s", step, target, timeout), "quint_timeout", ""), true
+			}
+			if hasInconclusiveMarker(out) {
+				return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("quint %s %s returned inconclusive output", step, target), "inconclusive_quint_output", ""), true
+			}
 		}
-		if combined.Len() > 0 {
-			combined.WriteByte('\n')
+		if phase != 0 {
+			if hasCheckerErrorLine(out) {
+				summary := fmt.Sprintf("quint %s %s output reported an error", step, target)
+				if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) && !errors.Is(runErr, errOutputTruncated) {
+					summary = fmt.Sprintf("quint %s %s failed (%v): output reported an error", step, target, runErr)
+				}
+				return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand, summary, "", ""), true
+			}
+			if errors.Is(runErr, errOutputTruncated) {
+				return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("quint %s %s output exceeded max capture size of %d bytes", step, target, maxCapturedCmdBytes), "truncated_checker_output", ""), true
+			}
+			if errors.Is(runErr, exec.ErrWaitDelay) {
+				return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("quint %s %s exited 0 but output pipes remained open past wait delay", step, target), "incomplete_checker_output", ""), true
+			}
+			if runErr != nil {
+				return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand, fmt.Sprintf("quint %s %s failed: %v", step, target, runErr), "", ""), true
+			}
 		}
-		combined.WriteString(strings.TrimSpace(s))
+		return Result{}, false
 	}
 
 	// Step 1: typecheck every .qnt file inside the isolated snapshot in sorted order.
 	for _, f := range headProj.files {
 		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, "typecheck", filepath.FromSlash(f.relPath))
-		appendOut(rawOut)
-		out := normalizeOutput(rawOut)
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				"quint verification canceled",
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
-		}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) || hasTimeoutMarker(out) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint typecheck %s timed out after %s", f.relPath, timeout),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"quint_timeout"}, "",
-			)
-		}
-		if hasInconclusiveMarker(out) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint typecheck %s returned inconclusive output", f.relPath),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"inconclusive_quint_output"}, "",
-			)
-		}
-		if hasCheckerErrorLine(out) {
-			summary := fmt.Sprintf("quint typecheck %s output reported an error", f.relPath)
-			if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) && !errors.Is(runErr, errOutputTruncated) {
-				summary = fmt.Sprintf("quint typecheck %s failed (%v): output reported an error", f.relPath, runErr)
-			}
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
-				summary,
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
-		}
-		if errors.Is(runErr, errOutputTruncated) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint typecheck %s output exceeded max capture size of %d bytes", f.relPath, maxCapturedCmdBytes),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"truncated_checker_output"}, "",
-			)
-		}
-		if errors.Is(runErr, exec.ErrWaitDelay) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint typecheck %s exited 0 but output pipes remained open past wait delay", f.relPath),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"incomplete_checker_output"}, "",
-			)
-		}
-		if runErr != nil {
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint typecheck %s failed: %v", f.relPath, runErr),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
+		if res, done := classifyCmd("typecheck", f.relPath, rawOut, normalizeOutput(rawOut), runErr, 2); done {
+			return res
 		}
 	}
 
 	// Step 2: run quint verify with explicit --main (when inside a module) and explicit property flags.
 	for _, inv := range invocations {
 		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, inv.args...)
-		appendOut(rawOut)
 		out := normalizeOutput(rawOut)
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				"quint verification canceled",
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
-		}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) || hasTimeoutMarker(out) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s timed out or exhausted solver budget", inv.relFile),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"quint_timeout"}, "",
-			)
-		}
-		if hasInconclusiveMarker(out) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s reported inconclusive or unknown result", inv.relFile),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"inconclusive_quint_output"}, "",
-			)
+		if res, done := classifyCmd("verify", inv.relFile, rawOut, out, runErr, 0); done {
+			return res
 		}
 		if hasDeadlockMarker(out) {
-			ce := buildTraceCounterexample(obligationID, inv.relFile, inv.property, "deadlock", "deadlock reached", out)
-			return finalize(
-				model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify found deadlock in %s", inv.relFile),
-				len(headProj.files), len(headProj.decls), nil, nil, ce, combined.String(), false, nil, digest,
-			)
+			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "deadlock", "deadlock reached", out)
+			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found deadlock in %s", inv.relFile), "", digest)
 		}
 		if hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
-			ce := buildTraceCounterexample(obligationID, inv.relFile, inv.property, "invariant_violation", "invariant violated", out)
+			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "invariant_violation", "invariant violated", out)
 			label := inv.relFile
 			if inv.property != "" {
 				label = fmt.Sprintf("%s (%s)", inv.relFile, inv.property)
 			}
-			return finalize(
-				model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify found counterexample for %s", label),
-				len(headProj.files), len(headProj.decls), nil, nil, ce, combined.String(), false, nil, digest,
-			)
+			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found counterexample for %s", label), "", digest)
 		}
-		if hasCheckerErrorLine(out) {
-			summary := fmt.Sprintf("quint verify %s output reported an error", inv.relFile)
-			if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) && !errors.Is(runErr, errOutputTruncated) {
-				summary = fmt.Sprintf("quint verify %s failed (%v): output reported an error", inv.relFile, runErr)
-			}
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
-				summary,
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
-		}
-		if errors.Is(runErr, errOutputTruncated) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s output exceeded max capture size of %d bytes", inv.relFile, maxCapturedCmdBytes),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"truncated_checker_output"}, "",
-			)
-		}
-		if errors.Is(runErr, exec.ErrWaitDelay) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s exited 0 but output pipes remained open past wait delay", inv.relFile),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"incomplete_checker_output"}, "",
-			)
-		}
-		if runErr != nil {
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s failed: %v", inv.relFile, runErr),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, nil, "",
-			)
+		if res, done := classifyCmd("verify", inv.relFile, "", out, runErr, 1); done {
+			return res
 		}
 		if !hasAffirmativeSuccessMarker(out) {
-			return finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand,
-				fmt.Sprintf("quint verify %s exited 0 without recognized affirmative success output", inv.relFile),
-				len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), false, []string{"unrecognized_quint_output"}, "",
-			)
+			return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify %s exited 0 without recognized affirmative success output", inv.relFile), "unrecognized_quint_output", "")
 		}
 	}
 
@@ -517,8 +377,33 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	return finalize(
 		model.OutcomeProven, model.ReasonNone, model.MethodWorkingDirCommand,
 		fmt.Sprintf("quint typecheck and verify (%s) succeeded across %s", modeDesc, model.FormatCount(len(headProj.files), "file", "files")),
-		len(headProj.files), len(headProj.decls), nil, nil, nil, combined.String(), true, nil, digest,
+		"", digest,
 	)
+}
+
+// resolveSnapshotImportPath validates confinement and resolves a Quint import
+// path against present snapshot files, preferring clean+".qnt" (matching Quint's
+// unconditional .qnt suffix append) and falling back to clean when clean already
+// ends with ".qnt" and clean+".qnt" does not exist.
+func resolveSnapshotImportPath(fromFile, imp string, present map[string]bool) (string, error) {
+	if strings.ContainsRune(imp, 0) || strings.ContainsRune(imp, '\\') || path.IsAbs(imp) {
+		return "", fmt.Errorf("quint spec %s imports disallowed path %q", fromFile, imp)
+	}
+	baseDir := path.Dir(fromFile)
+	clean := path.Clean(path.Join(baseDir, imp))
+	if baseDir == "." {
+		clean = path.Clean(imp)
+	}
+	if _, err := receipt.ValidateConfinedRelPath(clean); err != nil {
+		return "", fmt.Errorf("quint spec %s import %q escapes snapshot: %w", fromFile, imp, err)
+	}
+	if withExt := clean + ".qnt"; present[withExt] {
+		return withExt, nil
+	}
+	if strings.HasSuffix(clean, ".qnt") && present[clean] {
+		return clean, nil
+	}
+	return "", fmt.Errorf("quint spec %s imports missing snapshot file %q", fromFile, imp)
 }
 
 func validateSnapshotImports(proj loadedProject) error {
@@ -527,23 +412,9 @@ func validateSnapshotImports(proj loadedProject) error {
 		present[f.relPath] = true
 	}
 	for _, f := range proj.files {
-		baseDir := path.Dir(f.relPath)
 		for _, imp := range f.parsed.Imports {
-			if strings.ContainsRune(imp, 0) || strings.ContainsRune(imp, '\\') || path.IsAbs(imp) {
-				return fmt.Errorf("quint spec %s imports disallowed path %q", f.relPath, imp)
-			}
-			target := path.Clean(path.Join(baseDir, imp))
-			if baseDir == "." {
-				target = path.Clean(imp)
-			}
-			if _, err := receipt.ValidateConfinedRelPath(target); err != nil {
-				return fmt.Errorf("quint spec %s import %q escapes snapshot: %w", f.relPath, imp, err)
-			}
-			if !strings.HasSuffix(target, ".qnt") {
-				target += ".qnt"
-			}
-			if !present[target] {
-				return fmt.Errorf("quint spec %s imports missing snapshot file %q", f.relPath, imp)
+			if _, err := resolveSnapshotImportPath(f.relPath, imp, present); err != nil {
+				return err
 			}
 		}
 	}
@@ -734,7 +605,7 @@ func buildDriftCounterexample(drift []DriftViolation) *model.Counterexample {
 			"head_file":  first.HeadFile,
 			"violations": len(drift),
 		},
-		BaseResult:              first.BaseSignature,
+		BaseResult:              nonEmptyOr(first.BaseSignature, "<absent>"),
 		HeadResult:              nonEmptyOr(first.HeadSignature, "<deleted>"),
 		ReproducibleInEvaluator: true,
 	}
