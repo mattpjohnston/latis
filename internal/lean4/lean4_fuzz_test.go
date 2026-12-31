@@ -18,6 +18,7 @@ func FuzzParseLeanSignaturesAndAxioms(f *testing.F) {
 	f.Add([]byte("theorem t : True := trivial\n"), "' does not depend on any axioms")
 	f.Add([]byte("axiom A\f\v: Prop\n"), "'A' does not depend on any axioms")
 	f.Add([]byte("import Std\nopen scoped Classical\nvariable (n : Nat)\nuniverse u\nstructure S where\n  private x : Nat\nderiving Repr\ninstance : Inhabited S := ⟨{ x := 0 }⟩\n"), "'ok' does not depend on any axioms")
+	f.Add([]byte("public import A\ninclude hn\nopen Evil in\nomit [Foo] in\nattribute [instance] triv\nirreducible_def f (b : Bool) : Nat := Id.run do\n  let mut x := 0\n  if b then\n    x := x + 1\n  return x\n"), "'ok' does not depend on any axioms")
 
 	f.Fuzz(func(t *testing.T, leanSrc []byte, axiomOutput string) {
 		parsed, err := ExtractDeclarations("Fuzz.lean", leanSrc)

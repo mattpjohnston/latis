@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
@@ -2621,6 +2622,17 @@ func TestProofLean4ModelChangesDisclosureGatingAndCombinedMerge(t *testing.T) {
 	}
 	if combinedRep.Verdict != model.VerifyVerdictPassed {
 		t.Fatalf("expected passed verdict on approved combined Quint+Lean, got %q (checks=%+v)", combinedRep.Verdict, combinedRep.Checks)
+	}
+	// Building a second receipt from combinedRep.Checks with ModelChanges cleared must
+	// reproduce identical canonical model_changes (guards against slice aliasing corruption).
+	repCopy := *combinedRep
+	repCopy.ModelChanges = nil
+	rebuiltRcpt, rebuildErr := migrate.BuildReceiptFromVerifyStep(&repCopy, pol, "test", time.Time{}, "")
+	if rebuildErr != nil {
+		t.Fatalf("BuildReceiptFromVerifyStep second pass on combined checks: %v", rebuildErr)
+	}
+	if string(rebuiltRcpt.ModelChanges) != string(combinedRep.ModelChanges) {
+		t.Fatalf("rebuilt combined model_changes diverged (slice aliasing?):\ngot:  %s\nwant: %s", string(rebuiltRcpt.ModelChanges), string(combinedRep.ModelChanges))
 	}
 	combinedRcpt := loadReceiptFromDisk(t, combinedPath)
 	var merged []map[string]any

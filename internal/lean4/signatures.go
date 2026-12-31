@@ -49,56 +49,61 @@ var leanModifiers = map[string]bool{
 }
 
 var leanCommandStarters = map[string]bool{
-	"axiom":                 true,
-	"theorem":               true,
-	"lemma":                 true,
-	"def":                   true,
-	"abbrev":                true,
-	"opaque":                true,
-	"constant":              true,
-	"inductive":             true,
-	"coinductive":           true,
-	"structure":             true,
-	"class":                 true,
-	"instance":              true,
-	"example":               true,
-	"mutual":                true,
-	"namespace":             true,
-	"section":               true,
-	"end":                   true,
-	"open":                  true,
-	"export":                true,
-	"import":                true,
-	"prelude":               true,
-	"universe":              true,
-	"universes":             true,
-	"variable":              true,
-	"variables":             true,
-	"set_option":            true,
-	"attribute":             true,
-	"deriving":              true,
-	"initialize":            true,
-	"builtin_initialize":    true,
-	"syntax":                true,
-	"macro":                 true,
-	"macro_rules":           true,
-	"elab":                  true,
-	"elab_rules":            true,
-	"notation":              true,
-	"infix":                 true,
-	"infixl":                true,
-	"infixr":                true,
-	"prefix":                true,
-	"postfix":               true,
-	"declare_syntax_cat":    true,
-	"simproc":               true,
-	"simproc_decl":          true,
-	"builtin_simproc":       true,
-	"builtin_simproc_decl":  true,
-	"dsimproc":              true,
-	"dsimproc_decl":         true,
-	"builtin_dsimproc":      true,
-	"builtin_dsimproc_decl": true,
+	"axiom":                  true,
+	"theorem":                true,
+	"lemma":                  true,
+	"def":                    true,
+	"abbrev":                 true,
+	"irreducible_def":        true,
+	"opaque":                 true,
+	"constant":               true,
+	"inductive":              true,
+	"coinductive":            true,
+	"structure":              true,
+	"class":                  true,
+	"instance":               true,
+	"example":                true,
+	"mutual":                 true,
+	"namespace":              true,
+	"section":                true,
+	"end":                    true,
+	"open":                   true,
+	"export":                 true,
+	"import":                 true,
+	"prelude":                true,
+	"universe":               true,
+	"universes":              true,
+	"variable":               true,
+	"variables":              true,
+	"include":                true,
+	"omit":                   true,
+	"set_option":             true,
+	"register_option":        true,
+	"gen_injective_theorems": true,
+	"attribute":              true,
+	"deriving":               true,
+	"initialize":             true,
+	"builtin_initialize":     true,
+	"syntax":                 true,
+	"macro":                  true,
+	"macro_rules":            true,
+	"elab":                   true,
+	"elab_rules":             true,
+	"notation":               true,
+	"infix":                  true,
+	"infixl":                 true,
+	"infixr":                 true,
+	"prefix":                 true,
+	"postfix":                true,
+	"declare_syntax_cat":     true,
+	"simproc":                true,
+	"simproc_decl":           true,
+	"builtin_simproc":        true,
+	"builtin_simproc_decl":   true,
+	"dsimproc":               true,
+	"dsimproc_decl":          true,
+	"builtin_dsimproc":       true,
+	"builtin_dsimproc_decl":  true,
 }
 
 var forbiddenTopLevelMetaCommands = map[string]bool{
@@ -226,13 +231,16 @@ func ExtractDeclarations(relPath string, src []byte) (ParsedFile, error) {
 	}
 	forbiddenMeta = append(forbiddenMeta, scanForbiddenTokens(relPath, tokens, lines)...)
 
-	decls, imports, topLevelForbidden, modelDecls, declErr := parseDeclarations(relPath, tokens, lines)
+	decls, imports, topLevelForbidden, modelInfo, declErr := parseDeclarations(relPath, tokens, lines)
 	if declErr != nil {
 		return parsed, fmt.Errorf("parse lean declarations in %q: %w", relPath, declErr)
 	}
 	parsed.Imports = imports
 	parsed.Declarations = decls
-	parsed.modelDecls = modelDecls
+	parsed.modelDecls = modelInfo.modelDecls
+	parsed.importSpecs = modelInfo.importSpecs
+	parsed.nonProofSeq = modelInfo.nonProofSeq
+	parsed.theoremContexts = modelInfo.theoremContexts
 	forbiddenMeta = append(forbiddenMeta, topLevelForbidden...)
 	parsed.ForbiddenConstructs = forbiddenMeta
 	return parsed, nil
@@ -922,7 +930,7 @@ func isHeaderImportModifier(tokens []lexToken, idx int) bool {
 		if t.kind != tokIdent || t.isGuillemet {
 			return false
 		}
-		if t.text == "public" || t.text == "meta" {
+		if t.text == "public" || t.text == "meta" || t.text == "all" {
 			continue
 		}
 		return t.text == "import"
@@ -1034,23 +1042,117 @@ func nextAnonModelKey(scopes []scopeFrame, kind string, ordinals map[string]int)
 	return prefix + "." + label
 }
 
+var theoremElabAttributes = map[string]bool{
+	"instance":         true,
+	"default_instance": true,
+	"coe":              true,
+	"reducible":        true,
+	"semireducible":    true,
+	"irreducible":      true,
+	"match_pattern":    true,
+	"class":            true,
+}
+
+func hasTheoremElabAttribute(pending []lexToken) bool {
+	inAttr := false
+	depth := 0
+	for i := 0; i < len(pending); i++ {
+		tok := pending[i]
+		if !inAttr {
+			if tok.kind == tokPunct && tok.text == "@" && i+1 < len(pending) && pending[i+1].kind == tokPunct && pending[i+1].text == "[" {
+				inAttr = true
+				depth = 0
+				continue
+			}
+			continue
+		}
+		switch {
+		case isOpenDelim(tok):
+			depth++
+		case isCloseDelim(tok):
+			depth--
+			if depth <= 0 {
+				inAttr = false
+			}
+		case depth == 1 && tok.kind == tokIdent:
+			segs := splitCleanLeanSegments(tok.text)
+			if len(segs) > 0 && theoremElabAttributes[segs[len(segs)-1]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type parsedModelInfo struct {
+	modelDecls      []modelDecl
+	importSpecs     []string
+	nonProofSeq     []seqItem
+	theoremContexts []theoremContext
+}
+
 type modelDeclBuilder struct {
 	kind          string
 	qualifiedName string
-	tokens        []string
+	scopePrefix   string
+	anonymous     bool
+	baseCol       int
+	lastLine      int
+	hasTokens     bool
+	canonTokens   []string
+	displayTokens []string
 	kwTokenIndex  int
 }
 
-func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, []modelDecl, error) {
+func (b *modelDeclBuilder) addToken(tok lexToken) {
+	norm := normalizeSigToken(tok.text)
+	if !b.hasTokens {
+		b.baseCol = tok.col
+		b.lastLine = tok.line
+		b.hasTokens = true
+	} else if tok.line != b.lastLine {
+		delta := tok.col - b.baseCol
+		if delta >= 0 {
+			b.canonTokens = append(b.canonTokens, "\n+"+strconv.Itoa(delta))
+		} else {
+			b.canonTokens = append(b.canonTokens, "\n"+strconv.Itoa(delta))
+		}
+		b.lastLine = tok.line
+	}
+	b.canonTokens = append(b.canonTokens, norm)
+	b.displayTokens = append(b.displayTokens, norm)
+}
+
+type scopeSeqFrame struct {
+	seqIdx       int
+	hasModelItem bool
+	hasModifier  bool
+}
+
+type pendingTheoremContext struct {
+	file      string
+	fullName  string
+	isPrivate bool
+	sig       string
+	seqLen    int
+}
+
+func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, parsedModelInfo, error) {
 	var decls []Declaration
 	var imports []string
+	var importSpecs []string
 	var forbidden []ForbiddenConstruct
 	var modelDecls []modelDecl
+	var nonProofSeq []seqItem
+	var seqPruned []bool
+	var scopeSeqStack []scopeSeqFrame
+	var pendingThmCtxs []pendingTheoremContext
 	var scopes []scopeFrame
 	var activeModel *modelDeclBuilder
-	var pendingPrefix []string
+	var pendingTokens []lexToken
+	var headerMods []string
 	anonOrdinals := make(map[string]int)
-	skipModelDecls := isLakefilePath(relPath)
+	skipModelDecls := isRootLakefilePath(relPath)
 	parenDepth := 0
 	pendingPrivate := false
 	pendingPublic := false
@@ -1072,19 +1174,99 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			Snippet: lineSnippet(lineNo),
 		})
 	}
+	markScopesNonEmpty := func() {
+		for k := range scopeSeqStack {
+			scopeSeqStack[k].hasModelItem = true
+		}
+	}
+	appendSeqItem := func(item seqItem) int {
+		idx := len(nonProofSeq)
+		nonProofSeq = append(nonProofSeq, item)
+		seqPruned = append(seqPruned, false)
+		return idx
+	}
 	flushModel := func() {
 		if activeModel == nil {
 			return
 		}
-		if len(activeModel.tokens) > 0 {
-			modelDecls = append(modelDecls, modelDecl{
-				file:           relPath,
-				kind:           activeModel.kind,
-				qualifiedName:  activeModel.qualifiedName,
-				bodyNormalized: strings.Join(activeModel.tokens, " "),
+		if len(activeModel.displayTokens) > 0 {
+			bodyCanon := strings.Join(activeModel.canonTokens, " ")
+			bodyDisp := strings.Join(activeModel.displayTokens, " ")
+			md := modelDecl{
+				file:          relPath,
+				kind:          activeModel.kind,
+				qualifiedName: activeModel.qualifiedName,
+				scopePrefix:   activeModel.scopePrefix,
+				anonymous:     activeModel.anonymous,
+				bodyCanonical: bodyCanon,
+				bodyDisplay:   bodyDisp,
+			}
+			modelDecls = append(modelDecls, md)
+			markScopesNonEmpty()
+			appendSeqItem(seqItem{
+				key:       modelDeclSeqKey(md),
+				canonical: md.kind + "\x00" + md.scopePrefix + "\x00" + md.bodyCanonical,
+				display:   md.bodyDisplay,
 			})
 		}
 		activeModel = nil
+	}
+	startModelDecl := func(kind, qName, scopePrefix string, anonymous bool, leadTokens []lexToken, kwTok lexToken) *modelDeclBuilder {
+		b := &modelDeclBuilder{
+			kind:          kind,
+			qualifiedName: qName,
+			scopePrefix:   scopePrefix,
+			anonymous:     anonymous,
+		}
+		for _, lt := range leadTokens {
+			b.addToken(lt)
+		}
+		b.kwTokenIndex = len(b.displayTokens)
+		b.addToken(kwTok)
+		return b
+	}
+	pushScopeSeq := func(kind, label, canonical string, hasMod bool) {
+		if skipModelDecls {
+			return
+		}
+		idx := appendSeqItem(seqItem{
+			key:       "scope\x00" + kind + "\x00" + label,
+			canonical: "scope\x00" + canonical,
+			display:   canonical,
+		})
+		scopeSeqStack = append(scopeSeqStack, scopeSeqFrame{
+			seqIdx:       idx,
+			hasModelItem: false,
+			hasModifier:  hasMod,
+		})
+	}
+	popScopeSeq := func(popped int, endLabel string) {
+		if skipModelDecls {
+			return
+		}
+		if popped <= 0 {
+			// Partial pop of a multi-segment namespace (e.g. `namespace A.B ... end B`).
+			markScopesNonEmpty()
+			appendSeqItem(seqItem{
+				key:       "scope\x00end\x00" + endLabel,
+				canonical: "scope\x00" + endLabel,
+				display:   endLabel,
+			})
+			return
+		}
+		for p := 0; p < popped && len(scopeSeqStack) > 0; p++ {
+			top := scopeSeqStack[len(scopeSeqStack)-1]
+			scopeSeqStack = scopeSeqStack[:len(scopeSeqStack)-1]
+			if !top.hasModelItem && !top.hasModifier {
+				seqPruned[top.seqIdx] = true
+			} else {
+				appendSeqItem(seqItem{
+					key:       "scope\x00end\x00" + endLabel,
+					canonical: "scope\x00" + endLabel,
+					display:   endLabel,
+				})
+			}
+		}
 	}
 
 	for i := 0; i < len(tokens); {
@@ -1092,7 +1274,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 		if parenDepth > 0 {
 			if activeModel != nil {
-				activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tok.text))
+				activeModel.addToken(tok)
 			}
 			if isOpenDelim(tok) {
 				parenDepth++
@@ -1109,31 +1291,49 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if tok.kind == tokIdent && !tok.isGuillemet {
 				if tok.text == "module" {
 					isModuleFile = true
+					if !skipModelDecls {
+						importSpecs = append(importSpecs, "module")
+					}
 					i++
 					continue
 				}
-				if (tok.text == "public" || tok.text == "meta") && isHeaderImportModifier(tokens, i) {
+				if (tok.text == "public" || tok.text == "meta" || tok.text == "all") && isHeaderImportModifier(tokens, i) {
+					headerMods = append(headerMods, tok.text)
 					i++
 					continue
 				}
 				if tok.text == "import" {
 					importLine := tok.line
 					i++
+					importAll := false
 					if i < len(tokens) && tokens[i].kind == tokIdent && !tokens[i].isGuillemet && tokens[i].text == "all" {
+						importAll = true
 						i++
 					}
 					if i >= len(tokens) || tokens[i].kind != tokIdent {
-						return nil, nil, nil, nil, fmt.Errorf("expected module name after import at line %d", importLine)
+						return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("expected module name after import at line %d", importLine)
 					}
 					modName, ok := canonicalizeLeanModuleName(tokens[i].text)
 					if !ok {
-						return nil, nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
+						return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
 					}
 					imports = append(imports, modName)
+					if !skipModelDecls {
+						specParts := make([]string, 0, len(headerMods)+3)
+						specParts = append(specParts, headerMods...)
+						specParts = append(specParts, "import")
+						if importAll {
+							specParts = append(specParts, "all")
+						}
+						specParts = append(specParts, modName)
+						importSpecs = append(importSpecs, strings.Join(specParts, " "))
+					}
+					headerMods = nil
 					i++
 					continue
 				}
 			}
+			headerMods = nil
 			inHeader = false
 		}
 
@@ -1153,7 +1353,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 						d--
 					}
 					if activeModel != nil {
-						activeModel.tokens = append(activeModel.tokens, normalizeSigToken(t.text))
+						activeModel.addToken(t)
 					}
 				}
 				i = inIdx + 1
@@ -1165,7 +1365,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		if tok.kind == tokPunct && tok.text == "@" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
 			nextIdx, attrForbidden, attrErr := scanBalancedAttribute(tokens, i+1)
 			if attrErr != nil {
-				return nil, nil, nil, nil, attrErr
+				return nil, nil, nil, parsedModelInfo{}, attrErr
 			}
 			for _, ft := range attrForbidden {
 				recordForbidden(ft.line, "@["+ft.text+"]")
@@ -1173,7 +1373,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i) {
 				if activeModel != nil {
 					for j := i; j < nextIdx; j++ {
-						activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tokens[j].text))
+						activeModel.addToken(tokens[j])
 					}
 				}
 				i = nextIdx
@@ -1181,9 +1381,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 			flushModel()
 			inProofBody = false
-			for j := i; j < nextIdx; j++ {
-				pendingPrefix = append(pendingPrefix, normalizeSigToken(tokens[j].text))
-			}
+			pendingTokens = append(pendingTokens, tokens[i:nextIdx]...)
 			i = nextIdx
 			continue
 		}
@@ -1192,10 +1390,14 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if forbiddenTopLevelMetaCommands[tok.text] {
 				flushModel()
 				inProofBody = false
+				recordForbidden(tok.line, tok.text)
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl(tok.text, nextAnonModelKey(scopes, tok.text, anonOrdinals), scopePrefix, true, pendingTokens, tok)
+				}
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
-				recordForbidden(tok.line, tok.text)
+				pendingTokens = nil
 				i++
 				continue
 			}
@@ -1203,7 +1405,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			precededByAdjacentDot := i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == "." && tokens[i-1].end == tok.start
 			if precededByAdjacentDot && (activeModel != nil || inProofBody) {
 				if activeModel != nil {
-					activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tok.text))
+					activeModel.addToken(tok)
 				}
 				i++
 				continue
@@ -1212,7 +1414,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if leanModifiers[tok.text] {
 				if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i) {
 					if activeModel != nil {
-						activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tok.text))
+						activeModel.addToken(tok)
 					}
 					i++
 					continue
@@ -1225,25 +1427,43 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				case "public":
 					pendingPublic = true
 				}
-				pendingPrefix = append(pendingPrefix, normalizeSigToken(tok.text))
+				pendingTokens = append(pendingTokens, tok)
 				i++
 				continue
 			}
 
-			if tok.text == "attribute" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
+			if tok.text == "attribute" {
 				flushModel()
 				inProofBody = false
+				var attrEnd int
+				hasBrackets := i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "["
+				if hasBrackets {
+					nextIdx, attrForbidden, attrErr := scanBalancedAttribute(tokens, i+1)
+					if attrErr != nil {
+						return nil, nil, nil, parsedModelInfo{}, attrErr
+					}
+					for _, ft := range attrForbidden {
+						recordForbidden(ft.line, "attribute["+ft.text+"]")
+					}
+					attrEnd = nextIdx
+				}
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl("attribute", nextAnonModelKey(scopes, "attribute", anonOrdinals), scopePrefix, true, pendingTokens, tok)
+					if hasBrackets {
+						for j := i + 1; j < attrEnd; j++ {
+							activeModel.addToken(tokens[j])
+						}
+					}
+				}
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
-				nextIdx, attrForbidden, attrErr := scanBalancedAttribute(tokens, i+1)
-				if attrErr != nil {
-					return nil, nil, nil, nil, attrErr
+				pendingTokens = nil
+				if hasBrackets {
+					i = attrEnd
+				} else {
+					i++
 				}
-				for _, ft := range attrForbidden {
-					recordForbidden(ft.line, "attribute["+ft.text+"]")
-				}
-				i = nextIdx
 				continue
 			}
 
@@ -1251,14 +1471,17 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			case "namespace":
 				flushModel()
 				inProofBody = false
+				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				i++
 				if i < len(tokens) && tokens[i].kind == tokIdent && !leanCommandStarters[tokens[i].text] {
 					segs := splitLeanName(tokens[i].text)
 					if len(segs) > 0 {
 						scopes = append(scopes, scopeFrame{kind: "namespace", segments: segs})
+						name := strings.Join(segs, ".")
+						pushScopeSeq("namespace", name, "namespace "+name, hasMod)
 					}
 					i++
 				}
@@ -1268,27 +1491,42 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				flushModel()
 				inProofBody = false
 				isPubSec := pendingPublic && !pendingPrivate
+				hasMod := len(pendingTokens) > 0
+				var modTexts []string
+				for _, pt := range pendingTokens {
+					modTexts = append(modTexts, normalizeSigToken(pt.text))
+				}
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				secLine := tok.line
 				i++
+				secPrefix := ""
+				if len(modTexts) > 0 {
+					secPrefix = strings.Join(modTexts, " ") + " "
+				}
 				if i < len(tokens) && tokens[i].line == secLine && tokens[i].kind == tokIdent &&
 					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
-					scopes = append(scopes, scopeFrame{kind: "section", segments: splitLeanName(tokens[i].text), isPublic: isPubSec})
+					segs := splitLeanName(tokens[i].text)
+					scopes = append(scopes, scopeFrame{kind: "section", segments: segs, isPublic: isPubSec})
+					name := strings.Join(segs, ".")
+					pushScopeSeq("section", name, secPrefix+"section "+name, hasMod)
 					i++
 				} else {
 					scopes = append(scopes, scopeFrame{kind: "section", isPublic: isPubSec})
+					pushScopeSeq("section", "", secPrefix+"section", hasMod)
 				}
 				continue
 
 			case "mutual":
 				flushModel()
 				inProofBody = false
+				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				scopes = append(scopes, scopeFrame{kind: "mutual"})
+				pushScopeSeq("mutual", "", "mutual", hasMod)
 				i++
 				continue
 
@@ -1297,16 +1535,21 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				endLine := tok.line
+				prevScopeLen := len(scopes)
 				i++
+				endLabel := "end"
 				if i < len(tokens) && tokens[i].line == endLine && tokens[i].kind == tokIdent &&
 					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
-					scopes = popNamedScope(scopes, splitLeanName(tokens[i].text))
+					segs := splitLeanName(tokens[i].text)
+					scopes = popNamedScope(scopes, segs)
+					endLabel = "end " + strings.Join(segs, ".")
 					i++
 				} else if len(scopes) > 0 {
 					scopes = scopes[:len(scopes)-1]
 				}
+				popScopeSeq(prevScopeLen-len(scopes), endLabel)
 				continue
 
 			case "theorem", "lemma", "axiom":
@@ -1315,20 +1558,37 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				declKind := DeclarationKind(tok.text)
 				declLine := tok.line
 				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
+				leadToks := pendingTokens
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				i++
 				if i >= len(tokens) || tokens[i].kind != tokIdent {
-					return nil, nil, nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
+					return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
 				}
 				rawName := tokens[i].text
 				i++
 				fullName := qualifyName(scopes, rawName)
 
+				if !skipModelDecls && declKind != DeclAxiom && hasTheoremElabAttribute(leadToks) {
+					scopePrefix := qualifyScopePrefix(scopes)
+					attrBuilder := &modelDeclBuilder{
+						kind:          "attribute",
+						qualifiedName: nextAnonModelKey(scopes, "attribute", anonOrdinals),
+						scopePrefix:   scopePrefix,
+						anonymous:     true,
+					}
+					for _, lt := range leadToks {
+						attrBuilder.addToken(lt)
+					}
+					attrBuilder.addToken(lexToken{kind: tokIdent, text: fullName, line: declLine, col: tok.col})
+					activeModel = attrBuilder
+					flushModel()
+				}
+
 				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
 				if sigErr != nil {
-					return nil, nil, nil, nil, sigErr
+					return nil, nil, nil, parsedModelInfo{}, sigErr
 				}
 				decls = append(decls, Declaration{
 					File:                relPath,
@@ -1340,6 +1600,15 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					SignatureNormalized: sig,
 				})
 				if declKind != DeclAxiom {
+					if !skipModelDecls {
+						pendingThmCtxs = append(pendingThmCtxs, pendingTheoremContext{
+							file:      relPath,
+							fullName:  fullName,
+							isPrivate: isPriv,
+							sig:       sig,
+							seqLen:    len(nonProofSeq),
+						})
+					}
 					inProofBody = true
 				}
 				i = nextIdx
@@ -1349,87 +1618,80 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				flushModel()
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				inProofBody = true
 				i++
 				continue
 
-			case "set_option", "constant", "import":
+			case "import":
 				flushModel()
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				i++
 				continue
 
-			case "def", "abbrev", "opaque", "structure", "inductive", "coinductive", "class", "instance":
+			case "def", "abbrev", "irreducible_def", "opaque", "constant", "structure", "inductive", "coinductive", "class", "instance":
 				// Standalone `deriving instance Class for Type` keeps `instance` inside the deriving directive.
-				if activeModel != nil && activeModel.kind == "deriving" && tok.text == "instance" && len(activeModel.tokens) == activeModel.kwTokenIndex+1 {
-					activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tok.text))
+				if activeModel != nil && activeModel.kind == "deriving" && tok.text == "instance" && len(activeModel.displayTokens) == activeModel.kwTokenIndex+1 {
+					activeModel.addToken(tok)
 					i++
 					continue
 				}
 				flushModel()
 				inProofBody = false
 				kind := tok.text
+				isClassCompound := kind == "class" && i+1 < len(tokens) && tokens[i+1].kind == tokIdent && !tokens[i+1].isGuillemet &&
+					(tokens[i+1].text == "inductive" || tokens[i+1].text == "abbrev")
 				if !skipModelDecls {
-					toks := make([]string, 0, len(pendingPrefix)+2)
-					toks = append(toks, pendingPrefix...)
-					kwIdx := len(toks)
-					toks = append(toks, normalizeSigToken(tok.text))
-					nameIdx := i + 1
-					if kind == "class" && i+1 < len(tokens) && tokens[i+1].kind == tokIdent && !tokens[i+1].isGuillemet && tokens[i+1].text == "inductive" {
-						toks = append(toks, normalizeSigToken(tokens[i+1].text))
-						i++
-						nameIdx = i + 1
+					scopePrefix := qualifyScopePrefix(scopes)
+					kwIdx := i
+					if isClassCompound {
+						kwIdx = i + 1
 					}
+					nameIdx := kwIdx + 1
 					var qName string
+					anon := false
 					switch {
 					case kind == "instance":
 						if rawName, ok := extractInstanceName(tokens, i); ok {
 							qName = qualifyName(scopes, rawName)
 						} else {
 							qName = nextAnonModelKey(scopes, kind, anonOrdinals)
+							anon = true
 						}
 					case nameIdx < len(tokens) && isModelDeclNameToken(tokens[nameIdx]):
 						qName = qualifyName(scopes, tokens[nameIdx].text)
 					default:
 						qName = nextAnonModelKey(scopes, kind, anonOrdinals)
+						anon = true
 					}
-					activeModel = &modelDeclBuilder{
-						kind:          kind,
-						qualifiedName: qName,
-						tokens:        toks,
-						kwTokenIndex:  kwIdx,
+					activeModel = startModelDecl(kind, qName, scopePrefix, anon, pendingTokens, tok)
+					if isClassCompound {
+						activeModel.addToken(tokens[i+1])
 					}
-				} else if kind == "class" && i+1 < len(tokens) && tokens[i+1].kind == tokIdent && !tokens[i+1].isGuillemet && tokens[i+1].text == "inductive" {
+				}
+				if isClassCompound {
 					i++
 				}
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				i++
 				continue
 
-			case "deriving", "open", "export", "variable", "variables", "universe", "universes":
+			case "deriving", "open", "export", "variable", "variables", "universe", "universes",
+				"include", "omit", "set_option", "register_option", "gen_injective_theorems":
 				flushModel()
 				inProofBody = false
 				if !skipModelDecls {
-					toks := make([]string, 0, len(pendingPrefix)+1)
-					toks = append(toks, pendingPrefix...)
-					kwIdx := len(toks)
-					toks = append(toks, normalizeSigToken(tok.text))
-					activeModel = &modelDeclBuilder{
-						kind:          tok.text,
-						qualifiedName: nextAnonModelKey(scopes, tok.text, anonOrdinals),
-						tokens:        toks,
-						kwTokenIndex:  kwIdx,
-					}
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl(tok.text, nextAnonModelKey(scopes, tok.text, anonOrdinals), scopePrefix, true, pendingTokens, tok)
 				}
 				pendingPrivate = false
 				pendingPublic = false
-				pendingPrefix = nil
+				pendingTokens = nil
 				i++
 				continue
 			}
@@ -1440,33 +1702,77 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			inProofBody = false
 			pendingPrivate = false
 			pendingPublic = false
-			pendingPrefix = nil
+			pendingTokens = nil
 			i++
 			continue
 		}
 
 		pendingPrivate = false
 		pendingPublic = false
-		pendingPrefix = nil
+		pendingTokens = nil
 		if isOpenDelim(tok) {
 			parenDepth++
 		} else if isCloseDelim(tok) {
-			return nil, nil, nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+			return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
 		}
 		if activeModel != nil {
-			activeModel.tokens = append(activeModel.tokens, normalizeSigToken(tok.text))
+			activeModel.addToken(tok)
 		}
 		i++
 	}
 
 	if parenDepth != 0 {
-		return nil, nil, nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+		return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
 	}
 	flushModel()
 
+	// Materialize pruned non-proof sequence and per-theorem ordered contexts.
+	var filteredSeq []seqItem
+	var thmContexts []theoremContext
+	if !skipModelDecls {
+		prefixMap := make([]int, len(nonProofSeq)+1)
+		filteredSeq = make([]seqItem, 0, len(nonProofSeq))
+		for idx, item := range nonProofSeq {
+			if !seqPruned[idx] {
+				filteredSeq = append(filteredSeq, item)
+			}
+			prefixMap[idx+1] = len(filteredSeq)
+		}
+		if len(pendingThmCtxs) > 0 {
+			thmContexts = make([]theoremContext, 0, len(pendingThmCtxs))
+			for _, ptc := range pendingThmCtxs {
+				endIdx := prefixMap[ptc.seqLen]
+				keys := make([]string, endIdx)
+				canons := make([]string, endIdx)
+				displays := make([]string, endIdx)
+				for j := range endIdx {
+					keys[j] = filteredSeq[j].key
+					canons[j] = filteredSeq[j].canonical
+					displays[j] = filteredSeq[j].display
+				}
+				thmContexts = append(thmContexts, theoremContext{
+					file:          ptc.file,
+					fullName:      ptc.fullName,
+					isPrivate:     ptc.isPrivate,
+					sig:           ptc.sig,
+					seqKeys:       keys,
+					ctxCanonical:  strings.Join(canons, "\x1e"),
+					ctxDisplaySeq: strings.Join(displays, " ; "),
+				})
+			}
+		}
+	}
+
 	sort.Strings(imports)
 	imports = slices.Compact(imports)
-	return decls, imports, forbidden, modelDecls, nil
+	sort.Strings(importSpecs)
+	importSpecs = slices.Compact(importSpecs)
+	return decls, imports, forbidden, parsedModelInfo{
+		modelDecls:      modelDecls,
+		importSpecs:     importSpecs,
+		nonProofSeq:     filteredSeq,
+		theoremContexts: thmContexts,
+	}, nil
 }
 
 func isForbiddenLeanAttribute(ident string) bool {

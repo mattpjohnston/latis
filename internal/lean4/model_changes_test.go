@@ -377,53 +377,60 @@ import B
 
 def IsSafe (n : Nat) : Prop := n < 10
 
+def countStep (b : Bool) : Nat := Id.run do
+  let mut x := 0
+  if b then
+    x := x + 1
+  return x
+
 theorem ok : IsSafe 5 := by
   decide
 
 lemma pair_eq (p : Nat × Nat) : p = ⟨p.1, p.2⟩
   | ⟨a, b⟩ => rfl
 `
-		headSrc := `import B
-import A
-
--- Added comment about IsSafe
-/- nested /- block -/ comment -/
-/-- doc comment -/
-def   IsSafe   (n : Nat) : Prop :=
-  n < 10
-
-theorem ok : IsSafe 5 := by
-  open Nat in
-  set_option maxHeartbeats 400000 in
-  have h : 5 < 10 := by decide
-  exact h
-
-@[simp]
-private theorem new_helper : 5 < 10 := by decide
-
-lemma new_lemma : True := by
-  exact trivial
-
-example : IsSafe 5 := by
-  open Nat in
-  decide
-
-lemma pair_eq (p : Nat × Nat) : p = ⟨p.1, p.2⟩
-  | ⟨a, b⟩ => rfl
-`
+		headSrc := "import B\r\nimport A\r\n\r\n" +
+			"-- Added comment about IsSafe\r\n" +
+			"/- nested /- block -/ comment -/\r\n" +
+			"/-- doc comment -/\r\n" +
+			"def   IsSafe   (n : Nat) : Prop :=   n < 10\r\n\r\n" +
+			"  def countStep (b : Bool) : Nat := Id.run do\r\n" +
+			"    -- uniform +2 shift preserves relative indentation\r\n" +
+			"    let mut x := 0\r\n" +
+			"    if b then\r\n" +
+			"      x := x + 1\r\n" +
+			"    return x\r\n\r\n" +
+			"theorem ok : IsSafe 5 := by\r\n" +
+			"  open Nat in\r\n" +
+			"  set_option maxHeartbeats 400000 in\r\n" +
+			"  have h : 5 < 10 := by decide\r\n" +
+			"  exact h\r\n\r\n" +
+			"section Helpers\r\n" +
+			"@[simp]\r\n" +
+			"private theorem new_helper : 5 < 10 := by decide\r\n" +
+			"end Helpers\r\n\r\n" +
+			"lemma new_lemma : True := by\r\n" +
+			"  exact trivial\r\n\r\n" +
+			"example : IsSafe 5 := by\r\n" +
+			"  open Nat in\r\n" +
+			"  decide\r\n\r\n" +
+			"lemma pair_eq (p : Nat × Nat) : p = ⟨p.1, p.2⟩\r\n" +
+			"  | ⟨a, b⟩ => rfl\r\n"
 		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
 		if len(changes) != 0 {
 			t.Fatalf("expected zero model changes for benign edits, got %+v", changes)
 		}
 	})
 
-	t.Run("lakefile.lean edits emit zero model changes", func(t *testing.T) {
+	t.Run("root lakefile.lean edits emit zero model changes", func(t *testing.T) {
 		t.Parallel()
 		baseLake := "import Lake\nopen Lake DSL\ndef helper := 1\npackage demo\nlean_lib Main\n"
 		headLake := "import Lake\nimport Std\nopen Lake DSL\ndef helper := 2\npackage demo\nlean_lib Main\n"
-		changes := detectFromSingleFile(t, "lakefile.lean", baseLake, headLake)
-		if len(changes) != 0 {
-			t.Fatalf("expected zero model changes for lakefile.lean edits, got %+v", changes)
+		for _, rootPath := range []string{"lakefile.lean", "./lakefile.lean"} {
+			changes := detectFromSingleFile(t, rootPath, baseLake, headLake)
+			if len(changes) != 0 {
+				t.Fatalf("expected zero model changes for root %q edits, got %+v", rootPath, changes)
+			}
 		}
 	})
 
@@ -674,5 +681,329 @@ func TestVerifyProjectGitModelChangesStandaloneBehavior(t *testing.T) {
 	})
 	if cleanRes.Outcome != model.OutcomeProven || len(cleanRes.ModelChanges) != 0 || slices.Contains(cleanRes.Obligation.Assumptions, receipt.ModelChangedAssumption) {
 		t.Fatalf("expected clean proven result without model_changes, got %+v", cleanRes)
+	}
+}
+
+func TestDetectModelChangesCommandsAndPrefixChains(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		baseSrc      string
+		headSrc      string
+		wantDeclKind string
+		wantKind     string
+	}{
+		{
+			name: "include added after theorem body before target theorem",
+			baseSrc: `variable (hn : False)
+theorem t0 : True := by
+  trivial
+theorem target : True := trivial
+`,
+			headSrc: `variable (hn : False)
+theorem t0 : True := by
+  trivial
+include hn
+theorem target : True := trivial
+`,
+			wantDeclKind: "include",
+			wantKind:     "added",
+		},
+		{
+			name: "open in omit in prefix chain after theorem body",
+			baseSrc: `theorem t0 : True := by
+  trivial
+theorem target : True := trivial
+`,
+			headSrc: `theorem t0 : True := by
+  trivial
+open Evil in
+omit [Foo] in
+theorem target : True := trivial
+`,
+			wantDeclKind: "open",
+			wantKind:     "added",
+		},
+		{
+			name: "standalone attribute instance added after theorem body",
+			baseSrc: `def triv : Nonempty Unit := ⟨()⟩
+theorem t0 : True := by
+  trivial
+theorem target : Nonempty Unit := ⟨()⟩
+`,
+			headSrc: `def triv : Nonempty Unit := ⟨()⟩
+theorem t0 : True := by
+  trivial
+attribute [instance] triv
+theorem target : Nonempty Unit := inferInstance
+`,
+			wantDeclKind: "attribute",
+			wantKind:     "added",
+		},
+		{
+			name: "local attribute instance in prefix before theorem",
+			baseSrc: `def triv : Nonempty Unit := ⟨()⟩
+theorem target : Nonempty Unit := ⟨()⟩
+`,
+			headSrc: `def triv : Nonempty Unit := ⟨()⟩
+local attribute [instance] triv in
+theorem target : Nonempty Unit := inferInstance
+`,
+			wantDeclKind: "attribute",
+			wantKind:     "added",
+		},
+		{
+			name: "theorem elaboration attribute @[instance] added",
+			baseSrc: `class Allowed : Prop where
+theorem target : True := trivial
+`,
+			headSrc: `class Allowed : Prop where
+@[instance]
+theorem sneaky : Allowed := ⟨⟩
+theorem target : True := trivial
+`,
+			wantDeclKind: "attribute",
+			wantKind:     "added",
+		},
+		{
+			name:         "irreducible_def modified",
+			baseSrc:      "irreducible_def gate (n : Nat) : Prop := n < 10\n",
+			headSrc:      "irreducible_def gate (n : Nat) : Prop := True\n",
+			wantDeclKind: "irreducible_def",
+			wantKind:     "modified",
+		},
+		{
+			name:         "class abbrev modified",
+			baseSrc:      "class abbrev Combined (a : Type) := Add a, Mul a\n",
+			headSrc:      "class abbrev Combined (a : Type) := Add a\n",
+			wantDeclKind: "class",
+			wantKind:     "modified",
+		},
+		{
+			name:         "set_option added at top level",
+			baseSrc:      "theorem ok : True := trivial\n",
+			headSrc:      "set_option autoImplicit false\ntheorem ok : True := trivial\n",
+			wantDeclKind: "set_option",
+			wantKind:     "added",
+		},
+		{
+			name:         "constant modified",
+			baseSrc:      "constant k : Nat\n",
+			headSrc:      "constant k : Int\n",
+			wantDeclKind: "constant",
+			wantKind:     "modified",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changes := detectFromSingleFile(t, "Main.lean", tc.baseSrc, tc.headSrc)
+			if !hasLeanModelChange(changes, tc.wantKind, tc.wantDeclKind, "") {
+				t.Fatalf("expected change with kind=%q decl_kind=%q, got %+v", tc.wantKind, tc.wantDeclKind, changes)
+			}
+		})
+	}
+
+	// Verify open Evil in omit [Foo] in captures BOTH open and omit.
+	chainChanges := detectFromSingleFile(t, "Main.lean",
+		"theorem t0 : True := by\n  trivial\ntheorem target : True := trivial\n",
+		"theorem t0 : True := by\n  trivial\nopen Evil in\nomit [Foo] in\ntheorem target : True := trivial\n",
+	)
+	if !hasLeanModelChange(chainChanges, "added", "open", "") || !hasLeanModelChange(chainChanges, "added", "omit", "") {
+		t.Fatalf("expected both open and omit changes for chained prefix, got %+v", chainChanges)
+	}
+}
+
+func TestDetectModelChangesOrderAndScope(t *testing.T) {
+	t.Parallel()
+
+	t.Run("swapping two named instances emits scope_order", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `structure W where
+  v : Nat
+instance instA : LE W := ⟨fun a b => a.v <= b.v⟩
+instance instB : LE W := ⟨fun _ _ => True⟩
+theorem ok (x y : W) : x <= y := by trivial
+`
+		headSrc := `structure W where
+  v : Nat
+instance instB : LE W := ⟨fun _ _ => True⟩
+instance instA : LE W := ⟨fun a b => a.v <= b.v⟩
+theorem ok (x y : W) : x <= y := by trivial
+`
+		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
+		if !hasLeanModelChange(changes, "modified", "scope_order", "Main.lean") {
+			t.Fatalf("expected scope_order change on swapped named instances, got %+v", changes)
+		}
+	})
+
+	t.Run("moving theorem between anonymous sections emits theorem_context", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `section
+variable (x : Nat)
+theorem ok : x = x := rfl
+end
+section
+variable (x : Int)
+end
+`
+		headSrc := `section
+variable (x : Nat)
+end
+section
+variable (x : Int)
+theorem ok : x = x := rfl
+end
+`
+		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
+		if !hasLeanModelChange(changes, "modified", "theorem_context", "ok") {
+			t.Fatalf("expected theorem_context change when theorem moves between anonymous sections, got %+v", changes)
+		}
+	})
+
+	t.Run("moving open above theorem emits theorem_context", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `theorem ok : True := trivial
+open B
+`
+		headSrc := `open B
+theorem ok : True := trivial
+`
+		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
+		if !hasLeanModelChange(changes, "modified", "theorem_context", "ok") {
+			t.Fatalf("expected theorem_context change when open moves above theorem, got %+v", changes)
+		}
+	})
+
+	t.Run("moving deriving between structures emits scope_order", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `structure A where
+  x : Nat
+deriving BEq
+structure B where
+  y : Nat
+`
+		headSrc := `structure A where
+  x : Nat
+structure B where
+  y : Nat
+deriving BEq
+`
+		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
+		if !hasLeanModelChange(changes, "modified", "scope_order", "Main.lean") {
+			t.Fatalf("expected scope_order change when deriving moves between structures, got %+v", changes)
+		}
+	})
+
+	t.Run("moving theorem across files emits theorem_context", func(t *testing.T) {
+		t.Parallel()
+		baseProj := buildLoadedProjectFromMap(t, map[string]string{
+			"A.lean": "open A\ntheorem ok : True := trivial\n",
+			"B.lean": "open B\n",
+		}, []string{"A.lean", "B.lean"})
+		headProj := buildLoadedProjectFromMap(t, map[string]string{
+			"A.lean": "open A\n",
+			"B.lean": "open B\ntheorem ok : True := trivial\n",
+		}, []string{"A.lean", "B.lean"})
+		changes := detectModelChanges(&baseProj, &headProj)
+		if !hasLeanModelChange(changes, "modified", "theorem_context", "ok") {
+			t.Fatalf("expected theorem_context change when theorem moves across files, got %+v", changes)
+		}
+	})
+
+	t.Run("inserting one open before existing opens emits one clean added diff without ordinal cascade", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := "open A\nopen B\ndef f : Nat := 1\n"
+		headSrc := "open C\nopen A\nopen B\ndef f : Nat := 1\n"
+		changes := detectFromSingleFile(t, "Main.lean", baseSrc, headSrc)
+		if len(changes) != 1 || changes[0].Kind != "added" || changes[0].DeclKind != "open" || changes[0].HeadSummary != "open C" {
+			t.Fatalf("expected single clean added open C change, got %+v", changes)
+		}
+	})
+
+	t.Run("swapping two opens emits scope_order", func(t *testing.T) {
+		t.Parallel()
+		changes := detectFromSingleFile(t, "Main.lean", "open A\nopen B\n", "open B\nopen A\n")
+		if !hasLeanModelChange(changes, "modified", "scope_order", "Main.lean") {
+			t.Fatalf("expected scope_order change when swapping opens, got %+v", changes)
+		}
+	})
+}
+
+func TestDetectModelChangesIndentationSensitivity(t *testing.T) {
+	t.Parallel()
+
+	baseSrc := `def f (b : Bool) : Nat := Id.run do
+  let mut x := 0
+  if b then
+    let _ := 0
+    x := x + 1
+  return x
+`
+	dedentedSrc := `def f (b : Bool) : Nat := Id.run do
+  let mut x := 0
+  if b then
+    let _ := 0
+  x := x + 1
+  return x
+`
+	changes := detectFromSingleFile(t, "Main.lean", baseSrc, dedentedSrc)
+	if len(changes) != 1 {
+		t.Fatalf("expected 1 model change on do-block dedent, got %d: %+v", len(changes), changes)
+	}
+	mc := changes[0]
+	if mc.Kind != "modified" || mc.QualifiedName != "f" || mc.DeclKind != "def" {
+		t.Fatalf("unexpected model change on dedent: %+v", mc)
+	}
+	if mc.BaseDigest == mc.HeadDigest {
+		t.Fatalf("expected distinct digests on indentation change: %q", mc.BaseDigest)
+	}
+	if !strings.Contains(mc.Detail, "indentation changed") {
+		t.Fatalf("expected indentation changed note in detail, got %q", mc.Detail)
+	}
+	if strings.Contains(mc.BaseSummary, "\n+") || strings.Contains(mc.HeadSummary, "\n+") {
+		t.Fatalf("display summaries must not contain synthetic indentation markers: base=%q head=%q", mc.BaseSummary, mc.HeadSummary)
+	}
+
+	// Uniformly re-indenting the entire declaration emits zero model changes.
+	uniformShift := "    def f (b : Bool) : Nat := Id.run do\n      let mut x := 0\n      if b then\n        let _ := 0\n        x := x + 1\n      return x\n"
+	if shiftChanges := detectFromSingleFile(t, "Main.lean", baseSrc, uniformShift); len(shiftChanges) != 0 {
+		t.Fatalf("expected zero model changes for uniform block re-indentation, got %+v", shiftChanges)
+	}
+}
+
+func TestDetectModelChangesRootOnlyLakefileAndImportModifiers(t *testing.T) {
+	t.Parallel()
+
+	// Nested Demo/lakefile.lean is an importable module and MUST be tracked.
+	nestedChanges := detectFromSingleFile(t, "Demo/lakefile.lean",
+		"def IsSafe (n : Nat) : Prop := n < 10\n",
+		"def IsSafe (n : Nat) : Prop := True\n",
+	)
+	if len(nestedChanges) != 1 || nestedChanges[0].QualifiedName != "IsSafe" || nestedChanges[0].HeadFile != "Demo/lakefile.lean" {
+		t.Fatalf("expected nested Demo/lakefile.lean def change to be tracked, got %+v", nestedChanges)
+	}
+
+	// Import modifiers (public, meta, all) and module header changes MUST be detected.
+	for _, tc := range []struct {
+		name    string
+		baseSrc string
+		headSrc string
+	}{
+		{name: "import to public import", baseSrc: "import A\n", headSrc: "public import A\n"},
+		{name: "import to meta import", baseSrc: "import A\n", headSrc: "meta import A\n"},
+		{name: "import to import all", baseSrc: "import A\n", headSrc: "import all A\n"},
+		{name: "import to all import", baseSrc: "import A\n", headSrc: "all import A\n"},
+		{name: "module header added", baseSrc: "import A\n", headSrc: "module\nimport A\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changes := detectFromSingleFile(t, "Main.lean", tc.baseSrc, tc.headSrc)
+			if len(changes) != 1 || changes[0].DeclKind != "import" || changes[0].Kind != "modified" {
+				t.Fatalf("expected modified import change for %s, got %+v", tc.name, changes)
+			}
+		})
 	}
 }

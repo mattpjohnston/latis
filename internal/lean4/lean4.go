@@ -77,6 +77,9 @@ type ParsedFile struct {
 	SorryMatches        []SorryMatch         `json:"sorry_matches,omitempty"`
 	ForbiddenConstructs []ForbiddenConstruct `json:"forbidden_constructs,omitempty"`
 	modelDecls          []modelDecl
+	importSpecs         []string
+	nonProofSeq         []seqItem
+	theoremContexts     []theoremContext
 }
 
 // ModelChange describes a base-vs-head change to a non-theorem Lean 4 model

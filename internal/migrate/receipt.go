@@ -487,7 +487,7 @@ func canonicalModelChanges(raw json.RawMessage, checks []CheckResult) (json.RawM
 		for i := range checks {
 			if b := bytes.TrimSpace(checks[i].modelChanges); len(b) > 0 {
 				if len(trimmed) == 0 {
-					trimmed = b
+					trimmed = bytes.Clone(b)
 				} else {
 					trimmed = append(append(bytes.TrimSuffix(trimmed, []byte("]")), ','), bytes.TrimPrefix(b, []byte("["))...)
 				}
