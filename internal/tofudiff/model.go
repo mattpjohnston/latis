@@ -35,6 +35,7 @@ type ExecCmdFunc func(ctx context.Context, binary string, dir string, args ...st
 
 // Options configures OpenTofu/Terraform plan semantic non-regression evaluation.
 type Options struct {
+	verify       string
 	Context      context.Context
 	ObligationID string
 	LatisVersion string
@@ -70,6 +71,7 @@ type Regression struct {
 
 // Result is the complete `latis-tofu-diff/v1` evaluation report and receipt-compatible obligation.
 type Result struct {
+	model.RepairHints
 	Schema           string                  `json:"schema"`
 	Repo             string                  `json:"repo,omitempty"`
 	File             string                  `json:"file,omitempty"`

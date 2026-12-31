@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/policy"
 )
 
 // RenderPRMarkdown builds a concise zero-GHAS PR comment summarizing regressions and
@@ -104,6 +105,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 		b.WriteString("\n")
 	}
 
+	repoDiff := policy.DiffCommand(res.Repo, "", "", "")
 	if len(res.Regressions) > 0 {
 		if unknownOnly {
 			b.WriteString("#### Manual review required (fail-closed)\n\n")
@@ -111,7 +113,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			b.WriteString("#### Regressions\n\n")
 		}
 		for _, r := range res.Regressions {
-			writePRFindingDetail(&b, r)
+			writePRFindingDetail(&b, r, repoDiff)
 		}
 		b.WriteString("\n")
 	}
@@ -122,7 +124,7 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			b.WriteString("Non-blocking; pass `--fail-on-compat` to enforce.\n\n")
 		}
 		for _, c := range res.CompatIssues {
-			writePRFindingDetail(&b, c)
+			writePRFindingDetail(&b, c, repoDiff)
 		}
 		b.WriteString("\n")
 	}
@@ -133,11 +135,11 @@ func RenderPRMarkdown(res *model.DiffResult) string {
 			b.WriteString("_Human review required: head `.latis/agent-policy.json` is valid, but semantic non-expansion (H ⊆ B) cannot be proven automatically against the malformed base policy. Review `.latis/agent-policy.json` manually and use manual merge approval once verified._\n")
 		} else {
 			fmt.Fprintf(&b, "_Human review required: semantic non-expansion (H ⊆ B) returned `unknown` and fails closed. Simplify `.latis/agent-policy.json` globs or rules and re-run %s, or perform human review and manual merge._\n",
-				safePRSpan(diffCommandForContext(".", res.Policy, res.Pack, res.Range)))
+				safePRSpan(policy.DiffCommand(".", res.Policy, res.Pack, res.Range)))
 		}
 	case isPureAgentPolicyExpansionDiff(res):
 		fmt.Fprintf(&b, "_Remediate policy expansion: narrow `write_globs`, `allowed_tools`, or resource caps, or restore/extend `require_approval_for` in `.latis/agent-policy.json` so every head action is permitted by base (H ⊆ B), then re-run %s._\n",
-			safePRSpan(diffCommandForContext(".", res.Policy, res.Pack, res.Range)))
+			safePRSpan(policy.DiffCommand(".", res.Policy, res.Pack, res.Range)))
 	case len(res.Regressions) > 0 || len(res.CompatIssues) > 0:
 		writePRRemediationFooter(&b, res)
 	}
@@ -276,7 +278,7 @@ func writePRIndexRow(b *strings.Builder, kind string, f model.Finding) {
 		fpCell)
 }
 
-func writePRFindingDetail(b *strings.Builder, f model.Finding) {
+func writePRFindingDetail(b *strings.Builder, f model.Finding, repoDiff string) {
 	loc := formatLocation(f.File, f.Line)
 	if f.Fingerprint != "" {
 		fmt.Fprintf(b, "- **%s** %s (%s)\n", safePRSpan(string(f.RuleID)), safePRSpan(loc), safePRSpan(string(f.Fingerprint)))
@@ -303,7 +305,24 @@ func writePRFindingDetail(b *strings.Builder, f model.Finding) {
 		}
 	}
 	fmt.Fprintf(b, "  - Finding: %s\n", safePRLine(f.Message))
-	if f.Remediation != "" {
+	if f.DriftDetails != nil && f.RepairHints != (model.RepairHints{}) {
+		if f.Triage != "" {
+			fmt.Fprintf(b, "  - Triage: %s\n", safePRSpan(string(f.Triage)))
+		}
+		if f.Fix != "" {
+			fmt.Fprintf(b, "  - Fix: %s\n", safePRLine(f.Fix))
+		}
+		if f.Breaks != "" {
+			fmt.Fprintf(b, "  - Breaks: %s\n", safePRLine(f.Breaks))
+		}
+		if verify := f.Verify; verify != "" {
+			// Replace only the runner's checkout path, keeping the finding's own flags and range.
+			if flags, ok := strings.CutPrefix(verify, repoDiff); ok && (flags == "" || strings.HasPrefix(flags, " ")) {
+				verify = "latis diff ." + flags
+			}
+			fmt.Fprintf(b, "  - Verify: %s\n", safePRSpan(verify))
+		}
+	} else if f.Remediation != "" {
 		fmt.Fprintf(b, "  - Next: %s\n", safePRLine(f.Remediation))
 	}
 }

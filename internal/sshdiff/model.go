@@ -74,6 +74,7 @@ type CompareOptions struct {
 
 // CompareResult records the semantic non-regression verdict comparing head against base (H ⊆ B).
 type CompareResult struct {
+	model.RepairHints
 	Outcome             model.CheckOutcome    `json:"outcome"`
 	ReasonCode          model.ReasonCode      `json:"reason_code,omitempty"`
 	Summary             string                `json:"summary"`
@@ -102,6 +103,7 @@ type RangeOptions struct {
 
 // Result is the complete `latis-sshd-diff/v1` evaluation report and replayable obligation entry.
 type Result struct {
+	model.RepairHints
 	Schema                string                  `json:"schema"`
 	Repo                  string                  `json:"repo,omitempty"`
 	File                  string                  `json:"file"`

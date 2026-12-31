@@ -16,6 +16,45 @@ import (
 // sshd effective capability lattices, security guards, numeric limits, and cryptographic
 // algorithm sets.
 func CompareEffectiveModels(base, head EffectiveModel, pol policy.Policy, opts CompareOptions) CompareResult {
+	res := compareEffectiveModels(base, head, pol, opts)
+	res.RepairHints = repairHints(res.Outcome, res.ReasonCode, &RangeOptions{
+		RelPath: "sshd_config", Policy: pol, StrictAlgorithmSubset: opts.StrictAlgorithmSubset, ObligationID: opts.ObligationID,
+	})
+	return res
+}
+
+func repairHints(outcome model.CheckOutcome, reason model.ReasonCode, opts *RangeOptions) model.RepairHints {
+	if outcome.IsSatisfied() {
+		return model.RepairHints{}
+	}
+	cmd := model.ProofCommand{Name: "sshd-diff", Path: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA, ObligationID: opts.ObligationID}
+	args := []string{"--config", opts.RelPath}
+	if opts.StrictAlgorithmSubset {
+		args = append(args, "--strict-alg-subset")
+	}
+	if opts.MatchContext != "" {
+		args = append(args, "--match-context", opts.MatchContext)
+	}
+	if profile := opts.Policy.Profile; profile != "" && profile != policy.ProfileNSAHybrid2026 {
+		args = append(args, "--policy", string(profile))
+	}
+	h := model.RepairHints{Verify: cmd.Rerun(args...), Triage: model.TriageSolverUnknown}
+	switch {
+	case outcome == model.OutcomeDisproven:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Restore the base value of each regressed directive in the matching sshd configuration."
+		h.Breaks = "Clients using the added capability may lose access."
+	case reason == model.ReasonCheckerUnavailable:
+		h.Fix = "Put a compatible sshd on PATH to render both configurations."
+		h.Breaks = "Different OpenSSH versions may apply different defaults."
+	default:
+		h.Fix = "Check both configs, their Include paths and the selected Match context."
+		h.Breaks = "One Match context may leave other users unchecked."
+	}
+	return h
+}
+
+func compareEffectiveModels(base, head EffectiveModel, pol policy.Policy, opts CompareOptions) CompareResult {
 	obligationID := strings.TrimSpace(opts.ObligationID)
 	if obligationID == "" {
 		obligationID = DefaultObligationID

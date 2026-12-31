@@ -8,6 +8,7 @@
 package smtcert
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -102,6 +103,10 @@ type VerifyOptions struct {
 	Format       Format
 	ObligationID string
 	ProblemPath  string
+	ProofPath    string
+	RepoRoot     string
+	BaseRef      string
+	HeadRef      string
 	BaseProblem  []byte
 	NoExec       bool
 	Timeout      time.Duration
@@ -113,6 +118,7 @@ type VerifyOptions struct {
 // Result holds the deterministic outcome, digests, diagnostics, and receipt-compatible
 // obligation entry from validating an SMT-LIB2 problem and proof certificate.
 type Result struct {
+	model.RepairHints
 	Schema          string                  `json:"schema"`
 	Outcome         model.CheckOutcome      `json:"outcome"`
 	ReasonCode      model.ReasonCode        `json:"reason_code,omitempty"`
@@ -134,6 +140,44 @@ type Result struct {
 }
 
 var errBudgetExceeded = errors.New("smt certificate verification budget exceeded")
+
+// RepairHints also covers bounded git reads that fail before VerifyBytes.
+func (opts *VerifyOptions) RepairHints(outcome model.CheckOutcome, reason model.ReasonCode, format Format) model.RepairHints {
+	if outcome.IsSatisfied() {
+		return model.RepairHints{}
+	}
+	cmd := model.ProofCommand{
+		Name: "smt-cert", Repo: opts.RepoRoot, Base: opts.BaseRef, Head: opts.HeadRef,
+		NoExec: opts.NoExec, ObligationID: opts.ObligationID,
+	}
+	proof := "proof.alethe"
+	if format == FormatCPC {
+		proof = "proof.cpc"
+	}
+	args := []string{"--problem", cmp.Or(opts.ProblemPath, "problem.smt2"), "--proof", cmp.Or(opts.ProofPath, proof)}
+	if opts.Format != "" && opts.Format != FormatAuto {
+		args = append(args, "--format", string(opts.Format))
+	}
+	h := model.RepairHints{Verify: cmd.Rerun(args...), Triage: model.TriageSolverUnknown}
+	switch reason {
+	case model.ReasonSpecWeakened:
+		h.Triage = model.TriageSpecWeakened
+		h.Fix = "Restore the base declarations and assertions, then regenerate the proof."
+		h.Breaks = "The restored problem may invalidate the new certificate."
+	case model.ReasonCertificateInvalid:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Check the SMT-LIB input and regenerate a complete proof without trusted steps."
+		h.Breaks = "A fully checked derivation may be larger and slower to verify."
+	case model.ReasonCheckerUnavailable, model.ReasonExecDisabled:
+		checker := cmp.Or(checkerNameForFormat(format), "the SMT proof checker")
+		h.Fix = "Run " + checker + " in a trusted environment with execution enabled."
+		h.Breaks = "This runs an external checker on the supplied files."
+	default:
+		h.Fix = "Check the input syntax and reduce the certificate to fit the checker limits."
+		h.Breaks = "Changing the problem requires a new certificate."
+	}
+	return h
+}
 
 // VerifyBytes runs pure-Go SMT-LIB2 and proof-certificate static pre-checks, optional
 // base-ref assertion anti-drift, and optional independent checker execution in memory.
@@ -186,6 +230,7 @@ func VerifyBytes(problemBytes, proofBytes []byte, opts VerifyOptions) Result {
 		)
 		return Result{
 			Schema:          SchemaVersion,
+			RepairHints:     opts.RepairHints(outcome, reason, format),
 			Outcome:         outcome,
 			ReasonCode:      reason,
 			Summary:         summary,
@@ -332,6 +377,10 @@ func VerifyBytes(problemBytes, proofBytes []byte, opts VerifyOptions) Result {
 // verifies the proof certificate. Oversized inputs return OutcomeUnknown with
 // ReasonSolverBudgetExhausted and a nil error.
 func VerifyFiles(problemPath, proofPath string, opts VerifyOptions) (Result, error) {
+	opts.ProofPath = proofPath
+	if opts.ProblemPath == "" {
+		opts.ProblemPath = problemPath
+	}
 	start := time.Now()
 	ctx := opts.Context
 	if ctx == nil {
@@ -341,6 +390,7 @@ func VerifyFiles(problemPath, proofPath string, opts VerifyOptions) (Result, err
 		ob := buildObligation(opts, problemDigest, proofDigest, "", "", StaticEngineName, "", model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, nil, []string{unsupported})
 		return Result{
 			Schema:        SchemaVersion,
+			RepairHints:   opts.RepairHints(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, opts.Format),
 			Outcome:       model.OutcomeUnknown,
 			ReasonCode:    model.ReasonSolverBudgetExhausted,
 			Summary:       summary,
@@ -374,9 +424,6 @@ func VerifyFiles(problemPath, proofPath string, opts VerifyOptions) (Result, err
 		return Result{}, proofErr
 	}
 
-	if opts.ProblemPath == "" {
-		opts.ProblemPath = problemPath
-	}
 	return VerifyBytes(problemBytes, proofBytes, opts), nil
 }
 
@@ -432,6 +479,7 @@ func RenderText(res Result) string {
 	if res.Counterexample != nil {
 		fmt.Fprintf(&b, "Counterexample (%s): %s\n", model.SanitizeDisplayText(res.Counterexample.ObligationID), model.SanitizeDisplayText(res.Counterexample.Summary))
 	}
+	res.WriteRepairText(&b)
 	return b.String()
 }
 

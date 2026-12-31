@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestCompareCedarContainment(t *testing.T) {
@@ -682,7 +683,7 @@ func TestCompareFilesAndRenderText(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	baseFile := filepath.Join(dir, "base.cedar")
-	headFile := filepath.Join(dir, "head.cedar")
+	headFile := filepath.Join(dir, "team's $(id).cedar")
 	if err := os.WriteFile(baseFile, []byte(`permit(principal == User::"alice", action == Action::"read", resource == Doc::"1");`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +694,14 @@ func TestCompareFilesAndRenderText(t *testing.T) {
 	if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
 		t.Fatalf("unexpected CompareFiles result: %+v", res)
 	}
+	testutil.CheckRepair(t, res, "reachable_violation", "proof policy-diff", "--base-file", "--head-file '", `team'\''s $(id).cedar'`)
+	testutil.CheckRepair(t, CompareFiles(baseFile, baseFile, Options{}), "")
 	txt := RenderText(res)
+	for _, label := range []string{"Fix: " + res.Fix, "Verify: " + res.Verify, "Breaks: " + res.Breaks, "Triage: reachable_violation"} {
+		if !strings.Contains(txt, label) {
+			t.Fatalf("missing %q in %s", label, txt)
+		}
+	}
 	if !strings.Contains(txt, "DISPROVEN") || !strings.Contains(txt, "Reproducible: true") {
 		t.Fatalf("unexpected RenderText output:\n%s", txt)
 	}
@@ -703,6 +711,7 @@ func TestCompareFilesAndRenderText(t *testing.T) {
 		t.Fatal(err)
 	}
 	mismatch := CompareFiles(baseFile, regoFile, Options{Format: FormatAuto})
+	testutil.CheckRepair(t, mismatch, "solver_unknown", "--head-file")
 	if mismatch.Outcome != model.OutcomeUnknown || mismatch.ReasonCode != model.ReasonUnsupportedSemantics {
 		t.Fatalf("expected unknown/unsupported_semantics on format mismatch, got %+v", mismatch)
 	}

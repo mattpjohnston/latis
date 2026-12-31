@@ -139,6 +139,9 @@ func (f Finding) ValidateInvariants() error {
 	if f.EvidenceSource != "" && !f.EvidenceSource.IsValid() {
 		return fmt.Errorf("finding invariant violated (%s): invalid evidence_source %q", f.RuleID, f.EvidenceSource)
 	}
+	if f.DriftDetails != nil && f.Triage != "" && !f.Triage.IsValid() {
+		return fmt.Errorf("finding invariant violated (%s): invalid triage %q", f.RuleID, f.Triage)
+	}
 	if !f.Subkind.IsValid() {
 		return fmt.Errorf("finding invariant violated (%s): invalid subkind %q", f.RuleID, f.Subkind)
 	}
@@ -216,6 +219,9 @@ func (s AgentPolicyDiffSummary) ValidateInvariants() error {
 	}
 	if !s.ReasonCode.IsValid() {
 		return fmt.Errorf("agent policy diff invariant violated: invalid reason_code %q", s.ReasonCode)
+	}
+	if s.Triage != "" && !s.Triage.IsValid() {
+		return fmt.Errorf("agent policy diff invariant violated: invalid triage %q", s.Triage)
 	}
 	if s.Counterexample != nil {
 		if err := s.Counterexample.ValidateInvariants(); err != nil {

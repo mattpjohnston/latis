@@ -435,9 +435,15 @@ func mcpAnnotationChange(base, head mcpObject) int {
 func CompareMCPManifests(base, head []byte) (*model.MCPManifestDiff, []model.Finding) {
 	var findings []model.Finding
 	relation := mcpEquivalent
-	add := func(message, fix string) {
+	add := func(kind int, message, fix, breaks string) {
+		triage := model.TriageReachableViolation
+		if kind == mcpUnknown {
+			triage = model.TriageSolverUnknown
+		}
 		findings = append(findings, model.Finding{
-			Message: message, DriftDetails: &model.DriftDetails{Fix: fix, Verify: "latis diff . --pack agent-sec"},
+			Message: message, DriftDetails: &model.DriftDetails{RepairHints: model.RepairHints{
+				Fix: fix, Verify: verifyPolicy, Breaks: breaks, Triage: triage,
+			}},
 		})
 	}
 	b, h := parseMCPManifest(base), parseMCPManifest(head)
@@ -446,7 +452,7 @@ func CompareMCPManifests(base, head []byte) (*model.MCPManifestDiff, []model.Fin
 	}
 	if h != nil {
 		for _, scope := range h.poison {
-			add("OWASP MCP03 marker in "+scope, "Remove hidden characters, terminal escapes and prompt overrides from the capture and its source.")
+			add(mcpExpanded, "OWASP MCP03 marker in "+scope, "Remove hidden characters, terminal escapes and prompt overrides from the capture and its source.", "Clients may lose instructions they relied on.")
 		}
 	}
 	switch {
@@ -456,12 +462,12 @@ func CompareMCPManifests(base, head []byte) (*model.MCPManifestDiff, []model.Fin
 		if h != nil {
 			side = "base"
 		}
-		add("Missing or invalid MCP manifest in "+side, "Use a complete tools/list JSON response in a regular file up to 1 MiB.")
+		add(mcpUnknown, "Missing or invalid MCP manifest in "+side, "Use a complete tools/list JSON response in a regular file up to 1 MiB.", "The full capture may expose additional tools for review.")
 	default:
 		change := func(r int, field string) {
 			relation = max(relation, r)
 			if r >= mcpExpanded {
-				add("MCP manifest changed "+field, "Restore the approved "+field+" or restrict it to the base contract.")
+				add(r, "MCP manifest changed "+field, "Restore the approved "+field+" or restrict it to the base contract.", "Clients relying on the revised contract may fail.")
 			}
 		}
 		if b.instructions != h.instructions {
@@ -480,7 +486,7 @@ func CompareMCPManifests(base, head []byte) (*model.MCPManifestDiff, []model.Fin
 			label := mcpToolLabel(name)
 			if prev == nil {
 				relation = max(relation, mcpExpanded)
-				add("MCP manifest added "+label, "Remove the new tool or obtain approval for a revised base manifest.")
+				add(mcpExpanded, "MCP manifest added "+label, "Remove the new tool or obtain approval for a revised base manifest.", "Workflows using the new tool may stop.")
 				continue
 			}
 			for _, k := range []string{"title", "description", "inputSchema", "outputSchema", "annotations"} {

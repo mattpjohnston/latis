@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestMCPManifestCapturedToolsList(t *testing.T) {
@@ -71,6 +73,11 @@ func TestMCPManifestRelations(t *testing.T) {
 				t.Fatalf("want %s, got %+v %+v", tc.want, diff, findings)
 			}
 			for _, f := range findings {
+				want := "reachable_violation"
+				if tc.want == "unknown" {
+					want = "solver_unknown"
+				}
+				testutil.CheckRepair(t, f, want, "diff . --pack agent-sec")
 				if f.DriftDetails == nil || f.Relation != tc.want || f.Fix == "" || !strings.Contains(f.Verify, "latis diff") {
 					t.Fatalf("missing repair hints: %+v", f)
 				}

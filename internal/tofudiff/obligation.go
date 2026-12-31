@@ -194,5 +194,6 @@ func RenderText(res Result) string {
 				model.SanitizeDisplayText(reg.Summary))
 		}
 	}
+	res.WriteRepairText(&b)
 	return b.String()
 }

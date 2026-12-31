@@ -347,6 +347,9 @@ func TestCLIProofVerusAndKani(t *testing.T) {
 		if parsed.Outcome != tc.wantOut || parsed.ReasonCode != tc.wantReason {
 			t.Fatalf("%s %s: got %s/%s, want %s/%s", tc.subcmd, tc.branch, parsed.Outcome, parsed.ReasonCode, tc.wantOut, tc.wantReason)
 		}
+		if !strings.Contains(parsed.Verify, "proof "+tc.subcmd+" "+model.ShellArg(filepath.Join(repo, tc.subdir))+" ") {
+			t.Errorf("rerun must resolve the same crate from inside the checkout: %s", parsed.Verify)
+		}
 		if parsed.BaseSHA == "" || parsed.HeadSHA == "" || parsed.CratePath != tc.subdir {
 			t.Fatalf("%s %s: expected git metadata BaseSHA/HeadSHA/CratePath=%q, got base=%q head=%q crate=%q",
 				tc.subcmd, tc.branch, tc.subdir, parsed.BaseSHA, parsed.HeadSHA, parsed.CratePath)
@@ -622,6 +625,9 @@ func TestCLIProofSMTCert(t *testing.T) {
 	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled || noExecParsed.Format != smtcert.FormatAlethe {
 		t.Fatalf("unexpected smt-cert no-exec result: %+v", noExecParsed)
 	}
+	if !strings.Contains(noExecParsed.Verify, "--no-exec") || strings.Contains(noExecParsed.Verify, "--receipt-obligation") {
+		t.Fatalf("rerun changed the execution or output scope: %s", noExecParsed.Verify)
+	}
 	obRaw, err := os.ReadFile(obPath)
 	if err != nil {
 		t.Fatalf("read written obligation: %v", err)
@@ -702,6 +708,11 @@ func TestCLIProofSMTCert(t *testing.T) {
 	}
 	if subDriftParsed.Outcome != model.OutcomeDisproven || subDriftParsed.ReasonCode != model.ReasonSpecWeakened {
 		t.Fatalf("unexpected subdir smt-cert drift result: %+v", subDriftParsed)
+	}
+	for _, part := range []string{"--problem proofs/m.smt2", "--proof proofs/m.alethe", "--base main", "--head drift", "--repo " + model.ShellArg(repo), "--no-exec"} {
+		if !strings.Contains(subDriftParsed.Verify, part) {
+			t.Errorf("subdirectory rerun missing %q: %s", part, subDriftParsed.Verify)
+		}
 	}
 	// Symlinked working-tree parent dir with absolute --problem and --repo omitted must still resolve to repo root for --head reads.
 	outsideDir := filepath.Join(tmp, "outside-symlink-target")

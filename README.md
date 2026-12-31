@@ -28,6 +28,10 @@ Or build from source or download a checksum-verified release archive (`SHA256SUM
 ```bash
 go build -o latis ./cmd/latis
 
+# List embedded skills or print the full audit guide
+latis skill list --json
+latis skill pqc-audit
+
 # Scan a repository (defaults to --pack pqc; also supports --pack hardening, --pack agent-sec, --pack supply-chain, and --pack all)
 latis scan . --cbom latis-cbom.json --sarif latis-scan.sarif
 latis scan . --pack hardening --json=false

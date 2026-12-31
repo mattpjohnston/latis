@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/testutil"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
 
@@ -75,6 +76,7 @@ func TestCompareTofuNetworkIngressContainment(t *testing.T) {
 			nil,
 		))
 		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{LatisVersion: "test"})
+		testutil.CheckRepair(t, res, "")
 		if res.Outcome != model.OutcomeProven || !res.Obligation.Coverage.CompleteForScope {
 			t.Fatalf("expected proven/complete, got %+v", res)
 		}
@@ -558,6 +560,7 @@ func TestCompareTofuTwoPlansAndGitRange(t *testing.T) {
 		BaseSHA:  "main",
 		HeadSHA:  "regress",
 	})
+	testutil.CheckRepair(t, gitRes, "reachable_violation", "proof tofu-diff", "--plan infra/state.json", "--repo", "--head")
 	if gitRes.Outcome != model.OutcomeDisproven || gitRes.File != "infra/state.json" {
 		t.Fatalf("expected git range disproven, got %+v", gitRes)
 	}
@@ -567,13 +570,14 @@ func TestCompareTofuBinaryPlanGuardsAndOfflineRealTofu(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
-	fakePlan := filepath.Join(tmp, "plan.tfplan")
+	fakePlan := filepath.Join(tmp, "team plan;$(id).tfplan")
 	// Minimal ZIP header magic simulating a binary .tfplan.
 	if err := os.WriteFile(fakePlan, []byte("PK\x03\x04dummy"), 0o600); err != nil {
 		t.Fatalf("write fake tfplan: %v", err)
 	}
 
 	noExecRes := tofudiff.ComparePlanFile(fakePlan, tofudiff.Options{NoExec: true})
+	testutil.CheckRepair(t, noExecRes, "solver_unknown", "--no-exec", "--plan '"+fakePlan+"'")
 	if noExecRes.Outcome != model.OutcomeUnknown || noExecRes.ReasonCode != model.ReasonExecDisabled {
 		t.Fatalf("expected unknown/exec_disabled under NoExec, got %+v", noExecRes)
 	}

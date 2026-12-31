@@ -13,6 +13,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/smtcert"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 const (
@@ -61,6 +62,24 @@ func TestParseFormat(t *testing.T) {
 	}
 }
 
+func TestRepairHintsCheckerName(t *testing.T) {
+	var opts smtcert.VerifyOptions
+	for _, tc := range []struct {
+		format  smtcert.Format
+		checker string
+	}{
+		{"", "the SMT proof checker"},
+		{smtcert.FormatAuto, "the SMT proof checker"},
+		{smtcert.FormatAlethe, "carcara"},
+		{smtcert.FormatCPC, "ethos"},
+	} {
+		hints := opts.RepairHints(model.OutcomeUnknown, model.ReasonCheckerUnavailable, tc.format)
+		if !strings.HasPrefix(hints.Fix, "Run "+tc.checker+" in ") {
+			t.Errorf("format %q: expected %q in fix %q", tc.format, tc.checker, hints.Fix)
+		}
+	}
+}
+
 func TestVerifySexpTokenizerAndProblemValidation(t *testing.T) {
 	t.Parallel()
 
@@ -78,6 +97,7 @@ func TestVerifySexpTokenizerAndProblemValidation(t *testing.T) {
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonExecDisabled {
 			t.Fatalf("expected unknown/exec_disabled on valid SMT-LIB2 syntax, got %s/%s: %s", res.Outcome, res.ReasonCode, res.Summary)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof smt-cert", "--no-exec")
 		if res.AssertCount != 2 || res.StepCount != 3 || res.Format != smtcert.FormatAlethe {
 			t.Fatalf("unexpected counts/format: asserts=%d steps=%d format=%q", res.AssertCount, res.StepCount, res.Format)
 		}
@@ -322,6 +342,7 @@ func TestVerifyRejectsTrustHolesAndMalformedProofs(t *testing.T) {
 			if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 				t.Fatalf("case %s: got %s/%s (%s), want failed/certificate_invalid", tc.name, res.Outcome, res.ReasonCode, res.Summary)
 			}
+			testutil.CheckRepair(t, res, "reachable_violation", "--no-exec")
 			if tc.wantHole && len(res.TrustHoles) == 0 {
 				t.Fatalf("case %s: expected TrustHoles to be populated, got none (%+v)", tc.name, res)
 			}
@@ -375,7 +396,8 @@ func TestVerifyBaseRefAntiDrift(t *testing.T) {
 		res := smtcert.VerifyBytes([]byte(head), []byte(validAletheProof), smtcert.VerifyOptions{
 			BaseProblem: []byte(base),
 			ProblemPath: "proofs/model.smt2",
-			NoExec:      true,
+			ProofPath:   "a;$(id).alethe", BaseRef: "main",
+			NoExec: true,
 		})
 		if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonSpecWeakened {
 			t.Fatalf("expected disproven/spec_weakened, got %s/%s: %s", res.Outcome, res.ReasonCode, res.Summary)
@@ -383,6 +405,7 @@ func TestVerifyBaseRefAntiDrift(t *testing.T) {
 		if res.Counterexample == nil || !res.Counterexample.ReproducibleInEvaluator {
 			t.Fatalf("expected reproducible counterexample, got %+v", res.Counterexample)
 		}
+		testutil.CheckRepair(t, res, "spec_weakened", "--problem proofs/model.smt2", "--proof 'a;$(id).alethe'", "--base main", "--no-exec")
 		if res.Counterexample.ObligationID != smtcert.AntiDriftObligationID {
 			t.Fatalf("unexpected counterexample obligation ID %q", res.Counterexample.ObligationID)
 		}
@@ -489,6 +512,7 @@ func TestVerifyCheckerExecutionAndFakeScripts(t *testing.T) {
 				return "", errors.New("not found")
 			},
 		})
+		testutil.CheckRepair(t, res, "solver_unknown", "proof smt-cert")
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonCheckerUnavailable {
 			t.Fatalf("got %s/%s (%s), want unknown/checker_unavailable", res.Outcome, res.ReasonCode, res.Summary)
 		}
@@ -514,6 +538,7 @@ func TestVerifyCheckerExecutionAndFakeScripts(t *testing.T) {
 		if res.Outcome != model.OutcomeProven || res.ReasonCode != model.ReasonNone {
 			t.Fatalf("got %s/%s (%s), want proven", res.Outcome, res.ReasonCode, res.Summary)
 		}
+		testutil.CheckRepair(t, res, "")
 		if len(gotArgs) != 3 || gotArgs[0] != "check" || !strings.HasSuffix(gotArgs[1], "proof.alethe") || !strings.HasSuffix(gotArgs[2], "problem.smt2") {
 			t.Fatalf("unexpected carcara args: %v", gotArgs)
 		}

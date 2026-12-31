@@ -12,6 +12,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/diffgate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestDiffGateAgentSecFindingIntroductionAndPackIsolation(t *testing.T) {
@@ -142,6 +143,7 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 		if res.AgentPolicyDiff == nil || res.AgentPolicyDiff.Outcome != model.OutcomeProven {
 			t.Fatalf("expected AgentPolicyDiff OutcomeProven, got %+v", res.AgentPolicyDiff)
 		}
+		testutil.CheckRepair(t, res.AgentPolicyDiff, "")
 		if res.AgentPolicyDiff.Counterexample != nil {
 			t.Fatalf("expected nil counterexample on proven diff, got %+v", res.AgentPolicyDiff.Counterexample)
 		}
@@ -185,6 +187,8 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 		if res.AgentPolicyDiff == nil || res.AgentPolicyDiff.Outcome != model.OutcomeDisproven {
 			t.Fatalf("expected OutcomeDisproven, got %+v", res.AgentPolicyDiff)
 		}
+		testutil.CheckRepair(t, res.AgentPolicyDiff, "reachable_violation", "--pack agent-sec")
+		testutil.CheckRepair(t, res.Regressions[0], "reachable_violation", "--pack agent-sec")
 		if res.AgentPolicyDiff.ReasonCode != model.ReasonCounterexampleFound {
 			t.Fatalf("expected ReasonCounterexampleFound, got %q", res.AgentPolicyDiff.ReasonCode)
 		}
@@ -268,6 +272,7 @@ func TestDiffGateAgentPolicySemanticDiff(t *testing.T) {
 		if res.GateStatus != model.GateFail || len(res.Regressions) == 0 {
 			t.Fatalf("expected fail-closed GateFail on corrupt base policy, got status=%s regs=%+v", res.GateStatus, res.Regressions)
 		}
+		testutil.CheckRepair(t, res.AgentPolicyDiff, "solver_unknown")
 		if res.AgentPolicyDiff == nil || res.AgentPolicyDiff.Outcome != model.OutcomeUnknown {
 			t.Fatalf("expected OutcomeUnknown on corrupt base policy, got %+v", res.AgentPolicyDiff)
 		}

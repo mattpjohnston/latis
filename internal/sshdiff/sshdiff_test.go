@@ -16,6 +16,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
+	"github.com/mattpjohnston/latis/internal/testutil"
 	"github.com/mattpjohnston/latis/internal/verify"
 )
 
@@ -656,6 +657,14 @@ func TestCompareEffectiveModelsCapabilityLatticesAndAlgorithms(t *testing.T) {
 			if res.Outcome != tc.wantOutcome {
 				t.Fatalf("Outcome = %q, want %q (summary=%q, regressions=%+v)", res.Outcome, tc.wantOutcome, res.Summary, res.Regressions)
 			}
+			switch tc.wantOutcome {
+			case model.OutcomeProven:
+				testutil.CheckRepair(t, res, "")
+			case model.OutcomeDisproven:
+				testutil.CheckRepair(t, res, "reachable_violation", "proof sshd-diff")
+			default:
+				testutil.CheckRepair(t, res, "solver_unknown")
+			}
 			if len(res.AuthorizedAdditions) != tc.wantAuthorized {
 				t.Fatalf("len(AuthorizedAdditions) = %d, want %d: %+v", len(res.AuthorizedAdditions), tc.wantAuthorized, res.AuthorizedAdditions)
 			}
@@ -850,16 +859,19 @@ func TestEvaluateGitRangeWithInjectableCheckerUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := sshdiff.EvaluateGitRange(t.Context(), sshdiff.RangeOptions{
-		RepoRoot: repo,
-		RelPath:  "etc/ssh/sshd_config",
-		BaseSHA:  baseSHA,
-		HeadSHA:  headSHA,
-		Policy:   pol,
+		RepoRoot:              repo,
+		RelPath:               "etc/ssh/sshd_config",
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Policy:                pol,
+		MatchContext:          "user=alice;$(id)",
+		StrictAlgorithmSubset: true,
 		Render: func(context.Context, string, string) (string, string, error) {
 			return "", "", fmt.Errorf("lookup sshd: %w", verify.ErrSSHDUnavailable)
 		},
 	})
 
+	testutil.CheckRepair(t, res, "solver_unknown", "--config etc/ssh/sshd_config", baseSHA, headSHA, "--strict-alg-subset", "--match-context 'user=alice;$(id)'")
 	if res.Schema != sshdiff.SchemaVersion {
 		t.Fatalf("Schema = %q, want %q", res.Schema, sshdiff.SchemaVersion)
 	}

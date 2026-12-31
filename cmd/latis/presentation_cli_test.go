@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mattpjohnston/latis/internal/model"
 )
 
 func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
@@ -77,7 +79,7 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 	})
 
 	t.Run("diff_fail_on_compat_matches_exit_code_in_human_output_without_changing_json", func(t *testing.T) {
-		compatRepo := filepath.Join(workDir, "compat-repo")
+		compatRepo := filepath.Join(workDir, "compat repo")
 		cGit := initTestGitRepo(t, compatRepo)
 		writeTestFile(t, compatRepo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
 		writeTestFile(t, compatRepo, "deploy/Dockerfile.legacy", "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n")
@@ -120,6 +122,23 @@ func TestCLIPresentationAndUnchangedJSON(t *testing.T) {
 		mdBytes, err := os.ReadFile(mdPath)
 		if err != nil {
 			t.Fatalf("read compat PR comment: %v", err)
+		}
+		const flags = " --range main..pr-compat --fail-on-compat"
+		localRerun := "latis diff " + model.ShellArg(compatRepo) + flags
+		quotedRerun, err := json.Marshal(localRerun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(jsonRes.stdout, string(quotedRerun)) || !strings.Contains(textRes.stdout, "Verify: "+localRerun+"\n") {
+			t.Errorf("expected local rerun %q in JSON and text:\n%s\n%s", localRerun, jsonRes.stdout, textRes.stdout)
+		}
+		if !strings.Contains(string(mdBytes), "Verify: `latis diff ."+flags+"`") {
+			t.Errorf("expected a checkout-relative rerun in PR comment:\n%s", mdBytes)
+		}
+		for _, label := range []string{"Triage:", "reachable_violation", "Fix:", "Breaks:"} {
+			if !strings.Contains(textRes.stdout, label) || !strings.Contains(string(mdBytes), label) {
+				t.Errorf("missing %q in terminal or PR diagnostic", label)
+			}
 		}
 		if !strings.Contains(string(mdBytes), "### Latis PQC gate: FAIL (0 regressions, 1 compatibility warning)") {
 			t.Fatalf("expected PR comment FAIL heading matching exit code 1 under --fail-on-compat, got:\n%s", string(mdBytes))

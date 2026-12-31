@@ -49,7 +49,7 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
 
-	mustGit("checkout", "-b", "pr-tls-downgrade")
+	mustGit("checkout", "-b", "pr-tls-$(id)")
 	write("nginx/pqc.conf", "server {\n  ssl_protocols TLSv1.2 TLSv1.3;\n  ssl_ecdh_curve prime256v1:X25519;\n}\n")
 	mustGit("commit", "-am", "downgrade tls")
 
@@ -71,11 +71,12 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 
 	pol, _ := policy.Default("")
 
-	r1, err := diffgate.EvaluateRange(ctx, dir, "main..pr-tls-downgrade", pol)
+	r1, err := diffgate.EvaluateRange(ctx, dir, "main..pr-tls-$(id)", pol)
 	if err != nil || r1.GateStatus != model.GateFail || len(r1.Regressions) != 1 || r1.Regressions[0].RuleID != policy.RuleGateTLSDowngrade {
 		t.Fatalf("pr-tls-downgrade unexpected: err=%v res=%+v", err, r1)
 	}
 
+	testutil.CheckRepair(t, r1.Regressions[0], "reachable_violation", "diff ", "--range 'main..pr-tls-$(id)'")
 	r2, err := diffgate.EvaluateRange(ctx, dir, "main..pr-ssh-downgrade", pol)
 	if err != nil || r2.GateStatus != model.GateFail || len(r2.Regressions) != 1 || r2.Regressions[0].RuleID != policy.RuleGateSSHDowngrade {
 		t.Fatalf("pr-ssh-downgrade unexpected: err=%v res=%+v", err, r2)
@@ -116,6 +117,7 @@ func TestDiffGateAllFourScenarios(t *testing.T) {
 	if len(r4Strict.BlockingReasons) != 1 || r4Strict.BlockingReasons[0] != "compat_issues" {
 		t.Fatalf("expected blocking_reasons=[compat_issues], got %+v", r4Strict.BlockingReasons)
 	}
+	testutil.CheckRepair(t, r4Strict.CompatIssues[0], "reachable_violation", "--fail-on-compat")
 	if invErr := r4Strict.ValidateInvariants(); invErr != nil {
 		t.Fatalf("r4Strict ValidateInvariants: %v", invErr)
 	}

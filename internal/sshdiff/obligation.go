@@ -247,5 +247,6 @@ func RenderText(res Result) string {
 		}
 	}
 
+	res.WriteRepairText(&b)
 	return b.String()
 }

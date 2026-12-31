@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestEnforcementLevelAndToolPredicates(t *testing.T) {
@@ -746,6 +747,7 @@ func TestComparePoliciesSemanticDiff(t *testing.T) {
 				if res.Outcome != model.OutcomeProven {
 					t.Fatalf("Outcome = %q, want %q (summary: %s, ce: %+v)", res.Outcome, model.OutcomeProven, res.Summary, res.Counterexample)
 				}
+				testutil.CheckRepair(t, res, "")
 				if res.Counterexample != nil {
 					t.Fatalf("unexpected counterexample on OutcomeProven: %+v", res.Counterexample)
 				}
@@ -922,6 +924,7 @@ func TestComparePoliciesSemanticDiff(t *testing.T) {
 				t.Parallel()
 				res := ComparePolicies(tc.base, tc.head)
 				assertVerifiedDisproof(t, tc.base, tc.head, res)
+				testutil.CheckRepair(t, res, "reachable_violation", "diff . --pack agent-sec")
 				gotPath := res.Counterexample.Input["path"].(string)
 				if gotPath == ".git" || strings.HasPrefix(gotPath, ".git/") {
 					t.Fatalf("witness path leaked forbidden .git path: %q", gotPath)
@@ -938,6 +941,7 @@ func TestComparePoliciesSemanticDiff(t *testing.T) {
 
 		// Invalid base schema -> OutcomeUnknown / ReasonIncompleteInputs.
 		resInvalid := ComparePolicies(Policy{Schema: "bad"}, Policy{Schema: SchemaVersion})
+		testutil.CheckRepair(t, resInvalid, "solver_unknown", "diff . --pack agent-sec")
 		if resInvalid.Outcome != model.OutcomeUnknown || resInvalid.ReasonCode != model.ReasonIncompleteInputs || resInvalid.Counterexample != nil {
 			t.Fatalf("invalid base result = %+v, want unknown/incomplete_inputs", resInvalid)
 		}
