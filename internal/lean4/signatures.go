@@ -950,17 +950,27 @@ func isHeaderImportModifier(tokens []lexToken, idx int) bool {
 	return false
 }
 
+func isAdjacentDotPreceded(tokens []lexToken, idx int) bool {
+	return idx > 0 && tokens[idx-1].kind == tokPunct && tokens[idx-1].text == "." && tokens[idx-1].end == tokens[idx].start
+}
+
 // startsTopLevelCommand reports whether tokens[idx] begins a top-level Lean 4
 // command (possibly preceded by attributes `@[...]` and/or declaration modifiers
 // such as `private`, `protected`, `noncomputable`, `partial`, `unsafe`, `local`,
 // `scoped`), distinguishing them from modifiers/attributes on structure fields
 // (e.g. `private y : Nat`), `open scoped Classical`, or dot projections (`.end`).
-func startsTopLevelCommand(tokens []lexToken, idx int) bool {
+// memo, when non-nil (length len(tokens)), caches dot-independent suffix results
+// (1 = starts command, -1 = does not) across modifier/attribute runs so long
+// runs stay O(n).
+func startsTopLevelCommand(tokens []lexToken, idx int, memo []int8) bool {
 	if idx < 0 || idx >= len(tokens) {
 		return false
 	}
-	if idx > 0 && tokens[idx-1].kind == tokPunct && tokens[idx-1].text == "." && tokens[idx-1].end == tokens[idx].start {
+	if isAdjacentDotPreceded(tokens, idx) {
 		return false
+	}
+	if memo != nil && memo[idx] != 0 {
+		return memo[idx] == 1
 	}
 	tok := tokens[idx]
 	if tok.kind == tokPunct && tok.text == "#" {
@@ -971,18 +981,40 @@ func startsTopLevelCommand(tokens []lexToken, idx int) bool {
 	}
 	j := idx
 	sawPrefix := false
+	var visited []int
+	mark := func(res bool) bool {
+		if memo != nil {
+			val := int8(-1)
+			if res {
+				val = 1
+			}
+			for _, v := range visited {
+				memo[v] = val
+			}
+		}
+		return res
+	}
 	for j < len(tokens) {
+		if memo != nil && !isAdjacentDotPreceded(tokens, j) && memo[j] != 0 {
+			return mark(memo[j] == 1)
+		}
 		t := tokens[j]
 		if t.kind == tokPunct && t.text == "@" && j+1 < len(tokens) && tokens[j+1].kind == tokPunct && tokens[j+1].text == "[" {
 			nextIdx, _, err := scanBalancedAttribute(tokens, j+1)
 			if err != nil {
-				return true
+				return mark(true)
+			}
+			if memo != nil && !isAdjacentDotPreceded(tokens, j) {
+				visited = append(visited, j)
 			}
 			sawPrefix = true
 			j = nextIdx
 			continue
 		}
 		if t.kind == tokIdent && !t.isGuillemet && leanModifiers[t.text] {
+			if memo != nil && !isAdjacentDotPreceded(tokens, j) {
+				visited = append(visited, j)
+			}
 			sawPrefix = true
 			j++
 			continue
@@ -990,9 +1022,9 @@ func startsTopLevelCommand(tokens []lexToken, idx int) bool {
 		break
 	}
 	if !sawPrefix || j >= len(tokens) {
-		return false
+		return mark(false)
 	}
-	return tokens[j].kind == tokIdent && !tokens[j].isGuillemet && leanCommandStarters[tokens[j].text]
+	return mark(tokens[j].kind == tokIdent && !tokens[j].isGuillemet && leanCommandStarters[tokens[j].text])
 }
 
 func isModelDeclNameToken(tok lexToken) bool {
@@ -1364,6 +1396,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 	var pendingTokens []lexToken
 	var headerMods []string
 	scopedTermMemo := make([]int8, len(tokens))
+	topCmdMemo := make([]int8, len(tokens))
 	anonOrdinals := make(map[string]int)
 	skipModelDecls := isRootLakefilePath(relPath)
 	parenDepth := 0
@@ -1681,7 +1714,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			for _, ft := range attrForbidden {
 				recordForbidden(ft.line, "@["+ft.text+"]")
 			}
-			if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i) {
+			if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i, topCmdMemo) {
 				if activeModel != nil {
 					for j := i; j < nextIdx; j++ {
 						activeModel.addToken(tokens[j])
@@ -1723,7 +1756,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 
 			if leanModifiers[tok.text] {
-				if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i) {
+				if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i, topCmdMemo) {
 					if activeModel != nil {
 						activeModel.addToken(tok)
 					}
@@ -2072,7 +2105,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 			if isTopLevelCommandStart(tokens, i) {
 				flushModel()
-				clearPendingInChain()
+				flushDanglingInChainToSeq()
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false

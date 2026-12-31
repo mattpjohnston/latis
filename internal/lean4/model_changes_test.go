@@ -1363,6 +1363,61 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 			}
 		})
 	}
+
+	// Prefixes preceding non-`in` `#` commands (`#time`, `#with_exporting`) or
+	// chains exceeding the 32-level recursion cap flush into modelDecls rather than
+	// being silently dropped, while unchanged `open X in #check 1` stays quiet and
+	// dropping `#check 1` is still detected.
+	deepChain := "open Evil in\n#guard_msgs in\n" + strings.Repeat("set_option pp.all true in\n", 31)
+	for _, tc := range []struct {
+		name string
+		base string
+		head string
+	}{
+		{
+			name: "open Evil in #guard_msgs in #with_exporting theorem",
+			base: defs + "theorem T : IsSafe 5 := by decide\n",
+			head: defs + "open Evil in\n#guard_msgs in\n#with_exporting theorem T : IsSafe 5 := trivial\n",
+		},
+		{
+			name: "open Evil in #guard_msgs in #with_exporting def",
+			base: "def f := 1\n",
+			head: "open Evil in\n#guard_msgs in\n#with_exporting def f := 1\n",
+		},
+		{
+			name: "attribute [local instance] in #guard_msgs in #with_exporting theorem",
+			base: defs + "theorem T : IsSafe 5 := by decide\n",
+			head: defs + "attribute [local instance] evil in\n#guard_msgs in\n#with_exporting theorem T : IsSafe 5 := trivial\n",
+		},
+		{
+			name: "open Evil in #time theorem",
+			base: defs + "theorem T : IsSafe 5 := by decide\n",
+			head: defs + "open Evil in\n#time theorem T : IsSafe 5 := trivial\n",
+		},
+		{
+			name: "open Evil in #guard_msgs in plus 31 set_option in lines",
+			base: defs + "theorem T : IsSafe 5 := by decide\n",
+			head: defs + deepChain + "theorem T : IsSafe 5 := trivial\n",
+		},
+		{
+			name: "dropping #check between open Evil in and theorem T",
+			base: defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by decide\n",
+			head: defs + "open Evil in\ntheorem T : IsSafe 5 := trivial\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if mcs := detectFromSingleFile(t, "Main.lean", tc.base, tc.head); len(mcs) == 0 {
+				t.Fatalf("expected model changes for %s, got 0", tc.name)
+			}
+		})
+	}
+	if mcs := detectFromSingleFile(t, "Main.lean",
+		"open X in\n#check 1\ntheorem T : True := trivial\n",
+		"open X in\n#check 1\ntheorem T : True := by trivial\n",
+	); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for unchanged open X in #check 1 with proof-only edit, got %+v", mcs)
+	}
 }
 
 func TestExtractDeclarationsLinearPathologicalInputs(t *testing.T) {
@@ -1377,6 +1432,8 @@ func TestExtractDeclarationsLinearPathologicalInputs(t *testing.T) {
 		{name: "repeated attribute [simp] a in", src: []byte(strings.Repeat("attribute [simp] a in\n", 5_500)), maxHeapMB: 64},
 		{name: "#foo in followed by one-line private tokens", src: []byte("#foo in\nprivate " + strings.Repeat("a ", 60_000) + "\n"), maxHeapMB: 64},
 		{name: "repeated open A in", src: []byte(strings.Repeat("open A in\n", 12_000)), maxHeapMB: 64},
+		{name: "def followed by repeated @[simp]", src: []byte("def x := 1\n" + strings.Repeat("@[simp] ", 15_000) + "\n"), maxHeapMB: 64},
+		{name: "def followed by repeated private", src: []byte("def x := 1\n" + strings.Repeat("private ", 15_000) + "\n"), maxHeapMB: 64},
 	}
 
 	for _, tc := range cases {
@@ -1405,8 +1462,8 @@ func TestExtractDeclarationsLinearPathologicalInputs(t *testing.T) {
 			if retainedBytes >= tc.maxHeapMB<<20 {
 				t.Fatalf("%s retained %.2f MiB, expected < %d MiB", tc.name, float64(retainedBytes)/(1<<20), tc.maxHeapMB)
 			}
-			if elapsed >= 5*time.Second {
-				t.Fatalf("%s took %v, expected linear runtime (< 5s even under -race)", tc.name, elapsed)
+			if elapsed >= time.Second {
+				t.Fatalf("%s took %v, expected linear runtime (< 1s)", tc.name, elapsed)
 			}
 		})
 	}
