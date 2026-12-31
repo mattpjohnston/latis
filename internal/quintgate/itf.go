@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +25,11 @@ const (
 	maxITFDepth                = 64
 	maxITFFieldsPerState       = 512
 	maxSafeJSONInt       int64 = 9007199254740991 // 2^53 - 1
+)
+
+var (
+	errInvalidITF = errors.New("invalid ITF trace")
+	errITFLimit   = errors.New("ITF trace exceeds size, depth, or count limit")
 )
 
 // ITFTraceStep represents one normalized step in an ITF counterexample trace.
@@ -50,28 +54,19 @@ type DeltaTrace struct {
 
 type canonicalITFItem struct {
 	val   any
-	key   []byte
-	entry []byte
+	key   string
+	entry string
 }
 
 // ParseITFTrace strictly parses and normalizes an Apalache/Quint ADR-015 ITF JSON
 // counterexample trace and compresses states into an initial full state followed by
-// per-step canonical deltas.
+// per-step canonical deltas bounded to MaxBuildOutputBytes serialized JSON.
 func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errors.New("ITF trace is empty")
-	}
 	if int64(len(raw)) > MaxITFBytes {
-		return nil, errors.New("ITF trace exceeds max size")
+		return nil, errITFLimit
 	}
-	if bytes.IndexByte(raw, 0) >= 0 {
-		return nil, errors.New("ITF trace contains NUL byte")
-	}
-	if !utf8.Valid(raw) {
-		return nil, errors.New("ITF trace is not valid UTF-8")
-	}
-	if !json.Valid(raw) {
-		return nil, errors.New("ITF trace is not valid JSON")
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, errInvalidITF
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -81,23 +76,22 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 		return nil, err
 	}
 	if _, trailErr := dec.Token(); !errors.Is(trailErr, io.EOF) {
-		return nil, errors.New("ITF trace contains trailing tokens")
+		return nil, errInvalidITF
 	}
 
 	root, ok := decoded.(map[string]any)
 	if !ok {
-		return nil, errors.New("ITF trace top-level value must be a JSON object")
+		return nil, errInvalidITF
 	}
 
 	if rawMeta, hasMeta := root["#meta"]; hasMeta {
 		metaObj, metaOK := rawMeta.(map[string]any)
 		if !metaOK {
-			return nil, errors.New("ITF trace #meta must be a JSON object")
+			return nil, errInvalidITF
 		}
 		if rawFmt, hasFmt := metaObj["format"]; hasFmt {
-			fmtStr, fmtOK := rawFmt.(string)
-			if !fmtOK || fmtStr != "ITF" {
-				return nil, errors.New("ITF trace #meta.format must be \"ITF\"")
+			if fmtStr, fmtOK := rawFmt.(string); !fmtOK || fmtStr != "ITF" {
+				return nil, errInvalidITF
 			}
 		}
 	}
@@ -106,12 +100,12 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 	if rawVars, hasVars := root["vars"]; hasVars {
 		varArr, varsOK := rawVars.([]any)
 		if !varsOK || len(varArr) > maxITFFieldsPerState {
-			return nil, errors.New("ITF trace vars must be a bounded string array")
+			return nil, errInvalidITF
 		}
 		for _, item := range varArr {
 			name, nameOK := item.(string)
 			if !nameOK {
-				return nil, errors.New("ITF trace vars entries must be strings")
+				return nil, errInvalidITF
 			}
 			if name != "#meta" {
 				varSet[name] = struct{}{}
@@ -121,67 +115,64 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 
 	rawStates, statesOK := root["states"].([]any)
 	if !statesOK || len(rawStates) == 0 || len(rawStates) > maxITFStates {
-		return nil, errors.New("ITF trace states must be a non-empty bounded array")
+		return nil, errInvalidITF
 	}
 
-	steps := make([]ITFTraceStep, len(rawStates))
+	steps := make([]ITFTraceStep, 0, min(len(rawStates), 32))
 	var prevCanon map[string]string
+	usedBytes := 0
+	truncated := false
 
 	for i, rawState := range rawStates {
 		stateObj, objOK := rawState.(map[string]any)
 		if !objOK {
-			return nil, errors.New("ITF state entry must be a JSON object")
+			return nil, errInvalidITF
 		}
 
-		stepIndex := i
-		action := ""
+		stepIndex, action := i, ""
 		fieldCount := len(stateObj)
 		if rawStateMeta, hasMeta := stateObj["#meta"]; hasMeta {
 			fieldCount--
 			metaObj, metaOK := rawStateMeta.(map[string]any)
 			if !metaOK {
-				return nil, errors.New("ITF state #meta must be a JSON object")
+				return nil, errInvalidITF
 			}
 			if rawIdx, hasIdx := metaObj["index"]; hasIdx {
-				idxVal, idxErr := parseNonNegativeITFInt(rawIdx)
-				if idxErr != nil {
-					return nil, idxErr
+				num, numOK := rawIdx.(json.Number)
+				if !numOK || !isUnsignedDecimalInt(string(num)) {
+					return nil, errInvalidITF
 				}
-				stepIndex = idxVal
+				n, parseErr := strconv.ParseInt(string(num), 10, 64)
+				if parseErr != nil || n < 0 || n > maxSafeJSONInt || n > int64(math.MaxInt) {
+					return nil, errInvalidITF
+				}
+				stepIndex = int(n)
 			}
 			if rawAct, hasAct := metaObj["action"]; hasAct {
 				actStr, actOK := rawAct.(string)
 				if !actOK {
-					return nil, errors.New("ITF state #meta.action must be a string")
+					return nil, errInvalidITF
 				}
 				action = actStr
 			}
 		}
 		if fieldCount > maxITFFieldsPerState {
-			return nil, errors.New("ITF state exceeds max variable count")
+			return nil, errITFLimit
 		}
 
-		keys := make([]string, 0, fieldCount)
-		for k := range stateObj {
-			if k != "#meta" {
-				keys = append(keys, k)
+		allKeys := sortedMapKeys(stateObj)
+		normState := make(map[string]any, fieldCount)
+		curCanon := make(map[string]string, fieldCount)
+		for _, k := range allKeys {
+			if k == "#meta" {
+				continue
 			}
-		}
-		sort.Strings(keys)
-
-		normState := make(map[string]any, len(keys))
-		curCanon := make(map[string]string, len(keys))
-		for _, k := range keys {
-			normVal, normErr := normalizeITFValue(stateObj[k], 0)
+			normVal, valCanon, normErr := normalizeITFValue(stateObj[k], 0)
 			if normErr != nil {
 				return nil, normErr
 			}
-			canonBytes, canonErr := receipt.CanonicalJSON(normVal)
-			if canonErr != nil {
-				return nil, canonErr
-			}
 			normState[k] = normVal
-			curCanon[k] = string(canonBytes)
+			curCanon[k] = valCanon
 			varSet[k] = struct{}{}
 		}
 
@@ -192,25 +183,42 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 		}
 
 		if i == 0 {
-			steps[0] = ITFTraceStep{Index: stepIndex, Action: action, State: normState}
-		} else {
+			step0, step0Bytes, step0Trunc := buildBoundedStep0(stepIndex, action, allKeys, normState, curCanon)
+			steps = append(steps, step0)
+			usedBytes = step0Bytes
+			truncated = step0Trunc
+		} else if !truncated {
 			changes := make(map[string]any)
-			for _, k := range keys {
+			estBytes := 16 + len(action)
+			for _, k := range allKeys {
+				if k == "#meta" {
+					continue
+				}
 				if prevVal, existed := prevCanon[k]; !existed || prevVal != curCanon[k] {
 					changes[k] = normState[k]
+					estBytes += len(k) + len(curCanon[k]) + 4
 				}
 			}
 			var removed []string
 			for k := range prevCanon {
 				if _, exists := curCanon[k]; !exists {
 					removed = append(removed, k)
+					estBytes += len(k) + 3
 				}
 			}
 			sort.Strings(removed)
 			if len(changes) == 0 {
 				changes = nil
 			}
-			steps[i] = ITFTraceStep{Index: stepIndex, Action: action, Changes: changes, Removed: removed}
+			step := ITFTraceStep{Index: stepIndex, Action: action, Changes: changes, Removed: removed}
+			if usedBytes+1+estBytes > MaxBuildOutputBytes {
+				truncated = true
+			} else if n := jsonLen(step); usedBytes+1+n > MaxBuildOutputBytes {
+				truncated = true
+			} else {
+				steps = append(steps, step)
+				usedBytes += 1 + n
+			}
 		}
 		prevCanon = curCanon
 	}
@@ -224,14 +232,54 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 	return &DeltaTrace{
 		Format:    "ITF",
 		Vars:      vars,
-		StepCount: len(steps),
+		StepCount: len(rawStates),
 		Steps:     steps,
+		Truncated: truncated,
 	}, nil
+}
+
+func jsonLen(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return MaxBuildOutputBytes + 1
+	}
+	return len(b)
+}
+
+func buildBoundedStep0(stepIndex int, action string, keys []string, normState map[string]any, curCanon map[string]string) (ITFTraceStep, int, bool) {
+	truncated := false
+	if action != "" && jsonLen(action) > MaxBuildOutputBytes-64 {
+		action = model.TruncateUTF8(action, (MaxBuildOutputBytes-64)/6, "...")
+		truncated = true
+	}
+	used := 2 + jsonLen(ITFTraceStep{Index: stepIndex, Action: action})
+	kept := make(map[string]any, len(keys))
+	for _, k := range keys {
+		if k == "#meta" {
+			continue
+		}
+		extra := 1
+		if len(kept) == 0 {
+			extra = len(`,"state":{}`)
+		}
+		if used+extra+len(k)+3+len(curCanon[k]) > MaxBuildOutputBytes {
+			truncated = true
+			continue
+		}
+		n := extra + jsonLen(k) + 1 + jsonLen(normState[k])
+		if used+n > MaxBuildOutputBytes {
+			truncated = true
+			continue
+		}
+		kept[k] = normState[k]
+		used += n
+	}
+	return ITFTraceStep{Index: stepIndex, Action: action, State: kept}, used, truncated
 }
 
 func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 	if depth > maxITFDepth {
-		return nil, errors.New("ITF JSON exceeds max nesting depth")
+		return nil, errITFLimit
 	}
 	tok, err := dec.Token()
 	if err != nil {
@@ -242,7 +290,7 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 		return tok, nil
 	}
 	if depth >= maxITFDepth {
-		return nil, errors.New("ITF JSON exceeds max nesting depth")
+		return nil, errITFLimit
 	}
 	switch delim {
 	case '{':
@@ -254,7 +302,7 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 			}
 			key, isStr := keyTok.(string)
 			if !isStr {
-				return nil, errors.New("ITF JSON non-string object key")
+				return nil, errInvalidITF
 			}
 			if _, dup := obj[key]; dup {
 				return nil, fmt.Errorf("ITF JSON duplicate key %q", key)
@@ -265,9 +313,8 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 			}
 			obj[key] = val
 		}
-		endTok, endErr := dec.Token()
-		if endErr != nil || endTok != json.Delim('}') {
-			return nil, errors.New("ITF JSON invalid object close")
+		if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim('}') {
+			return nil, errInvalidITF
 		}
 		return obj, nil
 	case '[':
@@ -279,30 +326,13 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 			}
 			arr = append(arr, elem)
 		}
-		endTok, endErr := dec.Token()
-		if endErr != nil || endTok != json.Delim(']') {
-			return nil, errors.New("ITF JSON invalid array close")
+		if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim(']') {
+			return nil, errInvalidITF
 		}
 		return arr, nil
 	default:
-		return nil, errors.New("ITF JSON unexpected delimiter")
+		return nil, errInvalidITF
 	}
-}
-
-func parseNonNegativeITFInt(v any) (int, error) {
-	num, ok := v.(json.Number)
-	if !ok {
-		return 0, errors.New("ITF #meta.index must be a non-negative integer")
-	}
-	s := string(num)
-	if !isUnsignedDecimalInt(s) {
-		return 0, errors.New("ITF #meta.index must be a non-negative integer")
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n < 0 || n > maxSafeJSONInt || n > int64(math.MaxInt) {
-		return 0, errors.New("ITF #meta.index out of range")
-	}
-	return int(n), nil
 }
 
 func isUnsignedDecimalInt(s string) bool {
@@ -323,52 +353,76 @@ func isUnsignedDecimalInt(s string) bool {
 	return true
 }
 
-func normalizeITFValue(v any, depth int) (any, error) {
+func canonicalJSONString(s string) (string, error) {
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(s); err != nil {
+				return "", err
+			}
+			return strings.TrimSuffix(buf.String(), "\n"), nil
+		}
+	}
+	return `"` + s + `"`, nil
+}
+
+func normalizeITFSlice(elems []any, depth int) ([]any, string, error) {
+	out := make([]any, len(elems))
+	canons := make([]string, len(elems))
+	for i, elem := range elems {
+		norm, elemCanon, err := normalizeITFValue(elem, depth)
+		if err != nil {
+			return nil, "", err
+		}
+		out[i] = norm
+		canons[i] = elemCanon
+	}
+	return out, strings.Join(canons, ","), nil
+}
+
+func normalizeITFValue(v any, depth int) (any, string, error) {
 	if depth > maxITFDepth {
-		return nil, errors.New("ITF value exceeds max nesting depth")
+		return nil, "", errITFLimit
 	}
 	switch x := v.(type) {
-	case nil, bool, string:
-		return x, nil
+	case nil:
+		return nil, "null", nil
+	case bool:
+		return x, strconv.FormatBool(x), nil
+	case string:
+		canon, err := canonicalJSONString(x)
+		return x, canon, err
 	case json.Number:
-		s := string(x)
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= -maxSafeJSONInt && n <= maxSafeJSONInt {
-			return n, nil
+		if n, err := strconv.ParseInt(string(x), 10, 64); err == nil && n >= -maxSafeJSONInt && n <= maxSafeJSONInt {
+			return n, strconv.FormatInt(n, 10), nil
 		}
-		if _, err := receipt.CanonicalJSON(x); err != nil {
-			return nil, err
+		canon, err := receipt.CanonicalJSON(x)
+		if err != nil {
+			return nil, "", err
 		}
-		return x, nil
+		return x, string(canon), nil
 	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			norm, err := normalizeITFValue(elem, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = norm
-		}
-		return out, nil
+		out, inner, err := normalizeITFSlice(x, depth+1)
+		return out, "[" + inner + "]", err
 	case map[string]any:
 		if len(x) == 1 {
 			for k, rawVal := range x {
 				switch k {
 				case "#bigint":
 					s, ok := rawVal.(string)
-					if !ok || s == "" {
-						return nil, errors.New("invalid ITF #bigint")
-					}
-					digits := strings.TrimPrefix(s, "-")
-					if !isUnsignedDecimalInt(digits) {
-						return nil, errors.New("invalid ITF #bigint")
+					if !ok || !isUnsignedDecimalInt(strings.TrimPrefix(s, "-")) {
+						return nil, "", errInvalidITF
 					}
 					if s == "-0" {
-						return int64(0), nil
+						return int64(0), "0", nil
 					}
 					if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= -maxSafeJSONInt && n <= maxSafeJSONInt {
-						return n, nil
+						return n, strconv.FormatInt(n, 10), nil
 					}
-					return s, nil
+					return map[string]any{"#bigint": s}, `{"#bigint":"` + s + `"}`, nil
 				case "#set":
 					return normalizeITFCollection(rawVal, depth+1, false)
 				case "#map":
@@ -376,111 +430,101 @@ func normalizeITFValue(v any, depth int) (any, error) {
 				case "#tup":
 					rawElems, ok := rawVal.([]any)
 					if !ok {
-						return nil, errors.New("ITF #tup value must be an array")
+						return nil, "", errInvalidITF
 					}
-					out := make([]any, len(rawElems))
-					for i, elem := range rawElems {
-						norm, err := normalizeITFValue(elem, depth+1)
-						if err != nil {
-							return nil, err
-						}
-						out[i] = norm
-					}
-					return map[string]any{"#tup": out}, nil
+					out, inner, err := normalizeITFSlice(rawElems, depth+1)
+					return map[string]any{"#tup": out}, `{"#tup":[` + inner + `]}`, err
 				case "#unserializable":
 					s, ok := rawVal.(string)
 					if !ok {
-						return nil, errors.New("ITF #unserializable value must be a string")
+						return nil, "", errInvalidITF
 					}
-					return map[string]any{"#unserializable": s}, nil
+					sCanon, err := canonicalJSONString(s)
+					return map[string]any{"#unserializable": s}, `{"#unserializable":` + sCanon + `}`, err
 				}
 			}
 		}
 
-		keys := make([]string, 0, len(x))
-		for k := range x {
+		keys := sortedMapKeys(x)
+		out := make(map[string]any, len(x))
+		entries := make([]string, len(keys))
+		for i, k := range keys {
 			switch k {
 			case "#bigint", "#set", "#map", "#tup", "#unserializable":
-				return nil, errors.New("ITF wrapper key must be sole object key")
+				return nil, "", errInvalidITF
 			}
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-
-		out := make(map[string]any, len(x))
-		for _, k := range keys {
-			norm, err := normalizeITFValue(x[k], depth+1)
+			kCanon, kErr := canonicalJSONString(k)
+			if kErr != nil {
+				return nil, "", kErr
+			}
+			norm, vCanon, err := normalizeITFValue(x[k], depth+1)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			out[k] = norm
+			entries[i] = kCanon + ":" + vCanon
 		}
-		return out, nil
+		return out, "{" + strings.Join(entries, ",") + "}", nil
 	default:
-		return nil, errors.New("unsupported ITF JSON value type")
+		return nil, "", errInvalidITF
 	}
 }
 
-func normalizeITFCollection(rawVal any, depth int, isMap bool) (map[string]any, error) {
+func normalizeITFCollection(rawVal any, depth int, isMap bool) (map[string]any, string, error) {
 	rawElems, ok := rawVal.([]any)
 	if !ok {
-		return nil, errors.New("ITF collection wrapper must be an array")
+		return nil, "", errInvalidITF
 	}
 	items := make([]canonicalITFItem, len(rawElems))
 	for i, elem := range rawElems {
 		if isMap {
 			rawPair, pairOK := elem.([]any)
 			if !pairOK || len(rawPair) != 2 {
-				return nil, errors.New("ITF #map entries must be 2-element arrays")
+				return nil, "", errInvalidITF
 			}
-			normKey, err := normalizeITFValue(rawPair[0], depth+1)
+			normKey, keyCanon, err := normalizeITFValue(rawPair[0], depth+1)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
-			normVal, err := normalizeITFValue(rawPair[1], depth+1)
+			normVal, valCanon, err := normalizeITFValue(rawPair[1], depth+1)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
-			pair := []any{normKey, normVal}
-			keyCanon, err := receipt.CanonicalJSON(normKey)
-			if err != nil {
-				return nil, err
+			items[i] = canonicalITFItem{
+				val:   []any{normKey, normVal},
+				key:   keyCanon,
+				entry: "[" + keyCanon + "," + valCanon + "]",
 			}
-			entryCanon, err := receipt.CanonicalJSON(pair)
-			if err != nil {
-				return nil, err
-			}
-			items[i] = canonicalITFItem{val: pair, key: keyCanon, entry: entryCanon}
 			continue
 		}
-		norm, err := normalizeITFValue(elem, depth)
+		norm, canon, err := normalizeITFValue(elem, depth)
 		if err != nil {
-			return nil, err
-		}
-		canon, err := receipt.CanonicalJSON(norm)
-		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		items[i] = canonicalITFItem{val: norm, key: canon, entry: canon}
 	}
 	sort.Slice(items, func(i, j int) bool {
-		if cmp := bytes.Compare(items[i].key, items[j].key); cmp != 0 {
-			return cmp < 0
+		if items[i].key != items[j].key {
+			return items[i].key < items[j].key
 		}
-		return bytes.Compare(items[i].entry, items[j].entry) < 0
+		return items[i].entry < items[j].entry
 	})
 	out := make([]any, len(items))
+	canons := make([]string, len(items))
 	for i, item := range items {
 		out[i] = item.val
+		canons[i] = item.entry
 	}
+	tag := "#set"
 	if isMap {
-		return map[string]any{"#map": out}, nil
+		tag = "#map"
 	}
-	return map[string]any{"#set": out}, nil
+	return map[string]any{tag: out}, `{"` + tag + `":[` + strings.Join(canons, ",") + `]}`, nil
 }
 
-// FormatDeltaTraceText renders a normalized DeltaTrace as concise, 80-column-friendly
-// plain text showing State 0 in full and only changed/removed variables on later steps.
+// FormatDeltaTraceText renders a normalized DeltaTrace as concise plain text with
+// one variable assignment per indented line, showing State 0 in full and only
+// changed or removed variables on later steps.
 func FormatDeltaTraceText(trace *DeltaTrace) string {
 	if trace == nil || len(trace.Steps) == 0 {
 		return ""
@@ -534,9 +578,7 @@ func FormatDeltaTraceText(trace *DeltaTrace) string {
 			b.WriteString(" = ")
 			writeITFValue(&b, step.Changes[k], 0)
 		}
-		removed := slices.Clone(step.Removed)
-		sort.Strings(removed)
-		for _, k := range removed {
+		for _, k := range step.Removed {
 			if b.Len() > MaxBuildOutputBytes {
 				break
 			}
@@ -548,8 +590,11 @@ func FormatDeltaTraceText(trace *DeltaTrace) string {
 
 	text := b.String()
 	const suffix = "\n... (trace truncated)"
-	if len(text) > MaxBuildOutputBytes {
+	if len(text) > MaxBuildOutputBytes || (trace.Truncated && len(text)+len(suffix) > MaxBuildOutputBytes) {
 		return model.TruncateUTF8(text, MaxBuildOutputBytes-len(suffix), suffix)
+	}
+	if trace.Truncated {
+		return text + suffix
 	}
 	return text
 }
@@ -593,12 +638,8 @@ func writeITFValue(b *strings.Builder, v any, depth int) {
 		b.WriteString("null")
 	case bool:
 		b.WriteString(strconv.FormatBool(x))
-	case int:
-		b.WriteString(strconv.Itoa(x))
 	case int64:
 		b.WriteString(strconv.FormatInt(x, 10))
-	case float64:
-		b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
 	case json.Number:
 		b.WriteString(model.SanitizeDisplayText(string(x)))
 	case string:
@@ -607,6 +648,10 @@ func writeITFValue(b *strings.Builder, v any, depth int) {
 		writeITFList(b, "[", x, "]", depth+1)
 	case map[string]any:
 		if len(x) == 1 {
+			if s, ok := x["#bigint"].(string); ok {
+				b.WriteString(model.SanitizeDisplayText(s))
+				return
+			}
 			if elems, ok := x["#set"].([]any); ok {
 				writeITFList(b, "Set(", elems, ")", depth+1)
 				return
@@ -662,48 +707,20 @@ func writeITFValue(b *strings.Builder, v any, depth int) {
 }
 
 func readConfinedITFTrace(itfDir, fileName string) (*DeltaTrace, string, bool, error) {
-	root, err := os.OpenRoot(itfDir)
+	raw, err := receipt.ReadConfinedFile(itfDir, fileName, MaxITFBytes)
 	if err != nil {
-		return nil, "", true, err
-	}
-	defer func() { _ = root.Close() }()
-
-	info, err := root.Lstat(fileName)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(err.Error(), "stat confined file ") {
 			return nil, "", false, nil
 		}
 		return nil, "", true, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, "", true, errors.New("ITF trace must be a regular file")
-	}
-	if info.Size() > MaxITFBytes {
-		return nil, "", true, errors.New("ITF trace exceeds max size")
-	}
-
-	f, err := root.Open(fileName)
+	parsed, err := ParseITFTrace(raw)
 	if err != nil {
 		return nil, "", true, err
 	}
-	defer func() { _ = f.Close() }()
-
-	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, "", true, errors.New("ITF trace changed or is not a regular file")
-	}
-	if opened.Size() > MaxITFBytes {
-		return nil, "", true, errors.New("ITF trace exceeds max size")
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(f, MaxITFBytes+1))
+	digest, err := receipt.CanonicalDigest(parsed)
 	if err != nil {
 		return nil, "", true, err
 	}
-	if int64(len(raw)) > MaxITFBytes {
-		return nil, "", true, errors.New("ITF trace exceeds max size")
-	}
-
-	parsed, parseErr := ParseITFTrace(raw)
-	return parsed, receipt.SHA256Digest(raw), true, parseErr
+	return parsed, digest, true, nil
 }

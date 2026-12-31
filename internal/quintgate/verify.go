@@ -670,6 +670,9 @@ func buildITFCounterexample(obligationID, relFile, prop, kind, headResult string
 	ce.Input["vars"] = trace.Vars
 	ce.Input["delta_trace"] = trace.Steps
 	ce.Input["trace"] = FormatDeltaTraceText(trace)
+	if trace.Truncated {
+		ce.Input["trace_truncated"] = true
+	}
 	ce.ReproducibleInEvaluator = true
 	return ce
 }

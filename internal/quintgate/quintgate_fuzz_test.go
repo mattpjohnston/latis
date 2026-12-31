@@ -2,6 +2,7 @@ package quintgate_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -80,8 +81,18 @@ func FuzzParseITFTrace(f *testing.F) {
 		if !utf8.Valid(raw) {
 			t.Fatalf("ParseITFTrace accepted invalid UTF-8")
 		}
-		if trace.Format != "ITF" || trace.StepCount != len(trace.Steps) || trace.StepCount == 0 {
+		if trace.Format != "ITF" || len(trace.Steps) == 0 || trace.StepCount < len(trace.Steps) {
 			t.Fatalf("invalid DeltaTrace invariants: %+v", trace)
+		}
+		if !trace.Truncated && trace.StepCount != len(trace.Steps) {
+			t.Fatalf("non-truncated DeltaTrace step_count mismatch: %d vs %d", trace.StepCount, len(trace.Steps))
+		}
+		stepsJSON, err := json.Marshal(trace.Steps)
+		if err != nil {
+			t.Fatalf("json.Marshal(trace.Steps) failed: %v", err)
+		}
+		if len(stepsJSON) > quintgate.MaxBuildOutputBytes {
+			t.Fatalf("serialized delta_trace exceeded MaxBuildOutputBytes: %d > %d", len(stepsJSON), quintgate.MaxBuildOutputBytes)
 		}
 		canon1, err := receipt.CanonicalJSON(trace)
 		if err != nil {
@@ -101,6 +112,9 @@ func FuzzParseITFTrace(f *testing.F) {
 		rendered := quintgate.FormatDeltaTraceText(trace)
 		if len(rendered) > quintgate.MaxBuildOutputBytes {
 			t.Fatalf("FormatDeltaTraceText exceeded MaxBuildOutputBytes: %d", len(rendered))
+		}
+		if trace.Truncated && !strings.HasSuffix(rendered, "\n... (trace truncated)") {
+			t.Fatalf("truncated DeltaTrace missing truncation notice in formatted text")
 		}
 		if !utf8.ValidString(rendered) {
 			t.Fatalf("FormatDeltaTraceText produced invalid UTF-8")

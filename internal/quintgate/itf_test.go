@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -108,11 +110,11 @@ func TestParseITFTraceValueNormalizationAndDeltas(t *testing.T) {
 	if got, ok := step0.State["big"].(int64); !ok || got != 9007199254740991 {
 		t.Fatalf("expected max safe int64 for big, got %T(%v)", step0.State["big"], step0.State["big"])
 	}
-	if got, ok := step0.State["z"].(string); !ok || got != "-9007199254740992" {
-		t.Fatalf("expected decimal string for out-of-range negative bigint, got %T(%v)", step0.State["z"], step0.State["z"])
+	if !reflect.DeepEqual(step0.State["z"], map[string]any{"#bigint": "-9007199254740992"}) {
+		t.Fatalf("expected #bigint wrapper for out-of-range negative bigint, got %#v", step0.State["z"])
 	}
-	if got, ok := step0.State["huge"].(string); !ok || got != "999999999999999999999999999999" {
-		t.Fatalf("expected decimal string for >64-bit bigint, got %T(%v)", step0.State["huge"], step0.State["huge"])
+	if !reflect.DeepEqual(step0.State["huge"], map[string]any{"#bigint": "999999999999999999999999999999"}) {
+		t.Fatalf("expected #bigint wrapper for >64-bit bigint, got %#v", step0.State["huge"])
 	}
 	if got, ok := step0.State["plain"].(int64); !ok || got != 100 {
 		t.Fatalf("expected int64(100) for plain, got %T(%v)", step0.State["plain"], step0.State["plain"])
@@ -157,8 +159,8 @@ func TestParseITFTraceValueNormalizationAndDeltas(t *testing.T) {
 	if len(step2.Changes) != 4 {
 		t.Fatalf("expected 4 changed keys in step 2 (added, big, plain, tup), got %#v", step2.Changes)
 	}
-	if step2.Changes["big"] != "9007199254740992" {
-		t.Fatalf("expected decimal string for 9007199254740992, got %T(%v)", step2.Changes["big"], step2.Changes["big"])
+	if !reflect.DeepEqual(step2.Changes["big"], map[string]any{"#bigint": "9007199254740992"}) {
+		t.Fatalf("expected #bigint wrapper for 9007199254740992, got %#v", step2.Changes["big"])
 	}
 	if _, ok := step2.Changes["plain"].(json.Number); !ok {
 		t.Fatalf("expected json.Number for 3.25, got %T(%v)", step2.Changes["plain"], step2.Changes["plain"])
@@ -358,14 +360,21 @@ func TestVerifyProjectITFTraceClassificationAndRendering(t *testing.T) {
 	writeFile(t, dir, "Spec.qnt", "module Spec {\n  var count: int\n  var tag: str\n  val safetyInv = count >= 0\n  temporal liveProp = always(count >= 0)\n  action init = all { count' = 0, tag' = \"ok\" }\n  action step = all { count' = count - 1, tag' = \"ok\" }\n}\n")
 
 	validITF := []byte(`{
-  "#meta": {"format": "ITF"},
+  "#meta": {"format": "ITF", "description": "Created by Apalache on Thu Dec 31 05:28:09 GMT 2026"},
   "vars": ["count", "tag"],
   "states": [
     {"#meta": {"index": 0}, "count": {"#bigint": "0"}, "tag": "ok"},
     {"#meta": {"index": 1}, "count": {"#bigint": "-1"}, "tag": "ok"}
   ]
 }`)
-	wantSHA := receipt.SHA256Digest(validITF)
+	parsedValid, parseErr := quintgate.ParseITFTrace(validITF)
+	if parseErr != nil {
+		t.Fatalf("ParseITFTrace(validITF): %v", parseErr)
+	}
+	wantSHA, digErr := receipt.CanonicalDigest(parsedValid)
+	if digErr != nil {
+		t.Fatalf("CanonicalDigest(parsedValid): %v", digErr)
+	}
 
 	t.Run("valid ITF violation excludes Apalache startup logs and renders text+JSON", func(t *testing.T) {
 		t.Parallel()
@@ -685,4 +694,231 @@ func TestVerifyProjectITFTraceClassificationAndRendering(t *testing.T) {
 			t.Fatalf("unexpected RenderText sanitized ITF output:\n%s", out)
 		}
 	})
+
+	t.Run("identical traces differing only in #meta.description produce identical trace_sha256 and CounterexampleDigest", func(t *testing.T) {
+		t.Parallel()
+		itfA := []byte(`{
+  "#meta": {"format": "ITF", "description": "Created by Apalache on Thu Dec 31 05:28:09 GMT 2026"},
+  "vars": ["count", "s"],
+  "states": [
+    {"#meta": {"index": 0}, "count": {"#bigint": "0"}, "s": {"#set": [{"#bigint": "2"}, {"#bigint": "1"}]}},
+    {"#meta": {"index": 1}, "count": {"#bigint": "-1"}, "s": {"#set": [{"#bigint": "1"}, {"#bigint": "2"}]}}
+  ]
+}`)
+		itfB := []byte(`{
+  "#meta": {"format": "ITF", "description": "Created by Apalache on Thu Dec 31 09:45:12 GMT 2026"},
+  "vars": ["s", "count"],
+  "states": [
+    {"#meta": {"index": 0}, "count": {"#bigint": "0"}, "s": {"#set": [{"#bigint": "1"}, {"#bigint": "2"}]}},
+    {"#meta": {"index": 1}, "count": {"#bigint": "-1"}, "s": {"#set": [{"#bigint": "2"}, {"#bigint": "1"}]}}
+  ]
+}`)
+		runWith := func(payload []byte) quintgate.Result {
+			return quintgate.VerifyProject(t.Context(), quintgate.Options{
+				ProjectDir: dir,
+				Invariants: []string{"safetyInv"},
+				LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+				ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+					if args[0] == "verify" {
+						if err := os.WriteFile(extractOutITFPath(args), payload, 0o600); err != nil {
+							t.Fatalf("write ITF: %v", err)
+						}
+						return "[violation] Found an issue", errors.New("exit status 1")
+					}
+					return "ok", nil
+				},
+			})
+		}
+		resA := runWith(itfA)
+		resB := runWith(itfB)
+		if resA.Outcome != model.OutcomeDisproven || resB.Outcome != model.OutcomeDisproven {
+			t.Fatalf("expected both runs disproven, got %s and %s", resA.Outcome, resB.Outcome)
+		}
+		if resA.Counterexample.Input["trace_sha256"] != resB.Counterexample.Input["trace_sha256"] {
+			t.Fatalf("trace_sha256 drifted across #meta.description timestamps: %v vs %v",
+				resA.Counterexample.Input["trace_sha256"], resB.Counterexample.Input["trace_sha256"])
+		}
+		if resA.Obligation.CounterexampleDigest == "" || resA.Obligation.CounterexampleDigest != resB.Obligation.CounterexampleDigest {
+			t.Fatalf("CounterexampleDigest drifted across #meta.description timestamps: %q vs %q",
+				resA.Obligation.CounterexampleDigest, resB.Obligation.CounterexampleDigest)
+		}
+	})
+
+	t.Run("directory at ITF output path fails closed as failed/certificate_invalid", func(t *testing.T) {
+		t.Parallel()
+		res := quintgate.VerifyProject(t.Context(), quintgate.Options{
+			ProjectDir: dir,
+			Invariants: []string{"safetyInv"},
+			LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+			ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+				if args[0] == "verify" {
+					if err := os.Mkdir(extractOutITFPath(args), 0o700); err != nil {
+						t.Fatalf("mkdir ITF dir: %v", err)
+					}
+					return "", nil
+				}
+				return "ok", nil
+			},
+		})
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("expected failed/certificate_invalid for directory at ITF path, got %+v", res)
+		}
+	})
+
+	t.Run("FIFO at ITF output path fails closed as failed/certificate_invalid", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("mkfifo requires POSIX")
+		}
+		if _, err := exec.LookPath("mkfifo"); err != nil {
+			t.Skip("mkfifo not available")
+		}
+		res := quintgate.VerifyProject(t.Context(), quintgate.Options{
+			ProjectDir: dir,
+			Invariants: []string{"safetyInv"},
+			LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+			ExecCmd: func(ctx context.Context, _, _ string, args ...string) (string, error) {
+				if args[0] == "verify" {
+					if out, err := exec.CommandContext(ctx, "mkfifo", extractOutITFPath(args)).CombinedOutput(); err != nil {
+						t.Fatalf("mkfifo ITF: %v (%s)", err, string(out))
+					}
+					return "", nil
+				}
+				return "ok", nil
+			},
+		})
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("expected failed/certificate_invalid for FIFO at ITF path, got %+v", res)
+		}
+	})
+
+	t.Run("large ITF trace caps delta_trace JSON at MaxBuildOutputBytes and sets trace_truncated", func(t *testing.T) {
+		t.Parallel()
+		var sb strings.Builder
+		sb.WriteString(`{"#meta":{"format":"ITF"},"states":[`)
+		chunk := strings.Repeat("a", 4000)
+		for i := range 30 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"#meta":{"index":%d},"payload":"%s-%02d"}`, i, chunk, i)
+		}
+		sb.WriteString(`]}`)
+		largeITF := []byte(sb.String())
+
+		res := quintgate.VerifyProject(t.Context(), quintgate.Options{
+			ProjectDir: dir,
+			Invariants: []string{"safetyInv"},
+			LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+			ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+				if args[0] == "verify" {
+					if err := os.WriteFile(extractOutITFPath(args), largeITF, 0o600); err != nil {
+						t.Fatalf("write large ITF: %v", err)
+					}
+					return "[violation] Found an issue", errors.New("exit status 1")
+				}
+				return "ok", nil
+			},
+		})
+		if res.Outcome != model.OutcomeDisproven || res.Counterexample == nil {
+			t.Fatalf("expected disproven with counterexample, got %+v", res)
+		}
+		if truncated, _ := res.Counterexample.Input["trace_truncated"].(bool); !truncated {
+			t.Fatalf("expected trace_truncated=true in counterexample.input, got %#v", res.Counterexample.Input["trace_truncated"])
+		}
+		if res.Counterexample.Input["step_count"] != 30 {
+			t.Fatalf("expected step_count=30, got %v", res.Counterexample.Input["step_count"])
+		}
+		dtBytes, err := json.Marshal(res.Counterexample.Input["delta_trace"])
+		if err != nil {
+			t.Fatalf("marshal delta_trace: %v", err)
+		}
+		if len(dtBytes) > quintgate.MaxBuildOutputBytes {
+			t.Fatalf("delta_trace JSON exceeded MaxBuildOutputBytes: %d > %d", len(dtBytes), quintgate.MaxBuildOutputBytes)
+		}
+		traceText, _ := res.Counterexample.Input["trace"].(string)
+		if !strings.HasSuffix(traceText, "\n... (trace truncated)") {
+			t.Fatalf("expected truncation notice in formatted text, tail=%q", traceText[max(0, len(traceText)-40):])
+		}
+	})
+}
+
+func TestParseITFTraceOutOfRangeBigIntNoStringCollisionAndUnquotedFormat(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{
+  "#meta": {"format": "ITF"},
+  "states": [
+    {"#meta": {"index": 0}, "v": {"#bigint": "999999999999999999999999999999"}},
+    {"#meta": {"index": 1}, "v": "999999999999999999999999999999"}
+  ]
+}`)
+	trace, err := quintgate.ParseITFTrace(raw)
+	if err != nil {
+		t.Fatalf("ParseITFTrace: %v", err)
+	}
+	if !reflect.DeepEqual(trace.Steps[0].State["v"], map[string]any{"#bigint": "999999999999999999999999999999"}) {
+		t.Fatalf("step 0 should preserve #bigint wrapper, got %#v", trace.Steps[0].State["v"])
+	}
+	if trace.Steps[1].Changes == nil || trace.Steps[1].Changes["v"] != "999999999999999999999999999999" {
+		t.Fatalf("transition from out-of-range #bigint to identical-digits string must emit a delta, got %+v", trace.Steps[1])
+	}
+	text := quintgate.FormatDeltaTraceText(trace)
+	want := "State 0:\n  v = 999999999999999999999999999999\nState 1 (changed):\n  v = \"999999999999999999999999999999\""
+	if text != want {
+		t.Fatalf("FormatDeltaTraceText mismatch:\n got:\n%s\nwant:\n%s", text, want)
+	}
+}
+
+func TestParseITFTraceDeepNestedSetLinearPerformanceAndStep0Truncation(t *testing.T) {
+	t.Parallel()
+
+	// Build a ~1.8 MB payload containing a 28-deep nested #set to verify bottom-up
+	// canonicalization avoids repeated subtree re-serialization blowup.
+	const depth = 28
+	leaf := strings.Repeat("x", 1800000)
+	var nested strings.Builder
+	nested.Grow(len(leaf) + 1024)
+	nested.WriteString(`{"#meta":{"format":"ITF"},"states":[{"#meta":{"index":0},"small":{"#bigint":"7"},"deep":`)
+	for range depth {
+		nested.WriteString(`{"#set":[`)
+	}
+	nested.WriteByte('"')
+	nested.WriteString(leaf)
+	nested.WriteByte('"')
+	for range depth {
+		nested.WriteString(`]}`)
+	}
+	nested.WriteString(`}]}`)
+
+	start := time.Now()
+	trace, err := quintgate.ParseITFTrace([]byte(nested.String()))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ParseITFTrace on 1.8 MB 28-deep nested set failed: %v", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("ParseITFTrace on 1.8 MB 28-deep nested set took %s (expected < 1s)", elapsed)
+	}
+	if !trace.Truncated || trace.StepCount != 1 || len(trace.Steps) != 1 {
+		t.Fatalf("expected Step 0 truncation on 1.8 MB nested set, got truncated=%v stepCount=%d len=%d",
+			trace.Truncated, trace.StepCount, len(trace.Steps))
+	}
+	// The small field should still survive Step 0 field truncation while the 1.8 MB field is dropped.
+	if trace.Steps[0].State["small"] != int64(7) {
+		t.Fatalf("expected small field preserved in Step 0, got %#v", trace.Steps[0].State)
+	}
+	if _, hasDeep := trace.Steps[0].State["deep"]; hasDeep {
+		t.Fatal("oversized deep field should have been omitted from truncated Step 0")
+	}
+	dtBytes, err := json.Marshal(trace.Steps)
+	if err != nil {
+		t.Fatalf("json.Marshal(trace.Steps): %v", err)
+	}
+	if len(dtBytes) > quintgate.MaxBuildOutputBytes {
+		t.Fatalf("truncated Step 0 exceeded MaxBuildOutputBytes: %d > %d", len(dtBytes), quintgate.MaxBuildOutputBytes)
+	}
+	if text := quintgate.FormatDeltaTraceText(trace); !strings.HasSuffix(text, "\n... (trace truncated)") {
+		t.Fatalf("expected truncation notice in FormatDeltaTraceText:\n%s", text)
+	}
 }
