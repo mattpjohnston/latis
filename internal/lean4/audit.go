@@ -1050,7 +1050,7 @@ func inferUniqueGraphRoot(
 // both a positive instance and a negative instance of the same predicate P:
 //   - Shape A (direct pair):       P a1...an ∧ ¬ (P b1...bn) (or swapped)
 //   - Shape B (existential pair):  (∃ x : α, bodyPos) ∧ (∃ y : α, ¬ bodyNeg) (or swapped)
-//   - Shape C (nested pair):       ∃ x : α, ∃ y : α, body (Shape A or bodyPos[x] ∧ ¬ bodyPos[y])
+//   - Shape C (nested pair):       ∃ x : α, ∃ y : α, bodyPos[x] ∧ ¬ bodyPos[y] (or swapped)
 //
 // This makes it mathematically impossible for any universally-true or
 // universally-false predicate (even opaque or @[irreducible]) to qualify.
@@ -1076,6 +1076,7 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 	for _, mod := range mods {
 		fmt.Fprintf(&b, "import %s\n", mod)
 	}
+	b.WriteString(leanAuditCommonHelpers)
 	if requireWitnesses {
 		b.WriteString(leanWitnessHelpers)
 	}
@@ -1105,6 +1106,24 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 }
 
 const (
+	leanAuditCommonHelpers = `
+namespace _LatisAudit
+private def isCodegenSuffix (s : _root_.String) : _root_.Bool :=
+  s == "_cstage1" || s == "_cstage2" || s == "_boxed" || s == "_rarg" ||
+  s == "_redArg" || s.startsWith "_closed_" || s.startsWith "_lambda_"
+
+private def hasSafeAncestor (env : _root_.Lean.Environment) : _root_.Nat → _root_.Lean.Name → _root_.Bool
+  | 0, _ => false
+  | n + 1, .str pre s =>
+    if isCodegenSuffix s then
+      match env.find? pre with
+      | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => false
+      | _root_.Option.some pci => !pci.isUnsafe || hasSafeAncestor env n pre
+      | _root_.Option.none => hasSafeAncestor env n pre
+    else false
+  | _, _ => false
+end _LatisAudit
+`
 	leanWitnessHelpers = `
 namespace _LatisAudit
 private abbrev M := _root_.Lean.Meta.MetaM
@@ -1134,24 +1153,30 @@ private def latisSplitNeg (e : E) : M (O E) := do
 private def latisMatchDirect (pos neg : E) : M B := do
   let fp := pos.getAppFn.consumeMData; let ap := pos.getAppArgs
   let fn := neg.getAppFn.consumeMData; let an := neg.getAppArgs
-  let isConn (f : E) := f.isConstOf ` + "`And" + ` || f.isConstOf ` + "`Or" + ` || f.isConstOf ` + "`Iff" + ` || f.isConstOf ` + "`Not" + ` || f.isConstOf ` + "`Exists" + `
-  if ap.size == 0 || ap.size != an.size || isConn fp || isConn fn then lp false
-  else if !(← _root_.Lean.Meta.isDefEq fp fn) then lp false
+  let isConn (f : E) :=
+    f.isConstOf ` + "`And" + ` || f.isConstOf ` + "`Or" + ` || f.isConstOf ` + "`Iff" + ` ||
+    f.isConstOf ` + "`Not" + ` || f.isConstOf ` + "`Exists" + ` || f.isConstOf ` + "`True" + ` || f.isConstOf ` + "`False" + `
+  if !fp.isConst || !fn.isConst || ap.size == 0 || ap.size != an.size then lp false
   else
-    let mut diff := false
-    for i in [:ap.size] do
-      if h1 : i < ap.size then if h2 : i < an.size then
-        if !(← _root_.Lean.Meta.isDefEq ap[i] an[i]) then diff := true; break
-    lp diff
+    let fpw ← _root_.Lean.Meta.whnf fp; let fnw ← _root_.Lean.Meta.whnf fn
+    if isConn fp || isConn fn || isConn fpw || isConn fnw then lp false
+    else if !(← _root_.Lean.Meta.isDefEq fp fn) then lp false
+    else
+      let mut diff := false
+      for i in [:ap.size] do
+        if h1 : i < ap.size then if h2 : i < an.size then
+          if !(← _root_.Lean.Meta.isDefEq ap[i] an[i]) then
+            let nonProp ← match (← _root_.Lean.Meta.whnf (← _root_.Lean.Meta.inferType ap[i])) with
+              | .sort .zero => lp false
+              | _ => lp true
+            if nonProp then diff := true; break
+      lp diff
 
 private def latisIsDirectPair (lhs rhs : E) : M B := do
   let chk (p n : E) : M B := do
     match (← latisSplitNeg n) with
     | .none => lp false
-    | .some ni =>
-      let p0 := latisUnwrap 8 p; let n0 := latisUnwrap 8 ni
-      if (← latisMatchDirect p0 n0) then lp true
-      else latisMatchDirect (← _root_.Lean.Meta.whnf p0) (← _root_.Lean.Meta.whnf n0)
+    | .some ni => latisMatchDirect (latisUnwrap 8 p) (latisUnwrap 8 ni)
   if (← chk lhs rhs) then lp true else chk rhs lhs
 
 private def latisApplyPred (pred z : E) : M (O E) := do
@@ -1210,9 +1235,7 @@ private def latisIsNestedExistsPair (e : E) : M B := do
                       else _root_.Lean.Meta.withLocalDeclD ` + "`z" + ` α1 fun z =>
                         _root_.Lean.Meta.isDefEq (p.replaceFVar a z) (ni.replaceFVar b z)
                     if (← ord x y) then lp true else ord y x
-                if (← chk lhs rhs) then lp true
-                else if (← chk rhs lhs) then lp true
-                else latisIsDirectPair lhs rhs
+                if (← chk lhs rhs) then lp true else chk rhs lhs
               | _ => lp false
         | _ => lp false
   | _ => lp false
@@ -1248,8 +1271,9 @@ end _LatisAudit
             let skipCompilerUnsafe :=
               match info? with
               | _root_.Option.some cinfo =>
+                (match cinfo with | _root_.Lean.ConstantInfo.defnInfo _ => true | _ => false) &&
                 cinfo.isUnsafe && constName.isInternal &&
-                (match constName with | .str _ s => s.startsWith "_" | _ => false) &&
+                _LatisAudit.hasSafeAncestor env 8 constName &&
                 !axioms.any (fun ax => ax == ` + "`sorryAx" + ` || (!approved.contains ax && ax != ` + "`lcProof" + ` && ax != ` + "`lcErased" + ` && ax != ` + "`lcCast" + ` && ax != ` + "`lcAny" + `))
               | _root_.Option.none => false
             if !skipCompilerUnsafe then

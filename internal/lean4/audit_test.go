@@ -1034,12 +1034,17 @@ echo "'witness_c' does not depend on any axioms"
 			"_root_.Lean.Meta.MetaM.run'",
 			"_root_.Lean.Meta.whnf",
 			"_root_.Lean.Meta.isDefEq",
+			"_root_.Lean.Meta.inferType",
 			"_root_.Lean.Meta.withLocalDeclD",
 			"latisSplitNeg",
 			"latisIsDirectPair",
 			"latisIsExistsPair",
 			"latisIsNestedExistsPair",
 			"latisIsSeparatingWitness",
+			"!fp.isConst || !fn.isConst",
+			"isConn fpw || isConn fnw",
+			"isCodegenSuffix",
+			"_LatisAudit.hasSafeAncestor env 8 constName",
 			"cinfo.isUnsafe && constName.isInternal",
 			"!_root_.Lean.isPrivateName constName && !constName.isInternal",
 			"val.levelParams.isEmpty",
@@ -1049,8 +1054,55 @@ echo "'witness_c' does not depend on any axioms"
 				t.Errorf("witness audit script missing %q:\n%s", want, string(script))
 			}
 		}
-		if strings.Contains(string(script), "approved : _root_.List _root_.Lean.Name := [`Classical.choice, `Quot.sound, `lcProof") {
-			t.Errorf("lcProof must never be globally added to approved axioms:\n%s", string(script))
+		for _, forbid := range []string{
+			"latisMatchDirect (← _root_.Lean.Meta.whnf",
+			"else latisIsDirectPair lhs rhs",
+			`s.startsWith "_"`,
+			"approved : _root_.List _root_.Lean.Name := [`Classical.choice, `Quot.sound, `lcProof",
+		} {
+			if strings.Contains(string(script), forbid) {
+				t.Errorf("witness audit script must not contain %q:\n%s", forbid, string(script))
+			}
+		}
+	})
+
+	t.Run("private unsafe _foo or _cstage1 referencing lcProof fails closed with structured AxiomViolation", func(t *testing.T) {
+		t.Parallel()
+		for _, decl := range []string{"_foo", "_cstage1"} {
+			t.Run(decl, func(t *testing.T) {
+				t.Parallel()
+				projDir := writeLeanProjectFixture(t, map[string]string{
+					"Demo.lean": "private unsafe def " + decl + " : False := lcProof\ntheorem good : True := trivial\n",
+				})
+				privName := "_private.Demo.0." + decl
+				lakeBin := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'`+privName+`' depends on axioms: [lcProof]"
+  echo "'good' does not depend on any axioms"
+  echo "latis-audit-complete: modules=1 declarations=2"
+  exit 0
+fi
+echo "'good' does not depend on any axioms"
+`)
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: projDir,
+					LookPath:   func(string) (string, error) { return lakeBin, nil },
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("private unsafe %s: got (%q, %q, %q), want (failed, certificate_invalid)", decl, res.Outcome, res.ReasonCode, res.Summary)
+				}
+				found := false
+				for _, v := range res.AxiomViolations {
+					if v.Theorem == privName && v.Axiom == "lcProof" && v.Kind == "unapproved_axiom" {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("expected structured lcProof unapproved_axiom violation for %s, got %+v", privName, res.AxiomViolations)
+				}
+			})
 		}
 	})
 
