@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 type tokenKind int
@@ -56,7 +57,6 @@ var leanCommandStarters = map[string]bool{
 	"abbrev":                 true,
 	"irreducible_def":        true,
 	"opaque":                 true,
-	"constant":               true,
 	"inductive":              true,
 	"coinductive":            true,
 	"structure":              true,
@@ -82,6 +82,13 @@ var leanCommandStarters = map[string]bool{
 	"gen_injective_theorems": true,
 	"attribute":              true,
 	"deriving":               true,
+	"unseal":                 true,
+	"seal":                   true,
+	"unif_hint":              true,
+	"binder_predicate":       true,
+	"alias":                  true,
+	"notation3":              true,
+	"run_cmd":                true,
 	"initialize":             true,
 	"builtin_initialize":     true,
 	"syntax":                 true,
@@ -1084,6 +1091,122 @@ func hasTheoremElabAttribute(pending []lexToken) bool {
 	return false
 }
 
+var scopedInPrefixKinds = map[string]bool{
+	"open":       true,
+	"export":     true,
+	"variable":   true,
+	"variables":  true,
+	"universe":   true,
+	"universes":  true,
+	"include":    true,
+	"omit":       true,
+	"set_option": true,
+	"attribute":  true,
+	"unseal":     true,
+	"seal":       true,
+}
+
+func activeNamespacePath(scopes []scopeFrame) string {
+	var parts []string
+	for _, sc := range scopes {
+		if sc.kind == "namespace" && len(sc.segments) > 0 {
+			parts = append(parts, sc.segments...)
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+func encodeCanonicalToken(raw string) string {
+	if strings.ContainsRune(raw, '\r') {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+		raw = strings.ReplaceAll(raw, "\r", "\n")
+	}
+	return strconv.Itoa(len(raw)) + ":" + raw
+}
+
+func signedDelta(d int) string {
+	if d >= 0 {
+		return "+" + strconv.Itoa(d)
+	}
+	return strconv.Itoa(d)
+}
+
+func isLineStartToken(tok lexToken, lines []string) bool {
+	if tok.line < 1 || tok.line > len(lines) {
+		return false
+	}
+	line := lines[tok.line-1]
+	col := 0
+	for _, r := range line {
+		if col >= tok.col {
+			return true
+		}
+		if r != ' ' && r != '\t' {
+			return false
+		}
+		col++
+	}
+	return col >= tok.col
+}
+
+func isSameLineLayoutKeyword(tok lexToken) bool {
+	if tok.kind == tokPunct && tok.text == "=>" {
+		return true
+	}
+	if tok.kind == tokIdent && !tok.isGuillemet {
+		switch tok.text {
+		case "do", "then", "else", "by":
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalizeModelTokens(toks []lexToken, kwIdx int, lines []string) (canonical, display string) {
+	if len(toks) == 0 {
+		return "", ""
+	}
+	if kwIdx < 0 || kwIdx >= len(toks) {
+		kwIdx = 0
+	}
+	baseCol := toks[kwIdx].col
+
+	// Determine whether the declaration body from kwIdx onward spans multiple lines
+	// via real line-start tokens (ignoring line breaks buried inside midline block comments).
+	hasBodyLineStart := false
+	for j := kwIdx + 1; j < len(toks); j++ {
+		if toks[j].line != toks[j-1].line && isLineStartToken(toks[j], lines) {
+			hasBodyLineStart = true
+			break
+		}
+	}
+
+	canonParts := make([]string, 0, len(toks)+8)
+	dispParts := make([]string, 0, len(toks))
+	for j, tok := range toks {
+		if j > kwIdx {
+			if tok.line != toks[j-1].line {
+				if isLineStartToken(tok, lines) {
+					canonParts = append(canonParts, "\x1fL"+signedDelta(tok.col-baseCol))
+				}
+			} else if hasBodyLineStart && isSameLineLayoutKeyword(toks[j-1]) {
+				canonParts = append(canonParts, "\x1fC"+signedDelta(tok.col-baseCol))
+			}
+		}
+		canonParts = append(canonParts, encodeCanonicalToken(tok.text))
+		dispParts = append(dispParts, normalizeSigToken(tok.text))
+	}
+	return strings.Join(canonParts, " "), strings.Join(dispParts, " ")
+}
+
+func endsWithScopedInToken(toks []lexToken) bool {
+	if len(toks) == 0 {
+		return false
+	}
+	last := toks[len(toks)-1]
+	return last.kind == tokIdent && !last.isGuillemet && last.text == "in"
+}
+
 type parsedModelInfo struct {
 	modelDecls      []modelDecl
 	importSpecs     []string
@@ -1096,31 +1219,12 @@ type modelDeclBuilder struct {
 	qualifiedName string
 	scopePrefix   string
 	anonymous     bool
-	baseCol       int
-	lastLine      int
-	hasTokens     bool
-	canonTokens   []string
-	displayTokens []string
+	rawTokens     []lexToken
 	kwTokenIndex  int
 }
 
 func (b *modelDeclBuilder) addToken(tok lexToken) {
-	norm := normalizeSigToken(tok.text)
-	if !b.hasTokens {
-		b.baseCol = tok.col
-		b.lastLine = tok.line
-		b.hasTokens = true
-	} else if tok.line != b.lastLine {
-		delta := tok.col - b.baseCol
-		if delta >= 0 {
-			b.canonTokens = append(b.canonTokens, "\n+"+strconv.Itoa(delta))
-		} else {
-			b.canonTokens = append(b.canonTokens, "\n"+strconv.Itoa(delta))
-		}
-		b.lastLine = tok.line
-	}
-	b.canonTokens = append(b.canonTokens, norm)
-	b.displayTokens = append(b.displayTokens, norm)
+	b.rawTokens = append(b.rawTokens, tok)
 }
 
 type scopeSeqFrame struct {
@@ -1130,11 +1234,14 @@ type scopeSeqFrame struct {
 }
 
 type pendingTheoremContext struct {
-	file      string
-	fullName  string
-	isPrivate bool
-	sig       string
-	seqLen    int
+	file            string
+	fullName        string
+	isPrivate       bool
+	sig             string
+	enclosingNS     string
+	directInDigest  string
+	directInDisplay string
+	seqLen          int
 }
 
 func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, parsedModelInfo, error) {
@@ -1146,6 +1253,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 	var nonProofSeq []seqItem
 	var seqPruned []bool
 	var scopeSeqStack []scopeSeqFrame
+	var pendingInChain []seqItem
 	var pendingThmCtxs []pendingTheoremContext
 	var scopes []scopeFrame
 	var activeModel *modelDeclBuilder
@@ -1159,6 +1267,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 	isModuleFile := false
 	inHeader := true
 	inProofBody := false
+	proofStartCol := 0
 
 	lineSnippet := func(lineNo int) string {
 		if lineNo >= 1 && lineNo <= len(lines) {
@@ -1185,13 +1294,42 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		seqPruned = append(seqPruned, false)
 		return idx
 	}
+	flushDanglingInChainToSeq := func() {
+		if len(pendingInChain) == 0 {
+			return
+		}
+		markScopesNonEmpty()
+		for _, item := range pendingInChain {
+			appendSeqItem(item)
+		}
+		pendingInChain = nil
+	}
 	flushModel := func() {
 		if activeModel == nil {
 			return
 		}
-		if len(activeModel.displayTokens) > 0 {
-			bodyCanon := strings.Join(activeModel.canonTokens, " ")
-			bodyDisp := strings.Join(activeModel.displayTokens, " ")
+		if len(activeModel.rawTokens) > 0 {
+			bodyCanon, bodyDisp := canonicalizeModelTokens(activeModel.rawTokens, activeModel.kwTokenIndex, lines)
+			if scopedInPrefixKinds[activeModel.kind] && endsWithScopedInToken(activeModel.rawTokens) {
+				pendingInChain = append(pendingInChain, seqItem{
+					key:       activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+					canonical: activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + bodyCanon,
+					display:   bodyDisp,
+				})
+				activeModel = nil
+				return
+			}
+			if len(pendingInChain) > 0 {
+				inCanons := make([]string, len(pendingInChain))
+				inDisps := make([]string, len(pendingInChain))
+				for idx, it := range pendingInChain {
+					inCanons[idx] = it.canonical
+					inDisps[idx] = it.display
+				}
+				bodyCanon = strings.Join(inCanons, "\x1e") + "\x1d" + bodyCanon
+				bodyDisp = strings.Join(inDisps, " ; ") + " ; " + bodyDisp
+				pendingInChain = nil
+			}
 			md := modelDecl{
 				file:          relPath,
 				kind:          activeModel.kind,
@@ -1217,12 +1355,11 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			qualifiedName: qName,
 			scopePrefix:   scopePrefix,
 			anonymous:     anonymous,
+			rawTokens:     make([]lexToken, 0, len(leadTokens)+4),
 		}
-		for _, lt := range leadTokens {
-			b.addToken(lt)
-		}
-		b.kwTokenIndex = len(b.displayTokens)
-		b.addToken(kwTok)
+		b.rawTokens = append(b.rawTokens, leadTokens...)
+		b.kwTokenIndex = len(b.rawTokens)
+		b.rawTokens = append(b.rawTokens, kwTok)
 		return b
 	}
 	pushScopeSeq := func(kind, label, canonical string, hasMod bool) {
@@ -1337,9 +1474,10 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			inHeader = false
 		}
 
-		// Keep term-level `open ... in` / `set_option ... in` prefixes inside the
-		// active model declaration or theorem proof body instead of splitting them.
-		if activeModel != nil || inProofBody {
+		// Keep indented term-level `open ... in` / `set_option ... in` prefixes inside
+		// the active model declaration or theorem proof body, while breaking out of
+		// proof bodies when a scoped prefix starts at or left of proofStartCol.
+		if activeModel != nil || (inProofBody && tok.col > proofStartCol) {
 			if inIdx, ok := matchScopedTermInPrefix(tokens, i); ok {
 				d := 0
 				for j := i; j <= inIdx; j++ {
@@ -1470,6 +1608,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			switch tok.text {
 			case "namespace":
 				flushModel()
+				flushDanglingInChainToSeq()
 				inProofBody = false
 				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
@@ -1489,6 +1628,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			case "section":
 				flushModel()
+				flushDanglingInChainToSeq()
 				inProofBody = false
 				isPubSec := pendingPublic && !pendingPrivate
 				hasMod := len(pendingTokens) > 0
@@ -1520,6 +1660,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			case "mutual":
 				flushModel()
+				flushDanglingInChainToSeq()
 				inProofBody = false
 				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
@@ -1532,6 +1673,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			case "end":
 				flushModel()
+				flushDanglingInChainToSeq()
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
@@ -1557,6 +1699,10 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				inProofBody = false
 				declKind := DeclarationKind(tok.text)
 				declLine := tok.line
+				startCol := tok.col
+				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
+					startCol = pendingTokens[0].col
+				}
 				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
 				leadToks := pendingTokens
 				pendingPrivate = false
@@ -1570,6 +1716,22 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				i++
 				fullName := qualifyName(scopes, rawName)
 
+				// Consume any one-shot `... in` prefix chain strictly for this declaration.
+				var directInDigest, directInDisplay string
+				if len(pendingInChain) > 0 {
+					if declKind != DeclAxiom && !skipModelDecls {
+						inCanons := make([]string, len(pendingInChain))
+						inDisps := make([]string, len(pendingInChain))
+						for idx, it := range pendingInChain {
+							inCanons[idx] = it.canonical
+							inDisps[idx] = it.display
+						}
+						directInDigest = receipt.SHA256Digest([]byte(strings.Join(inCanons, "\x1e")))
+						directInDisplay = truncateModelSummary(strings.Join(inDisps, " ; "))
+					}
+					pendingInChain = nil
+				}
+
 				if !skipModelDecls && declKind != DeclAxiom && hasTheoremElabAttribute(leadToks) {
 					scopePrefix := qualifyScopePrefix(scopes)
 					attrBuilder := &modelDeclBuilder{
@@ -1577,11 +1739,10 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 						qualifiedName: nextAnonModelKey(scopes, "attribute", anonOrdinals),
 						scopePrefix:   scopePrefix,
 						anonymous:     true,
+						rawTokens:     make([]lexToken, 0, len(leadToks)+1),
 					}
-					for _, lt := range leadToks {
-						attrBuilder.addToken(lt)
-					}
-					attrBuilder.addToken(lexToken{kind: tokIdent, text: fullName, line: declLine, col: tok.col})
+					attrBuilder.rawTokens = append(attrBuilder.rawTokens, leadToks...)
+					attrBuilder.rawTokens = append(attrBuilder.rawTokens, lexToken{kind: tokIdent, text: fullName, line: declLine, col: tok.col})
 					activeModel = attrBuilder
 					flushModel()
 				}
@@ -1602,29 +1763,40 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				if declKind != DeclAxiom {
 					if !skipModelDecls {
 						pendingThmCtxs = append(pendingThmCtxs, pendingTheoremContext{
-							file:      relPath,
-							fullName:  fullName,
-							isPrivate: isPriv,
-							sig:       sig,
-							seqLen:    len(nonProofSeq),
+							file:            relPath,
+							fullName:        fullName,
+							isPrivate:       isPriv,
+							sig:             sig,
+							enclosingNS:     activeNamespacePath(scopes),
+							directInDigest:  directInDigest,
+							directInDisplay: directInDisplay,
+							seqLen:          len(nonProofSeq),
 						})
 					}
 					inProofBody = true
+					proofStartCol = startCol
 				}
 				i = nextIdx
 				continue
 
 			case "example":
 				flushModel()
+				pendingInChain = nil
+				startCol := tok.col
+				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
+					startCol = pendingTokens[0].col
+				}
 				pendingPrivate = false
 				pendingPublic = false
 				pendingTokens = nil
 				inProofBody = true
+				proofStartCol = startCol
 				i++
 				continue
 
 			case "import":
 				flushModel()
+				pendingInChain = nil
 				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
@@ -1632,9 +1804,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				i++
 				continue
 
-			case "def", "abbrev", "irreducible_def", "opaque", "constant", "structure", "inductive", "coinductive", "class", "instance":
+			case "def", "abbrev", "irreducible_def", "opaque", "structure", "inductive", "coinductive", "class", "instance", "alias":
 				// Standalone `deriving instance Class for Type` keeps `instance` inside the deriving directive.
-				if activeModel != nil && activeModel.kind == "deriving" && tok.text == "instance" && len(activeModel.displayTokens) == activeModel.kwTokenIndex+1 {
+				if activeModel != nil && activeModel.kind == "deriving" && tok.text == "instance" && len(activeModel.rawTokens) == activeModel.kwTokenIndex+1 {
 					activeModel.addToken(tok)
 					i++
 					continue
@@ -1682,7 +1854,8 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				continue
 
 			case "deriving", "open", "export", "variable", "variables", "universe", "universes",
-				"include", "omit", "set_option", "register_option", "gen_injective_theorems":
+				"include", "omit", "set_option", "register_option", "gen_injective_theorems",
+				"unseal", "seal", "unif_hint", "binder_predicate", "notation3", "run_cmd":
 				flushModel()
 				inProofBody = false
 				if !skipModelDecls {
@@ -1699,6 +1872,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 		if tok.kind == tokPunct && tok.text == "#" && isTopLevelCommandStart(tokens, i) {
 			flushModel()
+			pendingInChain = nil
 			inProofBody = false
 			pendingPrivate = false
 			pendingPublic = false
@@ -1725,8 +1899,19 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
 	}
 	flushModel()
+	flushDanglingInChainToSeq()
 
-	// Materialize pruned non-proof sequence and per-theorem ordered contexts.
+	// Prune any unclosed empty unmodified scopes at EOF so a new theorem inside an
+	// unclosed `section` at EOF emits zero false positives.
+	for len(scopeSeqStack) > 0 {
+		top := scopeSeqStack[len(scopeSeqStack)-1]
+		scopeSeqStack = scopeSeqStack[:len(scopeSeqStack)-1]
+		if !top.hasModelItem && !top.hasModifier {
+			seqPruned[top.seqIdx] = true
+		}
+	}
+
+	// Materialize pruned non-proof sequence and O(n) rolling-hash theorem contexts.
 	var filteredSeq []seqItem
 	var thmContexts []theoremContext
 	if !skipModelDecls {
@@ -1739,25 +1924,33 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			prefixMap[idx+1] = len(filteredSeq)
 		}
 		if len(pendingThmCtxs) > 0 {
+			prefixDigests := make([]string, len(filteredSeq)+1)
+			for k, item := range filteredSeq {
+				prefixDigests[k+1] = receipt.SHA256Digest([]byte(prefixDigests[k] + "\x1e" + item.canonical))
+			}
 			thmContexts = make([]theoremContext, 0, len(pendingThmCtxs))
 			for _, ptc := range pendingThmCtxs {
 				endIdx := prefixMap[ptc.seqLen]
-				keys := make([]string, endIdx)
-				canons := make([]string, endIdx)
-				displays := make([]string, endIdx)
-				for j := range endIdx {
-					keys[j] = filteredSeq[j].key
-					canons[j] = filteredSeq[j].canonical
-					displays[j] = filteredSeq[j].display
+				tailStart := max(0, endIdx-3)
+				var tailDisp string
+				if endIdx > tailStart {
+					parts := make([]string, endIdx-tailStart)
+					for j := tailStart; j < endIdx; j++ {
+						parts[j-tailStart] = filteredSeq[j].display
+					}
+					tailDisp = truncateModelSummary(strings.Join(parts, " ; "))
 				}
 				thmContexts = append(thmContexts, theoremContext{
-					file:          ptc.file,
-					fullName:      ptc.fullName,
-					isPrivate:     ptc.isPrivate,
-					sig:           ptc.sig,
-					seqKeys:       keys,
-					ctxCanonical:  strings.Join(canons, "\x1e"),
-					ctxDisplaySeq: strings.Join(displays, " ; "),
+					file:            ptc.file,
+					fullName:        ptc.fullName,
+					isPrivate:       ptc.isPrivate,
+					sig:             ptc.sig,
+					enclosingNS:     ptc.enclosingNS,
+					directInDigest:  ptc.directInDigest,
+					directInDisplay: ptc.directInDisplay,
+					seqEnd:          endIdx,
+					seqDigest:       prefixDigests[endIdx],
+					tailDisplay:     tailDisp,
 				})
 			}
 		}

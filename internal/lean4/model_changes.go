@@ -30,13 +30,16 @@ type seqItem struct {
 }
 
 type theoremContext struct {
-	file          string
-	fullName      string
-	isPrivate     bool
-	sig           string
-	seqKeys       []string
-	ctxCanonical  string
-	ctxDisplaySeq string
+	file            string
+	fullName        string
+	isPrivate       bool
+	sig             string
+	enclosingNS     string
+	directInDigest  string
+	directInDisplay string
+	seqEnd          int
+	seqDigest       string
+	tailDisplay     string
 }
 
 // isRootLakefilePath matches ONLY project-root lakefile.lean / lakefile.toml.
@@ -257,24 +260,29 @@ func keyMultisetCounts(items []seqItem) map[string]int {
 	return counts
 }
 
-func survivingKeySequence(items []seqItem, common map[string]int) []string {
-	out := make([]string, 0, len(items))
-	for _, it := range items {
+func buildSurvivingKeyPrefixDigests(items []seqItem, common map[string]int) []string {
+	digests := make([]string, len(items)+1)
+	for k, it := range items {
 		if common[it.key] > 0 {
-			out = append(out, it.key)
+			digests[k+1] = receipt.SHA256Digest([]byte(digests[k] + "\x1e" + it.key))
+		} else {
+			digests[k+1] = digests[k]
 		}
 	}
-	return out
+	return digests
 }
 
-func survivingKeySlice(keys []string, common map[string]int) []string {
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if common[k] > 0 {
-			out = append(out, k)
-		}
+func survivingDigestAt(digests []string, idx int) string {
+	if len(digests) == 0 {
+		return ""
 	}
-	return out
+	if idx < 0 {
+		return digests[0]
+	}
+	if idx >= len(digests) {
+		return digests[len(digests)-1]
+	}
+	return digests[idx]
 }
 
 func formatSeqDisplay(items []seqItem) string {
@@ -293,7 +301,31 @@ func joinSeqCanonical(items []seqItem) string {
 	return strings.Join(parts, "\x1e")
 }
 
-func compareTheoremContexts(baseThms, headThms map[string][]theoremContext, fileCommonKeys map[string]map[string]int, fileHadDeclChange map[string]bool) []ModelChange {
+func theoremContextEqual(a, b theoremContext) bool {
+	return a.file == b.file &&
+		a.isPrivate == b.isPrivate &&
+		a.sig == b.sig &&
+		a.enclosingNS == b.enclosingNS &&
+		a.directInDigest == b.directInDigest &&
+		a.seqDigest == b.seqDigest
+}
+
+func theoremContextDigest(tc theoremContext) string {
+	return receipt.SHA256Digest([]byte(tc.file + "\x1d" + tc.enclosingNS + "\x1d" + tc.directInDigest + "\x1d" + tc.seqDigest))
+}
+
+func formatNamespaceLabel(ns string) string {
+	if ns == "" {
+		return "<root>"
+	}
+	return "namespace " + ns
+}
+
+func compareTheoremContexts(
+	baseThms, headThms map[string][]theoremContext,
+	baseSurvDigests, headSurvDigests map[string][]string,
+	fileHadDeclChange map[string]bool,
+) []ModelChange {
 	var names []string
 	for name := range baseThms {
 		if len(headThms[name]) > 0 {
@@ -314,7 +346,13 @@ func compareTheoremContexts(baseThms, headThms map[string][]theoremContext, file
 			if out[i].sig != out[j].sig {
 				return out[i].sig < out[j].sig
 			}
-			return out[i].ctxCanonical < out[j].ctxCanonical
+			if out[i].enclosingNS != out[j].enclosingNS {
+				return out[i].enclosingNS < out[j].enclosingNS
+			}
+			if out[i].directInDigest != out[j].directInDigest {
+				return out[i].directInDigest < out[j].directInDigest
+			}
+			return out[i].seqDigest < out[j].seqDigest
 		})
 		return out
 	}
@@ -326,10 +364,10 @@ func compareTheoremContexts(baseThms, headThms map[string][]theoremContext, file
 		bUsed := make([]bool, len(bList))
 		hUsed := make([]bool, len(hList))
 
-		// First match exact (file, isPrivate, sig, ctxCanonical).
+		// First match exact contexts across all fields.
 		for bi, b := range bList {
 			for hi, h := range hList {
-				if !hUsed[hi] && b.file == h.file && b.isPrivate == h.isPrivate && b.sig == h.sig && b.ctxCanonical == h.ctxCanonical {
+				if !hUsed[hi] && theoremContextEqual(b, h) {
 					bUsed[bi] = true
 					hUsed[hi] = true
 					break
@@ -365,39 +403,55 @@ func compareTheoremContexts(baseThms, headThms map[string][]theoremContext, file
 			hUsed[pairIdx] = true
 
 			movedFile := b.file != h.file
-			var ctxOrderChanged bool
-			if !movedFile {
-				common := fileCommonKeys[b.file]
-				bSurv := survivingKeySlice(b.seqKeys, common)
-				hSurv := survivingKeySlice(h.seqKeys, common)
-				ctxOrderChanged = !slices.Equal(bSurv, hSurv)
-			}
-			if !movedFile && !ctxOrderChanged && fileHadDeclChange[b.file] {
+			nsChanged := b.enclosingNS != h.enclosingNS
+			inChanged := b.directInDigest != h.directInDigest
+			ctxOrderChanged := !movedFile &&
+				survivingDigestAt(baseSurvDigests[b.file], b.seqEnd) != survivingDigestAt(headSurvDigests[h.file], h.seqEnd)
+
+			if !movedFile && !nsChanged && !inChanged && !ctxOrderChanged && fileHadDeclChange[b.file] {
 				continue
 			}
 
-			detail := name + " (" + h.file + "): theorem context changed"
-			if movedFile {
+			var detail, bDisp, hDisp string
+			switch {
+			case inChanged:
+				detail = name + " (" + h.file + "): theorem in-prefix changed"
+				bDisp = b.directInDisplay
+				if bDisp == "" {
+					bDisp = "<none>"
+				}
+				hDisp = h.directInDisplay
+				if hDisp == "" {
+					hDisp = "<none>"
+				}
+			case nsChanged:
+				detail = name + " (" + h.file + "): enclosing namespace changed"
+				bDisp = formatNamespaceLabel(b.enclosingNS)
+				hDisp = formatNamespaceLabel(h.enclosingNS)
+			case movedFile:
 				detail = name + " (" + b.file + " -> " + h.file + "): theorem moved across files"
+				bDisp = b.tailDisplay
+				hDisp = h.tailDisplay
+			default:
+				detail = name + " (" + h.file + "): theorem context changed"
+				bDisp = b.tailDisplay
+				hDisp = h.tailDisplay
 			}
-			bCanon := b.file + "\x1d" + b.ctxCanonical
-			hCanon := h.file + "\x1d" + h.ctxCanonical
-			bDisp := b.ctxDisplaySeq
 			if bDisp == "" {
 				bDisp = "<file start>"
 			}
-			hDisp := h.ctxDisplaySeq
 			if hDisp == "" {
 				hDisp = "<file start>"
 			}
+
 			changes = append(changes, ModelChange{
 				Kind:          "modified",
 				QualifiedName: name,
 				DeclKind:      "theorem_context",
 				BaseFile:      b.file,
 				HeadFile:      h.file,
-				BaseDigest:    receipt.SHA256Digest([]byte(bCanon)),
-				HeadDigest:    receipt.SHA256Digest([]byte(hCanon)),
+				BaseDigest:    theoremContextDigest(b),
+				HeadDigest:    theoremContextDigest(h),
 				BaseSummary:   truncateModelSummary(bDisp),
 				HeadSummary:   truncateModelSummary(hDisp),
 				Detail:        detail,
@@ -424,7 +478,8 @@ func detectModelChanges(baseProj, headProj *loadedProject) []ModelChange {
 
 	var changes []ModelChange
 	fileHadDeclChange := make(map[string]bool, len(allFiles))
-	fileCommonKeys := make(map[string]map[string]int, len(allFiles))
+	baseSurvDigests := make(map[string][]string, len(allFiles))
+	headSurvDigests := make(map[string][]string, len(allFiles))
 
 	for _, file := range allFiles {
 		bSt := baseFiles[file]
@@ -539,8 +594,8 @@ func detectModelChanges(baseProj, headProj *loadedProject) []ModelChange {
 		hadDecl := len(changes) > beforeCount
 		fileHadDeclChange[file] = hadDecl
 
-		// 4. Per-file ordered non-proof model sequence (catches instance swaps,
-		// moved deriving clauses, and scope-boundary reordering).
+		// 4. Per-file ordered non-proof model sequence (O(n) rolling digests for
+		// surviving-key order check and theorem context order check).
 		bCounts := keyMultisetCounts(bSt.nonProofSeq)
 		hCounts := keyMultisetCounts(hSt.nonProofSeq)
 		common := make(map[string]int, len(bCounts))
@@ -549,14 +604,16 @@ func detectModelChanges(baseProj, headProj *loadedProject) []ModelChange {
 				common[k] = min(bc, hc)
 			}
 		}
-		fileCommonKeys[file] = common
+		bSurv := buildSurvivingKeyPrefixDigests(bSt.nonProofSeq, common)
+		hSurv := buildSurvivingKeyPrefixDigests(hSt.nonProofSeq, common)
+		baseSurvDigests[file] = bSurv
+		headSurvDigests[file] = hSurv
 
 		bSeqCanon := joinSeqCanonical(bSt.nonProofSeq)
 		hSeqCanon := joinSeqCanonical(hSt.nonProofSeq)
 		if bSeqCanon != hSeqCanon {
-			bSurv := survivingKeySequence(bSt.nonProofSeq, common)
-			hSurv := survivingKeySequence(hSt.nonProofSeq, common)
-			if !hadDecl || !slices.Equal(bSurv, hSurv) {
+			orderChanged := bSurv[len(bSurv)-1] != hSurv[len(hSurv)-1]
+			if !hadDecl || orderChanged {
 				kind, bf, hf := "modified", file, file
 				switch {
 				case hSeqCanon == "":
@@ -585,10 +642,8 @@ func detectModelChanges(baseProj, headProj *loadedProject) []ModelChange {
 		}
 	}
 
-	// 5. Per-theorem ordered context (catches moving a theorem between anonymous
-	// sections, moving `open`/`variable`/`include`/`omit` above a theorem, or
-	// moving a theorem across files).
-	changes = append(changes, compareTheoremContexts(baseThms, headThms, fileCommonKeys, fileHadDeclChange)...)
+	// 5. Per-theorem ordered context, enclosing namespace, and direct `in`-prefix chain.
+	changes = append(changes, compareTheoremContexts(baseThms, headThms, baseSurvDigests, headSurvDigests, fileHadDeclChange)...)
 
 	sort.Slice(changes, func(i, j int) bool {
 		a, b := &changes[i], &changes[j]

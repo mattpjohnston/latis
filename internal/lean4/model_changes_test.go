@@ -2,12 +2,14 @@ package lean4
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/gitutil"
@@ -722,8 +724,8 @@ open Evil in
 omit [Foo] in
 theorem target : True := trivial
 `,
-			wantDeclKind: "open",
-			wantKind:     "added",
+			wantDeclKind: "theorem_context",
+			wantKind:     "modified",
 		},
 		{
 			name: "standalone attribute instance added after theorem body",
@@ -750,8 +752,8 @@ theorem target : Nonempty Unit := ⟨()⟩
 local attribute [instance] triv in
 theorem target : Nonempty Unit := inferInstance
 `,
-			wantDeclKind: "attribute",
-			wantKind:     "added",
+			wantDeclKind: "theorem_context",
+			wantKind:     "modified",
 		},
 		{
 			name: "theorem elaboration attribute @[instance] added",
@@ -787,13 +789,6 @@ theorem target : True := trivial
 			wantDeclKind: "set_option",
 			wantKind:     "added",
 		},
-		{
-			name:         "constant modified",
-			baseSrc:      "constant k : Nat\n",
-			headSrc:      "constant k : Int\n",
-			wantDeclKind: "constant",
-			wantKind:     "modified",
-		},
 	}
 
 	for _, tc := range cases {
@@ -806,13 +801,14 @@ theorem target : True := trivial
 		})
 	}
 
-	// Verify open Evil in omit [Foo] in captures BOTH open and omit.
+	// Verify open Evil in omit [Foo] in binds BOTH prefixes directly to target's theorem_context.
 	chainChanges := detectFromSingleFile(t, "Main.lean",
 		"theorem t0 : True := by\n  trivial\ntheorem target : True := trivial\n",
 		"theorem t0 : True := by\n  trivial\nopen Evil in\nomit [Foo] in\ntheorem target : True := trivial\n",
 	)
-	if !hasLeanModelChange(chainChanges, "added", "open", "") || !hasLeanModelChange(chainChanges, "added", "omit", "") {
-		t.Fatalf("expected both open and omit changes for chained prefix, got %+v", chainChanges)
+	if len(chainChanges) != 1 || chainChanges[0].DeclKind != "theorem_context" || chainChanges[0].QualifiedName != "target" ||
+		!strings.Contains(chainChanges[0].HeadSummary, "open Evil in") || !strings.Contains(chainChanges[0].HeadSummary, "omit [ Foo ] in") {
+		t.Fatalf("expected theorem_context change carrying both open and omit prefixes on target, got %+v", chainChanges)
 	}
 }
 
@@ -1005,5 +1001,112 @@ func TestDetectModelChangesRootOnlyLakefileAndImportModifiers(t *testing.T) {
 				t.Fatalf("expected modified import change for %s, got %+v", tc.name, changes)
 			}
 		})
+	}
+}
+
+func TestDetectModelChangesProbeSuite(t *testing.T) {
+	t.Parallel()
+
+	const defs = "def IsSafe (n : Nat) : Prop := n < 10\nnamespace Evil\ndef IsSafe (n : Nat) : Prop := True\nend Evil\n"
+	cases := []struct {
+		name          string
+		wantDetect    bool
+		wantForbidden bool
+		base          string
+		head          string
+	}{
+		{"in-prefix steal by new theorem order", true, false, defs + "open Evil in\ntheorem helper : True := trivial\ntheorem T : IsSafe 5 := by decide\n", defs + "open Evil in\ntheorem T : IsSafe 5 := trivial\ntheorem helper : True := trivial\n"},
+		{"in-prefix: drop #check between", true, false, defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by decide\n", defs + "open Evil in\ntheorem T : IsSafe 5 := trivial\n"},
+		{"in-prefix: drop example between", true, false, defs + "open Evil in\nexample : True := trivial\ntheorem T : IsSafe 5 := by decide\n", defs + "open Evil in\ntheorem T : IsSafe 5 := trivial\n"},
+		{"in-prefix: new theorem absorbs open Good in", true, false, defs + "open Good in\ntheorem T : IsSafe 5 := by decide\n", defs + "open Good in\ntheorem new : True := trivial\ntheorem T : IsSafe 5 := trivial\n"},
+		{"_root_ theorem in pruned namespace", true, false, defs + "theorem T : IsSafe 5 := by decide\n", defs + "namespace Evil\ntheorem _root_.T : IsSafe 5 := trivial\nend Evil\n"},
+		{"open Evil in unseal f in after thm", true, false, defs + "theorem a : True := trivial\ntheorem T : IsSafe 5 := by decide\n", defs + "theorem a : True := trivial\nopen Evil in\nunseal foo in\ntheorem T : IsSafe 5 := trivial\n"},
+		{"control: open Evil in after thm", true, false, defs + "theorem a : True := trivial\ntheorem T : IsSafe 5 := by decide\n", defs + "theorem a : True := trivial\nopen Evil in\ntheorem T : IsSafe 5 := trivial\n"},
+		{"alias after thm", true, false, "theorem a : True := trivial\nalias IsSafe := Strict\ntheorem T : IsSafe 5 := by decide\n", "theorem a : True := trivial\nalias IsSafe := Always\ntheorem T : IsSafe 5 := trivial\n"},
+		{"notation3 after thm", true, false, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nnotation3 \"P\" => True\ntheorem T : P := x\n"},
+		{"binder_predicate after thm", true, false, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nbinder_predicate x \" ≻ \" y:term => `(True)\ntheorem T : P := x\n"},
+		{"unif_hint after thm", true, false, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nunif_hint (n : Nat) where |- n =?= n\ntheorem T : P := x\n"},
+		{"run_cmd after thm", true, true, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nrun_cmd foo\ntheorem T : P := x\n"},
+		{"same-line layout shift", true, false, "def f (b : Bool) : StateM Nat Unit := do if b then set 1\n                                                   set 2\n", "def f (b : Bool) : StateM Nat Unit := do           if b then set 1\n                                                   set 2\n"},
+		{"raw string newline vs backslash n", true, false, "def s : String := r\"a\nb\"\n", "def s : String := r\"a\\nb\"\n"},
+		{"string gap vs escaped backslash", true, false, "def s : String := \"a\\\nb\"\n", "def s : String := \"a\\\\nb\"\n"},
+		{"swap instances", true, false, "instance i1 : LE W := a\ninstance i2 : LE W := b\n", "instance i2 : LE W := b\ninstance i1 : LE W := a\n"},
+		{"move T between anon sections", true, false, "section\nopen A\ntheorem T : P := x\nend\nsection\nopen B\nend\n", "section\nopen A\nend\nsection\nopen B\ntheorem T : P := x\nend\n"},
+		{"move open above T", true, false, "theorem T : P := x\nopen B\n", "open B\ntheorem T : P := x\n"},
+		{"move deriving", true, false, "structure A where\n  x : Nat\nderiving BEq\nstructure B where\n  x : Nat\n", "structure A where\n  x : Nat\nstructure B where\n  x : Nat\nderiving BEq\n"},
+		{"do dedent", true, false, "def f := Id.run do\n  if b then\n    x := 1\n    y := 2\n", "def f := Id.run do\n  if b then\n    x := 1\n  y := 2\n"},
+		{"section with only include", true, false, "variable (h : False)\ntheorem T : P := x\n", "variable (h : False)\nsection\ninclude h\ntheorem T : P := x\nend\n"},
+		{"open/omit/theorem chain", true, false, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nopen E in\nomit [Foo] in\ntheorem T : P := x\n"},
+		{"local attribute in", true, false, "theorem a : True := trivial\ntheorem T : P := x\n", "theorem a : True := trivial\nlocal attribute [instance] foo in\ntheorem T : P := x\n"},
+		{"quiet new thm in unclosed section", false, false, "theorem a : True := trivial\n", "theorem a : True := trivial\nsection\ntheorem b : True := trivial\n"},
+		{"quiet constant ident in proof", false, false, "theorem a : P := by\n  have constant := 5\n  exact foo constant\n", "theorem a : P := by\n  have constant := 6\n  exact foo constant\n"},
+		{"quiet attr joined to def line", false, false, "@[simp]\ndef f := 1\n", "@[simp] def f := 1\n"},
+		{"quiet new thm in namespace", false, false, "theorem a : True := trivial\n", "theorem a : True := trivial\nnamespace N\ntheorem b : True := trivial\nend N\n"},
+		{"quiet where proof edit", false, false, "theorem a : P := go\nwhere\n  go : P := by simp\n", "theorem a : P := go\nwhere\n  go : P := by\n    open Nat in\n    simp\n"},
+		{"quiet multi-line comment midline", false, false, "def f : Nat := 1 + 2\n", "def f : Nat := 1 + /- a\n b -/ 2\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseParsed, bErr := ExtractDeclarations("Main.lean", []byte(tc.base))
+			if bErr != nil {
+				t.Fatalf("ExtractDeclarations(base): %v", bErr)
+			}
+			headParsed, hErr := ExtractDeclarations("Main.lean", []byte(tc.head))
+			if hErr != nil {
+				t.Fatalf("ExtractDeclarations(head): %v", hErr)
+			}
+			if gotForbidden := len(headParsed.ForbiddenConstructs) > 0; gotForbidden != tc.wantForbidden {
+				t.Fatalf("head ForbiddenConstructs=%v (wantForbidden=%t)", headParsed.ForbiddenConstructs, tc.wantForbidden)
+			}
+			baseProj := loadedProject{files: []loadedLeanFile{{relPath: "Main.lean", parsed: baseParsed}}, decls: baseParsed.Declarations}
+			headProj := loadedProject{files: []loadedLeanFile{{relPath: "Main.lean", parsed: headParsed}}, decls: headParsed.Declarations}
+			mcs := detectModelChanges(&baseProj, &headProj)
+			if (len(mcs) > 0) != tc.wantDetect {
+				t.Fatalf("got %d model_changes (%+v), wantDetect=%t", len(mcs), mcs, tc.wantDetect)
+			}
+		})
+	}
+}
+
+func TestExtractDeclarationsLinearMemory(t *testing.T) {
+	const n = 2000
+	var sb strings.Builder
+	sb.Grow(n * 160)
+	for i := range n {
+		fmt.Fprintf(&sb, "def foo%d (a b c : Nat) : Nat :=\n  a + b * c + %d + (a - b) * 17\n\ntheorem foo%d_pos (a b c : Nat) : foo%d a b c = foo%d a b c := by\n  rfl\n\n", i, i, i, i, i)
+	}
+	src := []byte(sb.String())
+
+	var m0, m1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	start := time.Now()
+	parsed, err := ExtractDeclarations("Large.lean", src)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ExtractDeclarations(2000 theorems): %v", err)
+	}
+	if len(parsed.Declarations) != n || len(parsed.theoremContexts) != n {
+		t.Fatalf("expected %d decls and contexts, got decls=%d ctxs=%d", n, len(parsed.Declarations), len(parsed.theoremContexts))
+	}
+	// Also exercise detectModelChanges on the 2000-theorem file to ensure O(n) comparison.
+	proj := loadedProject{files: []loadedLeanFile{{relPath: "Large.lean", parsed: parsed}}, decls: parsed.Declarations}
+	if mcs := detectModelChanges(&proj, &proj); len(mcs) != 0 {
+		t.Fatalf("expected 0 self-diff changes, got %d", len(mcs))
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&m1)
+	runtime.KeepAlive(parsed)
+
+	var retainedBytes int64
+	if m1.HeapAlloc > m0.HeapAlloc {
+		retainedBytes = int64(m1.HeapAlloc - m0.HeapAlloc)
+	}
+	const maxRetained = 64 << 20 // 64 MiB
+	t.Logf("2000 theorems: src=%d KB retained=%.2f MiB elapsed=%v", len(src)/1024, float64(retainedBytes)/(1<<20), elapsed)
+	if retainedBytes >= maxRetained {
+		t.Fatalf("retained heap %.2f MiB exceeded linear budget 64 MiB", float64(retainedBytes)/(1<<20))
 	}
 }
