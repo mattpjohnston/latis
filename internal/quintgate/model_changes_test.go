@@ -782,20 +782,20 @@ module A {
 		t.Parallel()
 		helperSrc := "module Helper {\n  pure val k: int = 1\n}\n"
 		mainBase := `module Main {
-  observation obsStart = count
+  observation obsStart = count == 0
   import Helper.* from "./Helper"
-  observation obsAfterImport = count + k
+  observation obsAfterImport = count + k > 0
   var count: int
   action init = count' = 0
   action step = count' = count + 1
   run smoke = init.then(step)
-  observation obsAfterRun = count + 2
+  observation obsAfterRun = count < 10
   val safetyInv = count >= 0
 }
 `
-		mainHead := strings.Replace(mainBase, "observation obsStart = count", "observation obsStart = count + 10", 1)
-		mainHead = strings.Replace(mainHead, "observation obsAfterImport = count + k", "observation obsAfterImport = count + k + 1", 1)
-		mainHead = strings.Replace(mainHead, "observation obsAfterRun = count + 2", "observation obsAfterRun = count + 20", 1)
+		mainHead := strings.Replace(mainBase, "observation obsStart = count == 0", "observation obsStart = count >= 0", 1)
+		mainHead = strings.Replace(mainHead, "observation obsAfterImport = count + k > 0", "observation obsAfterImport = count + k > 1", 1)
+		mainHead = strings.Replace(mainHead, "observation obsAfterRun = count < 10", "observation obsAfterRun = count < 20", 1)
 
 		res := runModelChangeCase(t,
 			map[string]string{"specs/Helper.qnt": helperSrc, "specs/Main.qnt": mainBase},
@@ -814,6 +814,69 @@ module A {
 			if !found {
 				t.Fatalf("expected modified observation %s, got %+v", want, res.ModelChanges)
 			}
+		}
+	})
+
+	t.Run("observation_identifier_in_invariant_not_truncated_and_antidrift_caught", func(t *testing.T) {
+		t.Parallel()
+		baseSrc := `module Main {
+  pure val observation = 0
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  val safetyInv = n >= observation
+  observation canMove = n < 1
+}
+`
+		headSrc := strings.Replace(baseSrc, "val safetyInv = n >= observation", "val safetyInv = n >= observation - 1", 1)
+		res := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseSrc},
+			map[string]string{"specs/Main.qnt": headSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if res.Outcome != model.OutcomeDisproven || res.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("expected disproven/spec_weakened when invariant using identifier 'observation' is weakened, got %+v", res)
+		}
+	})
+
+	t.Run("transitive_facade_redirect_detected_via_resolved_directive_targets", func(t *testing.T) {
+		t.Parallel()
+		libSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 2
+}
+`
+		otherSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 1
+}
+`
+		facadeBase := "module Facade {\n  import B from \"./lib\"\n}\n"
+		facadeHead := "module Facade {\n  import B from \"./other\"\n}\n"
+		mainSrc := `module Main {
+  import A.* from "./facade"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+  val safetyInv = n >= 0
+}
+`
+		res := runModelChangeCase(t,
+			map[string]string{"specs/facade.qnt": facadeBase, "specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/facade.qnt": facadeHead, "specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Main.qnt": mainSrc},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(res.ModelChanges, "modified", "Main") {
+			t.Fatalf("expected modified Main directive when facade redirects ./lib -> ./other, got %+v", res.ModelChanges)
+		}
+		if !strings.Contains(res.ModelChanges[0].BaseSummary, "lib.qnt:A") || !strings.Contains(res.ModelChanges[0].HeadSummary, "other.qnt:A") {
+			t.Fatalf("expected resolved targets lib.qnt:A -> other.qnt:A in directive summary, got %+v", res.ModelChanges[0])
 		}
 	})
 
@@ -841,38 +904,88 @@ module A {
 		}
 	})
 
-	t.Run("run_unbraced_local_bindings_ignored_while_following_module_val_detected", func(t *testing.T) {
+	t.Run("run_unbraced_local_bindings_and_semicolon_boundaries", func(t *testing.T) {
 		t.Parallel()
-		baseSrc := `module Main {
+		// (a) `run smokeTest = init.then(step)` followed by `val helper = 2;` (2 -> 1 emits model_changes).
+		baseA := `module Main {
   var n: int
   action init = n' = 0
   action step = n' = n + helper
-  run smokeLocal = val k = 1; init.then(n' = n + k)
-  run smokePlain = init.then(step)
-  val helper = 1
+  run smokeTest = init.then(step)
+  val helper = 2;
   val safetyInv = n >= 0
 }
 `
-		editRunOnly := strings.Replace(baseSrc, "val k = 1;", "val k = 99;", 1)
-		resRunOnly := runModelChangeCase(t,
-			map[string]string{"specs/Main.qnt": baseSrc},
-			map[string]string{"specs/Main.qnt": editRunOnly},
+		headA := strings.Replace(baseA, "val helper = 2;", "val helper = 1;", 1)
+		resA := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseA},
+			map[string]string{"specs/Main.qnt": headA},
 			[]string{"Main.safetyInv"},
 			"",
 		)
-		if len(resRunOnly.ModelChanges) != 0 {
-			t.Fatalf("expected zero model_changes for editing unbraced local binding in run, got %+v", resRunOnly.ModelChanges)
+		if !hasModelChange(resA.ModelChanges, "modified", "Main.helper") {
+			t.Fatalf("(a) expected modified Main.helper after run without trailing semicolon, got %+v", resA.ModelChanges)
 		}
 
-		editHelper := strings.Replace(baseSrc, "  val helper = 1", "  val helper = 5", 1)
-		resHelper := runModelChangeCase(t,
-			map[string]string{"specs/Main.qnt": baseSrc},
-			map[string]string{"specs/Main.qnt": editHelper},
+		// (b) `run smokeTest = init.then(step)` followed by `val firstInv = n >= 0;` -> `true;` emits spec_weakened.
+		baseB := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  run smokeTest = init.then(step)
+  val firstInv = n >= 0;
+}
+`
+		headB := strings.Replace(baseB, "val firstInv = n >= 0;", "val firstInv = true;", 1)
+		resB := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseB},
+			map[string]string{"specs/Main.qnt": headB},
+			[]string{"Main.firstInv"},
+			"",
+		)
+		if resB.Outcome != model.OutcomeDisproven || resB.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("(b) expected disproven/spec_weakened for weakened firstInv after run, got %+v", resB)
+		}
+
+		// (c) `run smokeTest = val k = 1; init.then(n' = n + k)` (changing k emits 0 changes).
+		baseC := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  run smokeTest = val k = 1; init.then(n' = n + k)
+  val safetyInv = n >= 0
+}
+`
+		headC := strings.Replace(baseC, "val k = 1;", "val k = 99;", 1)
+		resC := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseC},
+			map[string]string{"specs/Main.qnt": headC},
 			[]string{"Main.safetyInv"},
 			"",
 		)
-		if !hasModelChange(resHelper.ModelChanges, "modified", "Main.helper") {
-			t.Fatalf("expected modified Main.helper following run declaration, got %+v", resHelper.ModelChanges)
+		if len(resC.ModelChanges) != 0 {
+			t.Fatalf("(c) expected zero model_changes for editing unbraced local binding in run, got %+v", resC.ModelChanges)
+		}
+
+		// (d) `run smokeTest = init.then(step);` followed by `val helper = 2;` (2 -> 1 emits model_changes).
+		baseD := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + helper
+  run smokeTest = init.then(step);
+  val helper = 2;
+  val safetyInv = n >= 0
+}
+`
+		headD := strings.Replace(baseD, "val helper = 2;", "val helper = 1;", 1)
+		resD := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": baseD},
+			map[string]string{"specs/Main.qnt": headD},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resD.ModelChanges, "modified", "Main.helper") {
+			t.Fatalf("(d) expected modified Main.helper after semicolon-terminated run, got %+v", resD.ModelChanges)
 		}
 	})
 

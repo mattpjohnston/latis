@@ -933,7 +933,6 @@ func replayReceiptChecks(
 	r *receipt.Receipt,
 	explicitManifest *receipt.RequiredManifest,
 	allowExec bool,
-	approveModelChanges bool,
 	now time.Time,
 	lookPath func(string) (string, error),
 ) (replayStatus receipt.ReplayStatus, detMatched bool, freshnessWarning string, skippedChecks, reasons []string, err error) {
@@ -1063,16 +1062,15 @@ func replayReceiptChecks(
 		}
 	}
 
-	// Separate replay evidence reproduction from independent owner approval:
-	// if the receipt recorded a passing proof with disclosed model_changes,
-	// replay verifies whether the proof and model_changes still reproduce,
-	// while EvaluateAcceptance and EvaluateScopeCompletenessWithApproval
-	// strictly enforce the caller's actual approveModelChanges flag.
-	receiptRecordedApproved := false
-	if r.Verdict == model.VerifyVerdictPassed && receipt.HasModelChanges(r) {
+	// Reproduce the receipt's recorded Quint check approval state independently
+	// of both r.Verdict and the caller's approveModelChanges flag, while
+	// EvaluateAcceptance and EvaluateScopeCompletenessWithApproval strictly
+	// enforce the caller's actual approveModelChanges flag.
+	replayApproveModelChanges := false
+	if receipt.HasModelChanges(r) {
 		for _, chk := range r.Checks {
 			if chk.Name == "quint-gate" && chk.Passed && chk.Outcome == model.OutcomeProven {
-				receiptRecordedApproved = true
+				replayApproveModelChanges = true
 				break
 			}
 		}
@@ -1080,7 +1078,7 @@ func replayReceiptChecks(
 
 	replayedChecks, replayedChanged, _ := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
 		noExec:              !allowExec,
-		approveModelChanges: approveModelChanges || receiptRecordedApproved,
+		approveModelChanges: replayApproveModelChanges,
 		evalNow:             evalTS,
 		requiredManifest:    explicitManifest,
 		proofConfig:         cloneProofConfig(r.ProofConfig),
@@ -1455,7 +1453,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 			if opts.Replay {
 				var replayReasons []string
 				var replayErr error
-				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, opts.ApproveModelChanges, now, opts.LookPath)
+				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now, opts.LookPath)
 				if replayErr != nil {
 					return nil, replayErr
 				}

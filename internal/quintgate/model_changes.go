@@ -13,6 +13,7 @@ package quintgate
 import (
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/model"
@@ -30,7 +31,7 @@ func appendUniqueStrings(dst, add []string) []string {
 	return dst
 }
 
-func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bool) map[string]bool {
+func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bool) (map[string]bool, map[string]string) {
 	present := make(map[string]bool, len(proj.files))
 	idx := make(map[string][]string) // "f\x00file", "n\x00mod", "i\x00file\x00owner"
 	exists := make(map[string]bool)
@@ -48,9 +49,9 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			exists[mk] = true
 			idx["f\x00"+f.relPath] = append(idx["f\x00"+f.relPath], mk)
 		}
-		for _, raw := range f.parsed.rawImports {
+		for rawIdx, raw := range f.parsed.rawImports {
 			owner, rest, _ := strings.Cut(raw, "\x00")
-			idx["i\x00"+f.relPath+"\x00"+owner] = append(idx["i\x00"+f.relPath+"\x00"+owner], rest)
+			idx["i\x00"+f.relPath+"\x00"+owner] = append(idx["i\x00"+f.relPath+"\x00"+owner], strconv.Itoa(rawIdx)+"\x00"+rest)
 		}
 	}
 	fileDeps := make(map[string][]string, len(proj.files))
@@ -91,6 +92,7 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 		}
 	}
 
+	resolved := make(map[string]string)
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
 		curFile, owner, _ := strings.Cut(cur, "\x00")
@@ -105,7 +107,8 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			}
 		}
 		aliases := make(map[string][]string)
-		for _, rest := range idx["i\x00"+cur] {
+		for _, entry := range idx["i\x00"+cur] {
+			rawIdxStr, rest, _ := strings.Cut(entry, "\x00")
 			fromPath, r1, _ := strings.Cut(rest, "\x00")
 			src, r2, _ := strings.Cut(r1, "\x00")
 			alias, _, _ := strings.Cut(r2, "\x00")
@@ -190,14 +193,20 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 				if alias != "" {
 					aliases[alias] = appendUniqueStrings(aliases[alias], targets)
 				}
+				fmtTargets := make([]string, len(targets))
+				for ti, tg := range targets {
+					fmtTargets[ti] = strings.ReplaceAll(tg, "\x00", ":")
+				}
+				sort.Strings(fmtTargets)
+				resolved[curFile+"\x00"+rawIdxStr] = strings.Join(fmtTargets, ",")
 				enqueue(targets...)
 			}
 		}
 	}
-	return enqueued
+	return enqueued, resolved
 }
 
-func collectClosureEntries(proj *loadedProject, closure map[string]bool, trackedReq []string) map[string][]string {
+func collectClosureEntries(proj *loadedProject, closure map[string]bool, resolved map[string]string, trackedReq []string) map[string][]string {
 	out := make(map[string][]string)
 	for i := range proj.decls {
 		d := &proj.decls[i]
@@ -223,7 +232,7 @@ func collectClosureEntries(proj *loadedProject, closure map[string]bool, tracked
 			k := f.relPath + "\x00" + mod + "\x00" + kind + "\x00" + name
 			out[k] = append(out[k], sig)
 		}
-		for _, raw := range f.parsed.rawImports {
+		for rawIdx, raw := range f.parsed.rawImports {
 			owner, rest, _ := strings.Cut(raw, "\x00")
 			if !closure[f.relPath+"\x00"+owner] {
 				continue
@@ -231,6 +240,9 @@ func collectClosureEntries(proj *loadedProject, closure map[string]bool, tracked
 			_, r1, _ := strings.Cut(rest, "\x00")
 			_, r2, _ := strings.Cut(r1, "\x00")
 			_, stmt, _ := strings.Cut(r2, "\x00")
+			if rt := resolved[f.relPath+"\x00"+strconv.Itoa(rawIdx)]; rt != "" {
+				stmt += " -> " + rt
+			}
 			k := f.relPath + "\x00" + owner + "\x00\x00"
 			out[k] = append(out[k], stmt)
 		}
@@ -242,13 +254,14 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 	trackedReq := normalizeNameList(append(append([]string(nil), invariants...), inductiveInv))
 	explicitProps := len(invariants) > 0 || inductiveInv != ""
 
-	closure := reachableModules(baseProj, trackedReq, explicitProps)
-	for mk := range reachableModules(headProj, trackedReq, explicitProps) {
+	closure, baseResolved := reachableModules(baseProj, trackedReq, explicitProps)
+	headClosure, headResolved := reachableModules(headProj, trackedReq, explicitProps)
+	for mk := range headClosure {
 		closure[mk] = true
 	}
 
-	baseEntries := collectClosureEntries(baseProj, closure, trackedReq)
-	headEntries := collectClosureEntries(headProj, closure, trackedReq)
+	baseEntries := collectClosureEntries(baseProj, closure, baseResolved, trackedReq)
+	headEntries := collectClosureEntries(headProj, closure, headResolved, trackedReq)
 	keys := make([]string, 0, len(baseEntries)+len(headEntries))
 	for k := range baseEntries {
 		keys = append(keys, k)

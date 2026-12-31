@@ -32,20 +32,19 @@ type moduleFrame struct {
 }
 
 var quintDeclStarters = map[string]bool{
-	"module":      true,
-	"import":      true,
-	"export":      true,
-	"type":        true,
-	"const":       true,
-	"var":         true,
-	"val":         true,
-	"invariant":   true,
-	"def":         true,
-	"action":      true,
-	"temporal":    true,
-	"assume":      true,
-	"run":         true,
-	"observation": true,
+	"module":    true,
+	"import":    true,
+	"export":    true,
+	"type":      true,
+	"const":     true,
+	"var":       true,
+	"val":       true,
+	"invariant": true,
+	"def":       true,
+	"action":    true,
+	"temporal":  true,
+	"assume":    true,
+	"run":       true,
 }
 
 // ParseSpec tokenizes a Quint (.qnt) source file, validates comment, string, and
@@ -424,12 +423,60 @@ func bracketsMatch(open, close byte) bool {
 		(open == '[' && close == ']')
 }
 
+// isObservationDeclStart reports whether tokens[idx] starts a module-level
+// `observation` declaration (`observation name [(params)] [: type] = ...`)
+// rather than an identifier named `observation` inside an expression.
+func isObservationDeclStart(tokens []qntToken, idx int) bool {
+	if idx >= len(tokens) || tokens[idx].kind != tokIdent || tokens[idx].text != "observation" {
+		return false
+	}
+	if idx+1 >= len(tokens) || tokens[idx+1].kind != tokIdent ||
+		quintDeclStarters[tokens[idx+1].text] || tokens[idx+1].text == "pure" {
+		return false
+	}
+	_, k, ok := consumeQualifiedIdent(tokens, idx+1)
+	if !ok {
+		return false
+	}
+	if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "(" {
+		endP, ok := findMatchingDelimiter(tokens, k, "(", ")")
+		if !ok {
+			return false
+		}
+		k = endP + 1
+	}
+	if k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == ":" {
+		k++
+		for d := 0; k < len(tokens); k++ {
+			t := tokens[k]
+			if d == 0 {
+				if t.kind == tokPunct && t.text == "=" {
+					return true
+				}
+				if (t.kind == tokPunct && (t.text == "}" || t.text == ";")) ||
+					(t.kind == tokIdent && quintDeclStarters[t.text]) {
+					return false
+				}
+			}
+			if t.kind == tokPunct {
+				if t.text == "{" || t.text == "(" || t.text == "[" {
+					d++
+				} else if (t.text == "}" || t.text == ")" || t.text == "]") && d > 0 {
+					d--
+				}
+			}
+		}
+		return false
+	}
+	return k < len(tokens) && tokens[k].kind == tokPunct && tokens[k].text == "="
+}
+
 func isModuleDeclBoundary(tokens []qntToken, idx int) bool {
 	tok := tokens[idx]
 	if tok.kind != tokIdent {
 		return false
 	}
-	if quintDeclStarters[tok.text] {
+	if quintDeclStarters[tok.text] || isObservationDeclStart(tokens, idx) {
 		return true
 	}
 	// Treat `pure` as a declaration starter only when followed by `val` or `def`.
@@ -454,41 +501,122 @@ func consumeQualifiedIdent(tokens []qntToken, start int) (name string, nextIdx i
 	return strings.Join(parts, "::"), i, true
 }
 
-// hasLocalBindingSemicolon checks whether a local-capable binding (`val`, `def`,
-// `pure val`, `pure def`) starting at kwIdx inside an unbraced `run` expression
-// ends with a top-level `;` before the next module declaration boundary or `}`.
-func hasLocalBindingSemicolon(tokens []qntToken, kwIdx int) (int, bool) {
-	k := kwIdx + 1
-	if tokens[kwIdx].text == "pure" {
-		k++
-	}
-	for d := 0; k < len(tokens); k++ {
-		t := tokens[k]
-		if d == 0 {
-			if t.kind == tokPunct && t.text == ";" {
-				return k, true
+// scanRunDeclEnd advances past a module-level `run` declaration while tracking
+// expression-local expectations (`expectExpr`) and unbraced local binding depth
+// (`localDepth`) so local `val`/`def`/`pure val`/`pure def`/`nondet` inside `run`
+// are consumed while following module-level declarations are never swallowed.
+func scanRunDeclEnd(tokens []qntToken, runIdx int) int {
+	j := runIdx + 1
+	// Skip header up through '=' at depth 0.
+	for brDepth := 0; j < len(tokens); j++ {
+		t := tokens[j]
+		if brDepth == 0 {
+			if t.kind == tokPunct && t.text == "=" {
+				j++
+				break
 			}
-			if t.kind == tokPunct && t.text == "}" {
-				return 0, false
-			}
-			if isModuleDeclBoundary(tokens, k) {
-				prev := tokens[k-1]
-				nestedRHS := (prev.kind == tokPunct && (prev.text == "=" || prev.text == "=>")) ||
-					(prev.kind == tokIdent && prev.text == "else")
-				if !nestedRHS {
-					return 0, false
-				}
+			if (t.kind == tokPunct && (t.text == "}" || t.text == ";")) || isModuleDeclBoundary(tokens, j) {
+				return j
 			}
 		}
 		if t.kind == tokPunct {
 			if t.text == "{" || t.text == "(" || t.text == "[" {
-				d++
-			} else if (t.text == "}" || t.text == ")" || t.text == "]") && d > 0 {
-				d--
+				brDepth++
+			} else if (t.text == "}" || t.text == ")" || t.text == "]") && brDepth > 0 {
+				brDepth--
 			}
 		}
 	}
-	return 0, false
+
+	brDepth := 0
+	expectExpr := true
+	localDepth := 0
+	for j < len(tokens) {
+		t := tokens[j]
+		if brDepth == 0 {
+			if t.kind == tokPunct && t.text == "}" {
+				return j
+			}
+			if t.kind == tokPunct && t.text == ";" {
+				if localDepth > 0 {
+					localDepth--
+					expectExpr = true
+					j++
+					continue
+				}
+				return j + 1
+			}
+			isLocalKw := t.kind == tokIdent && (t.text == "val" || t.text == "def" || t.text == "nondet" ||
+				(t.text == "pure" && j+1 < len(tokens) && tokens[j+1].kind == tokIdent &&
+					(tokens[j+1].text == "val" || tokens[j+1].text == "def")))
+			if isLocalKw {
+				if !expectExpr {
+					return j
+				}
+				k := j + 1
+				if t.text == "pure" {
+					k++
+				}
+				eqIdx := -1
+				for d := 0; k < len(tokens); k++ {
+					tk := tokens[k]
+					if d == 0 {
+						if tk.kind == tokPunct && tk.text == "=" {
+							eqIdx = k
+							break
+						}
+						if (tk.kind == tokPunct && (tk.text == "}" || tk.text == ";")) || isModuleDeclBoundary(tokens, k) {
+							break
+						}
+					}
+					if tk.kind == tokPunct {
+						if tk.text == "{" || tk.text == "(" || tk.text == "[" {
+							d++
+						} else if (tk.text == "}" || tk.text == ")" || tk.text == "]") && d > 0 {
+							d--
+						}
+					}
+				}
+				if eqIdx < 0 {
+					return j
+				}
+				localDepth++
+				expectExpr = true
+				j = eqIdx + 1
+				continue
+			}
+			if isModuleDeclBoundary(tokens, j) {
+				return j
+			}
+		}
+
+		if t.kind == tokPunct {
+			switch t.text {
+			case "{", "(", "[":
+				brDepth++
+			case "}", ")", "]":
+				if brDepth > 0 {
+					brDepth--
+					if brDepth == 0 {
+						expectExpr = false
+					}
+				}
+			default:
+				if brDepth == 0 {
+					if t.text == "'" {
+						expectExpr = false
+					} else {
+						expectExpr = true
+					}
+				}
+			}
+		} else if brDepth == 0 {
+			expectExpr = t.kind == tokIdent && (t.text == "else" || t.text == "and" || t.text == "or" ||
+				t.text == "iff" || t.text == "implies" || t.text == "not" || t.text == "in" || t.text == "if")
+		}
+		j++
+	}
+	return j
 }
 
 func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, error) {
@@ -537,8 +665,13 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 				// Fall through to shared import/export/module-instantiation scanner below.
 			}
 
+			if tok.kind == tokIdent && tok.text == "run" {
+				i = scanRunDeclEnd(tokens, i)
+				continue
+			}
+
 			if tok.kind == tokIdent && (tok.text == "import" || tok.text == "export" || tok.text == "module" ||
-				tok.text == "run" || tok.text == "const" || tok.text == "var" || tok.text == "type" || tok.text == "observation") {
+				tok.text == "const" || tok.text == "var" || tok.text == "type" || isObservationDeclStart(tokens, i)) {
 				j := i + 1
 				brDepth := 0
 				fromPath := ""
@@ -552,13 +685,6 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 				for j < len(tokens) {
 					t := tokens[j]
 					if brDepth == 0 && (isModuleDeclBoundary(tokens, j) || (t.kind == tokPunct && t.text == "}")) {
-						if tok.text == "run" && t.kind == tokIdent &&
-							(t.text == "val" || t.text == "def" || t.text == "pure") {
-							if semiIdx, ok := hasLocalBindingSemicolon(tokens, j); ok {
-								j = semiIdx + 1
-								continue
-							}
-						}
 						break
 					}
 					if t.kind == tokPunct {
@@ -615,7 +741,7 @@ func extractQuintDeclarations(relPath string, tokens []qntToken) (ParsedFile, er
 						stmt += " from " + strconv.Quote(fromPath)
 					}
 					rawImports = append(rawImports, currentModuleName()+"\x00"+fromPath+"\x00"+src+"\x00"+alias+"\x00"+stmt)
-				} else if tok.text != "run" {
+				} else {
 					name, _, ok := consumeQualifiedIdent(tokens, i+1)
 					if !ok {
 						name = tok.text

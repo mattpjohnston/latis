@@ -2221,4 +2221,94 @@ func TestProofMixedLRATQuintReplayWithoutAndWithApproval(t *testing.T) {
 	if verBroken.Replay != receipt.ReplayMismatch || verBroken.ChangeAccepted {
 		t.Fatalf("expected ReplayMismatch when Quint proof fails on replay, got %+v", verBroken)
 	}
+
+	// 5. review_required unapproved Quint receipt replayed WITH --approve-model-changes
+	// reproduces the recorded unapproved check (ReplayMatched), stays rejected, and emits regeneration hint.
+	unapprovedRcptPath := filepath.Join(t.TempDir(), "unapproved-mixed.receipt.json")
+	unapprovedRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:        dir,
+		Policy:          pol,
+		BaseRef:         "main",
+		HeadRef:         "model-edit",
+		ReceiptPath:     unapprovedRcptPath,
+		LRATCNFPath:     "proof/unsat.cnf",
+		LRATProofPath:   "proof/unsat.lrat",
+		QuintDir:        "specs",
+		QuintInvariants: []string{"safetyInv"},
+		LookPath:        lookOK,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep unapproved mixed: %v", err)
+	}
+	if unapprovedRep.Verdict != model.VerifyVerdictReviewRequired {
+		t.Fatalf("expected review_required verdict for unapproved mixed receipt, got %q", unapprovedRep.Verdict)
+	}
+	verUnapprovedWithFlag, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         unapprovedRcptPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           true,
+		ApproveModelChanges: true,
+		LookPath:            lookOK,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt review_required with --approve-model-changes: %v", err)
+	}
+	if verUnapprovedWithFlag.Replay != receipt.ReplayMatched || verUnapprovedWithFlag.ChangeAccepted {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=false for review_required receipt replayed with approval flag, got %+v", verUnapprovedWithFlag)
+	}
+	if hintText := receipt.RenderVerifyText(verUnapprovedWithFlag); !strings.Contains(hintText, "review model_changes and regenerate the receipt with latis verify-step --approve-model-changes if authorized") {
+		t.Fatalf("expected regeneration hint on review_required receipt replay:\n%s", hintText)
+	}
+
+	// 6. Failed LRAT + approved proven Quint receipt replayed WITHOUT --approve-model-changes
+	// reproduces both recorded checks (ReplayMatched) while keeping ChangeAccepted=false.
+	commitFile(t, dir, "failed-lrat-approved-quint", "proof/bad.lrat", "99 0 0\n", "add invalid lrat proof")
+	mustGit(t, dir, "checkout", "failed-lrat-approved-quint")
+	if writeErr := os.WriteFile(filepath.Join(dir, "specs/Fleet.qnt"), []byte(`module Fleet {
+  var clock: int
+  action init = clock' = 0
+  action step = clock' = clock
+  invariant safetyInv = clock >= 0
+}
+`), 0o600); writeErr != nil {
+		t.Fatalf("write gutted Fleet.qnt on failed-lrat branch: %v", writeErr)
+	}
+	mustGit(t, dir, "add", "specs/Fleet.qnt")
+	mustGit(t, dir, "commit", "-m", "gut step on failed-lrat branch")
+	mustGit(t, dir, "checkout", "main")
+
+	failedLRATRcptPath := filepath.Join(t.TempDir(), "failed-lrat-approved-quint.receipt.json")
+	failedLRATRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:            dir,
+		Policy:              pol,
+		BaseRef:             "main",
+		HeadRef:             "failed-lrat-approved-quint",
+		ReceiptPath:         failedLRATRcptPath,
+		LRATCNFPath:         "proof/unsat.cnf",
+		LRATProofPath:       "proof/bad.lrat",
+		QuintDir:            "specs",
+		QuintInvariants:     []string{"safetyInv"},
+		ApproveModelChanges: true,
+		LookPath:            lookOK,
+	})
+	if err != nil {
+		t.Fatalf("RunVerifyStep failed LRAT + approved Quint: %v", err)
+	}
+	if failedLRATRep.Verdict != model.VerifyVerdictFailed {
+		t.Fatalf("expected failed verdict for bad LRAT + approved Quint, got %q", failedLRATRep.Verdict)
+	}
+	verFailedLRAT, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: failedLRATRcptPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookOK,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt failed LRAT + approved Quint: %v", err)
+	}
+	if verFailedLRAT.Replay != receipt.ReplayMatched || verFailedLRAT.ChangeAccepted {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=false for failed LRAT + approved Quint receipt, got %+v", verFailedLRAT)
+	}
 }
