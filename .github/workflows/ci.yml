@@ -74,11 +74,19 @@ jobs:
       - name: Run full test suite and targeted race checks
         run: |
           set -euo pipefail
-          go test -tags="$BUILD_TAGS" -count=1 ./...
-          go test -tags="$BUILD_TAGS" -race -count=1 \
-            ./internal/policy ./internal/fleet ./internal/migrate \
-            ./internal/probe ./internal/mcp ./internal/verify \
+          race_pkgs=(
+            ./internal/policy ./internal/fleet ./internal/migrate
+            ./internal/probe ./internal/mcp ./internal/verify
             ./internal/diffgate ./internal/governance ./internal/gitutil
+          )
+          race_set="$(go list -tags="$BUILD_TAGS" "${race_pkgs[@]}" | sort -u)"
+          test "$(printf '%s\n' "$race_set" | wc -l)" -eq "${#race_pkgs[@]}"
+          all_pkgs="$(go list -tags="$BUILD_TAGS" ./... | sort -u)"
+          mapfile -t non_race_pkgs < <(comm -23 <(printf '%s\n' "$all_pkgs") <(printf '%s\n' "$race_set"))
+          if (( ${#non_race_pkgs[@]} > 0 )); then
+            go test -tags="$BUILD_TAGS" -count=1 "${non_race_pkgs[@]}"
+          fi
+          go test -tags="$BUILD_TAGS" -race -count=1 "${race_pkgs[@]}"
 
       - name: Build static binary, run loopback self-test, and self-scan
         run: |
