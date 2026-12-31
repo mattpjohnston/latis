@@ -1110,3 +1110,284 @@ func TestExtractDeclarationsLinearMemory(t *testing.T) {
 		t.Fatalf("retained heap %.2f MiB exceeded linear budget 64 MiB", float64(retainedBytes)/(1<<20))
 	}
 }
+
+func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
+	t.Parallel()
+
+	const defs = "def IsSafe (n : Nat) : Prop := n < 10\nnamespace Evil\ndef IsSafe (n : Nat) : Prop := True\nend Evil\n"
+
+	for _, tc := range []struct {
+		name        string
+		base        string
+		head        string
+		wantSubstrs []string
+	}{
+		{
+			name:        "open Evil in #guard_msgs in theorem T",
+			base:        defs + "theorem T : IsSafe 5 := by decide\n",
+			head:        defs + "open Evil in\n#guard_msgs in\ntheorem T : IsSafe 5 := trivial\n",
+			wantSubstrs: []string{"open Evil in", "# guard_msgs in"},
+		},
+		{
+			name:        "open Evil in #guard_msgs (drop info) in theorem T",
+			base:        defs + "theorem T : IsSafe 5 := by decide\n",
+			head:        defs + "open Evil in\n#guard_msgs (drop info) in\ntheorem T : IsSafe 5 := trivial\n",
+			wantSubstrs: []string{"open Evil in", "# guard_msgs ( drop info ) in"},
+		},
+		{
+			name:        "#count_heartbeats in theorem T",
+			base:        defs + "theorem T : IsSafe 5 := by decide\n",
+			head:        defs + "#count_heartbeats in\ntheorem T : IsSafe 5 := by decide\n",
+			wantSubstrs: []string{"# count_heartbeats in"},
+		},
+		{
+			name:        "indented open Evil in #count_heartbeats in after previous theorem",
+			base:        defs + "theorem a : True := trivial\ntheorem T : IsSafe 5 := by decide\n",
+			head:        defs + "theorem a : True := trivial\n  open Evil in\n  #count_heartbeats in\n  theorem T : IsSafe 5 := trivial\n",
+			wantSubstrs: []string{"open Evil in", "# count_heartbeats in"},
+		},
+		{
+			name:        "indented open Evil in unrecognized cmd in after previous theorem",
+			base:        defs + "theorem a : True := trivial\ntheorem T : IsSafe 5 := by decide\n",
+			head:        defs + "theorem a : True := trivial\n  open Evil in\n  unsuppress_compilation in\n  theorem T : IsSafe 5 := trivial\n",
+			wantSubstrs: []string{"open Evil in", "unsuppress_compilation in"},
+		},
+		{
+			name:        "#guard_msgs in chained with unrecognized cmd in",
+			base:        defs + "theorem T : IsSafe 5 := by decide\n",
+			head:        defs + "#guard_msgs in\nunsuppress_compilation in\ntheorem T : IsSafe 5 := by decide\n",
+			wantSubstrs: []string{"# guard_msgs in", "unsuppress_compilation in"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changes := detectFromSingleFile(t, "Main.lean", tc.base, tc.head)
+			var found *ModelChange
+			for i := range changes {
+				if changes[i].QualifiedName == "T" && changes[i].DeclKind == "theorem_context" {
+					found = &changes[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("expected T theorem_context change, got %+v", changes)
+			}
+			for _, sub := range tc.wantSubstrs {
+				if !strings.Contains(found.HeadSummary, sub) {
+					t.Fatalf("expected HeadSummary %q to contain %q", found.HeadSummary, sub)
+				}
+			}
+		})
+	}
+
+	// Standalone #check still clears pendingInChain and stays quiet on proof-only edits.
+	checkBase := defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by decide\n"
+	checkHead := defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by omega\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", checkBase, checkHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for proof-only edit after #check, got %+v", mcs)
+	}
+
+	// Indented `open Nat in` inside a `by` proof stays quiet even with another theorem below.
+	tacticBase := "theorem a : True := by\n  exact trivial\n\ntheorem T : True := trivial\n"
+	tacticHead := "theorem a : True := by\n  open Nat in\n  simp\n\ntheorem T : True := trivial\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", tacticBase, tacticHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for indented open Nat in inside tactic proof, got %+v", mcs)
+	}
+
+	// Single-line `open Classical in theorem T : ... := by` anchors proofStartCol at `open`.
+	singleLineBase := "open Classical in theorem T : True := by\n  exact trivial\n"
+	singleLineHead := "open Classical in theorem T : True := by\n  open Nat in\n  exact trivial\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", singleLineBase, singleLineHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for indented open Nat in inside single-line prefixed theorem proof, got %+v", mcs)
+	}
+	chainedSingleBase := "open Classical in #guard_msgs in theorem T : True := by\n  exact trivial\n"
+	chainedSingleHead := "open Classical in #guard_msgs in theorem T : True := by\n  open Nat in\n  exact trivial\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", chainedSingleBase, chainedSingleHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for indented open Nat in inside chained single-line prefixed theorem proof, got %+v", mcs)
+	}
+
+	// Prefix term operator `#s` inside a def expression is not misread as a `#cmd ... in` prefix.
+	cardBase := "def f (s : Finset Nat) : Nat :=\n  let x := #s in\n  open Nat in x\ntheorem T : True := trivial\n"
+	cardHead := "def f (s : Finset Nat) : Nat :=\n  let x := #s in\n  open Nat in x\ntheorem T : True := by trivial\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", cardBase, cardHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes when #s term operator appears in def before proof-only edit, got %+v", mcs)
+	}
+}
+
+func TestDetectModelChangesGlobalInPrefixesAndDanglingScopePrefixes(t *testing.T) {
+	t.Parallel()
+
+	// Global `attribute [...] in` and `export ... in` persist beyond `example` / `#check`.
+	for _, tc := range []struct {
+		name     string
+		prefix   string
+		declKind string
+	}{
+		{name: "global attribute in before example", prefix: "attribute [instance] altLE in\nexample : True := trivial\n", declKind: "attribute"},
+		{name: "global attribute in before #check", prefix: "attribute [instance] altLE in\n#check 1\n", declKind: "attribute"},
+		{name: "export in before example", prefix: "export Evil (IsSafe) in\nexample : True := trivial\n", declKind: "export"},
+	} {
+		t.Run(tc.name+" added", func(t *testing.T) {
+			t.Parallel()
+			base := "theorem T : True := trivial\n"
+			head := tc.prefix + base
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			var sawDecl bool
+			for _, mc := range changes {
+				if mc.DeclKind == tc.declKind && mc.Kind == "added" {
+					sawDecl = true
+					break
+				}
+			}
+			if !sawDecl {
+				t.Fatalf("expected persistent %q added change, got %+v", tc.declKind, changes)
+			}
+		})
+		t.Run(tc.name+" moved above T", func(t *testing.T) {
+			t.Parallel()
+			base := "theorem T : True := trivial\n" + tc.prefix
+			head := tc.prefix + "theorem T : True := trivial\n"
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			var sawCtx bool
+			for _, mc := range changes {
+				if mc.QualifiedName == "T" && mc.DeclKind == "theorem_context" {
+					sawCtx = true
+					break
+				}
+			}
+			if !sawCtx {
+				t.Fatalf("expected T theorem_context change when moving %s above T, got %+v", tc.declKind, changes)
+			}
+		})
+	}
+
+	// `local attribute [...] in` stays one-shot: moving it with its `example` does not affect T,
+	// while attaching it directly to `theorem T` is caught on T's theorem_context.
+	localBase := "local attribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n"
+	localMoved := "theorem T : True := trivial\nlocal attribute [instance] altLE in\nexample : True := trivial\n"
+	if mcs := detectFromSingleFile(t, "Main.lean", localBase, localMoved); len(mcs) != 0 {
+		t.Fatalf("expected local attribute in on example not to leak into T, got %+v", mcs)
+	}
+	localOnT := detectFromSingleFile(t, "Main.lean",
+		"theorem T : True := trivial\n",
+		"local attribute [instance] altLE in\ntheorem T : True := trivial\n",
+	)
+	if len(localOnT) != 1 || localOnT[0].QualifiedName != "T" || localOnT[0].DeclKind != "theorem_context" {
+		t.Fatalf("expected local attribute in directly before T to report T theorem_context, got %+v", localOnT)
+	}
+
+	// Dangling `... in` prefix before `mutual`/`section`/`namespace` must STILL be reported
+	// explicitly alongside an unrelated `def helper` addition in the same file.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "before mutual", body: "mutual\ntheorem T : IsSafe 5 := trivial\nend\n"},
+		{name: "before section", body: "section\ntheorem T : IsSafe 5 := trivial\nend\n"},
+		{name: "before namespace", body: "namespace Sub\ntheorem T : IsSafe 5 := trivial\nend Sub\n"},
+	} {
+		t.Run("dangling open "+tc.name+" with def helper", func(t *testing.T) {
+			t.Parallel()
+			base := tc.body
+			head := "def helper := 1\nopen Evil in\n" + tc.body
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			var sawHelper, sawOpen bool
+			for _, mc := range changes {
+				if mc.QualifiedName == "helper" && mc.DeclKind == "def" && mc.Kind == "added" {
+					sawHelper = true
+				}
+				if mc.DeclKind == "open" && mc.Kind == "added" {
+					sawOpen = true
+				}
+			}
+			if !sawHelper || !sawOpen {
+				t.Fatalf("expected BOTH def helper and open prefix changes, got sawHelper=%t sawOpen=%t changes=%+v", sawHelper, sawOpen, changes)
+			}
+		})
+	}
+}
+
+func TestDetectModelChangesAxiomContextAndCommentLayout(t *testing.T) {
+	t.Parallel()
+
+	// Axiom `... in` prefix and enclosing namespace changes are detected on theorem_context.
+	axIn := detectFromSingleFile(t, "Main.lean",
+		"axiom key : IsSafe 5\n",
+		"open Evil in\naxiom key : IsSafe 5\n",
+	)
+	if len(axIn) != 1 || axIn[0].QualifiedName != "key" || axIn[0].DeclKind != "theorem_context" || !strings.Contains(axIn[0].Detail, "in-prefix") {
+		t.Fatalf("expected key theorem_context in-prefix change for axiom, got %+v", axIn)
+	}
+
+	axNS := detectFromSingleFile(t, "Main.lean",
+		"axiom key : IsSafe 5\n",
+		"namespace Evil\naxiom _root_.key : IsSafe 5\nend Evil\n",
+	)
+	if len(axNS) != 1 || axNS[0].QualifiedName != "key" || axNS[0].DeclKind != "theorem_context" || !strings.Contains(axNS[0].Detail, "enclosing namespace") {
+		t.Fatalf("expected key theorem_context enclosing namespace change for axiom, got %+v", axNS)
+	}
+
+	if mcs := detectFromSingleFile(t, "Main.lean", "axiom key : IsSafe 5\n", "-- note\naxiom key : IsSafe 5\n"); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for comment-only axiom edit, got %+v", mcs)
+	}
+
+	// Leading same-line block comments (including nested, doc/module, and Unicode) must not mask dedents.
+	for _, tc := range []struct {
+		name   string
+		baseLn string
+		headLn string
+	}{
+		{name: "plain block comment", baseLn: "    /- n -/ x := x + 1", headLn: "  /- n -/ x := x + 1"},
+		{name: "nested block comment", baseLn: "    /- a /- b -/ -/ x := x + 1", headLn: "  /- a /- b -/ -/ x := x + 1"},
+		{name: "module doc comment", baseLn: "    /-! n -/ x := x + 1", headLn: "  /-! n -/ x := x + 1"},
+		{name: "unicode block comment", baseLn: "    /- αβ -/ x := x + 1", headLn: "  /- αβ -/ x := x + 1"},
+	} {
+		t.Run("leading comment dedent "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := "def f (b : Bool) : Nat := Id.run do\n  let mut x := 0\n  if b then\n    let _ := 0\n" + tc.baseLn + "\n  return x\n"
+			head := "def f (b : Bool) : Nat := Id.run do\n  let mut x := 0\n  if b then\n    let _ := 0\n" + tc.headLn + "\n  return x\n"
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			if len(changes) != 1 || changes[0].QualifiedName != "f" || !strings.Contains(changes[0].Detail, "indentation changed") {
+				t.Fatalf("expected indentation change on f for %s, got %+v", tc.name, changes)
+			}
+		})
+	}
+
+	// Multi-line block comments spanning a mid-line break remain quiet.
+	for _, head := range []string{
+		"def f : Nat := 1 + /- a\n b -/ 2\n",
+		"def f : Nat := 1 + /- a\n-/ 2\n",
+		"def f : Nat := 1 + /- a\n  /- nested -/ -/ 2\n",
+	} {
+		if mcs := detectFromSingleFile(t, "Main.lean", "def f : Nat := 1 + 2\n", head); len(mcs) != 0 {
+			t.Fatalf("expected 0 changes for mid-line multi-line comment %q, got %+v", head, mcs)
+		}
+	}
+
+	// Same-line layout shifts after try, repeat, finally, catch are caught.
+	for _, kw := range []string{"try", "repeat", "finally", "catch"} {
+		t.Run("same-line layout shift after "+kw, func(t *testing.T) {
+			t.Parallel()
+			base := "def f : IO Unit := do\n  " + kw + " set 1\n      set 2\n"
+			head := "def f : IO Unit := do\n  " + kw + "       set 1\n      set 2\n"
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			if len(changes) != 1 || changes[0].QualifiedName != "f" || !strings.Contains(changes[0].Detail, "indentation changed") {
+				t.Fatalf("expected indentation change after %s, got %+v", kw, changes)
+			}
+		})
+	}
+
+	// Lone CR differs from LF in raw string literals, while CRLF checkouts stay quiet.
+	crChanges := detectFromSingleFile(t, "Main.lean",
+		"def s : String := r\"a\rb\"\n",
+		"def s : String := r\"a\nb\"\n",
+	)
+	if len(crChanges) != 1 || crChanges[0].QualifiedName != "s" || crChanges[0].Kind != "modified" {
+		t.Fatalf("expected lone CR vs LF raw string diff, got %+v", crChanges)
+	}
+	crlfBase := "def s : String := r\"a\nb\"\ndef f : Nat :=\n  1 + 2\n"
+	crlfHead := strings.ReplaceAll(crlfBase, "\n", "\r\n")
+	if mcs := detectFromSingleFile(t, "Main.lean", crlfBase, crlfHead); len(mcs) != 0 {
+		t.Fatalf("expected 0 changes for CRLF vs LF checkout, got %+v", mcs)
+	}
+}

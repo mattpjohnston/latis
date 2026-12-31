@@ -1117,9 +1117,8 @@ func activeNamespacePath(scopes []scopeFrame) string {
 }
 
 func encodeCanonicalToken(raw string) string {
-	if strings.ContainsRune(raw, '\r') {
+	if strings.Contains(raw, "\r\n") {
 		raw = strings.ReplaceAll(raw, "\r\n", "\n")
-		raw = strings.ReplaceAll(raw, "\r", "\n")
 	}
 	return strconv.Itoa(len(raw)) + ":" + raw
 }
@@ -1137,16 +1136,44 @@ func isLineStartToken(tok lexToken, lines []string) bool {
 	}
 	line := lines[tok.line-1]
 	col := 0
-	for _, r := range line {
-		if col >= tok.col {
-			return true
+	commentDepth := 0
+	for i := 0; i < len(line) && col < tok.col; {
+		if commentDepth > 0 {
+			if line[i] == '/' && i+1 < len(line) && line[i+1] == '-' && col+1 < tok.col {
+				commentDepth++
+				i += 2
+				col += 2
+				continue
+			}
+			if line[i] == '-' && i+1 < len(line) && line[i+1] == '/' && col+1 < tok.col {
+				commentDepth--
+				i += 2
+				col += 2
+				continue
+			}
+			_, size := utf8.DecodeRuneInString(line[i:])
+			i += size
+			col++
+			continue
 		}
-		if r != ' ' && r != '\t' {
-			return false
+		if line[i] == ' ' || line[i] == '\t' {
+			i++
+			col++
+			continue
 		}
-		col++
+		if line[i] == '/' && i+1 < len(line) && line[i+1] == '-' && col+1 < tok.col {
+			commentDepth = 1
+			i += 2
+			col += 2
+			if i < len(line) && col < tok.col && (line[i] == '-' || line[i] == '!') {
+				i++
+				col++
+			}
+			continue
+		}
+		return false
 	}
-	return col >= tok.col
+	return col >= tok.col && commentDepth == 0
 }
 
 func isSameLineLayoutKeyword(tok lexToken) bool {
@@ -1155,7 +1182,7 @@ func isSameLineLayoutKeyword(tok lexToken) bool {
 	}
 	if tok.kind == tokIdent && !tok.isGuillemet {
 		switch tok.text {
-		case "do", "then", "else", "by":
+		case "do", "then", "else", "by", "try", "repeat", "finally", "catch":
 			return true
 		}
 	}
@@ -1207,6 +1234,31 @@ func endsWithScopedInToken(toks []lexToken) bool {
 	return last.kind == tokIdent && !last.isGuillemet && last.text == "in"
 }
 
+func isGloballyPersistentInPrefix(b *modelDeclBuilder) bool {
+	if b.kind == "export" {
+		return true
+	}
+	if b.kind != "attribute" {
+		return false
+	}
+	for j := 0; j < b.kwTokenIndex && j < len(b.rawTokens); j++ {
+		t := b.rawTokens[j]
+		if t.kind == tokIdent && !t.isGuillemet && t.text == "local" {
+			return false
+		}
+	}
+	return true
+}
+
+type inPrefixItem struct {
+	item          seqItem
+	kind          string
+	scopePrefix   string
+	bodyCanonical string
+	startCol      int
+	persisted     bool
+}
+
 type parsedModelInfo struct {
 	modelDecls      []modelDecl
 	importSpecs     []string
@@ -1253,7 +1305,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 	var nonProofSeq []seqItem
 	var seqPruned []bool
 	var scopeSeqStack []scopeSeqFrame
-	var pendingInChain []seqItem
+	var pendingInChain []inPrefixItem
 	var pendingThmCtxs []pendingTheoremContext
 	var scopes []scopeFrame
 	var activeModel *modelDeclBuilder
@@ -1299,8 +1351,20 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			return
 		}
 		markScopesNonEmpty()
-		for _, item := range pendingInChain {
-			appendSeqItem(item)
+		for _, pi := range pendingInChain {
+			if pi.persisted {
+				continue
+			}
+			modelDecls = append(modelDecls, modelDecl{
+				file:          relPath,
+				kind:          pi.kind,
+				qualifiedName: nextAnonModelKey(scopes, pi.kind, anonOrdinals),
+				scopePrefix:   pi.scopePrefix,
+				anonymous:     true,
+				bodyCanonical: pi.bodyCanonical,
+				bodyDisplay:   pi.item.display,
+			})
+			appendSeqItem(pi.item)
 		}
 		pendingInChain = nil
 	}
@@ -1311,10 +1375,34 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		if len(activeModel.rawTokens) > 0 {
 			bodyCanon, bodyDisp := canonicalizeModelTokens(activeModel.rawTokens, activeModel.kwTokenIndex, lines)
 			if scopedInPrefixKinds[activeModel.kind] && endsWithScopedInToken(activeModel.rawTokens) {
-				pendingInChain = append(pendingInChain, seqItem{
+				seqIt := seqItem{
 					key:       activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
 					canonical: activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + bodyCanon,
 					display:   bodyDisp,
+				}
+				persisted := false
+				if isGloballyPersistentInPrefix(activeModel) {
+					md := modelDecl{
+						file:          relPath,
+						kind:          activeModel.kind,
+						qualifiedName: activeModel.qualifiedName,
+						scopePrefix:   activeModel.scopePrefix,
+						anonymous:     activeModel.anonymous,
+						bodyCanonical: bodyCanon,
+						bodyDisplay:   bodyDisp,
+					}
+					modelDecls = append(modelDecls, md)
+					markScopesNonEmpty()
+					appendSeqItem(seqIt)
+					persisted = true
+				}
+				pendingInChain = append(pendingInChain, inPrefixItem{
+					item:          seqIt,
+					kind:          activeModel.kind,
+					scopePrefix:   activeModel.scopePrefix,
+					bodyCanonical: bodyCanon,
+					startCol:      activeModel.rawTokens[0].col,
+					persisted:     persisted,
 				})
 				activeModel = nil
 				return
@@ -1322,9 +1410,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if len(pendingInChain) > 0 {
 				inCanons := make([]string, len(pendingInChain))
 				inDisps := make([]string, len(pendingInChain))
-				for idx, it := range pendingInChain {
-					inCanons[idx] = it.canonical
-					inDisps[idx] = it.display
+				for idx, pi := range pendingInChain {
+					inCanons[idx] = pi.item.canonical
+					inDisps[idx] = pi.item.display
 				}
 				bodyCanon = strings.Join(inCanons, "\x1e") + "\x1d" + bodyCanon
 				bodyDisp = strings.Join(inDisps, " ; ") + " ; " + bodyDisp
@@ -1703,6 +1791,9 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
 					startCol = pendingTokens[0].col
 				}
+				if len(pendingInChain) > 0 && pendingInChain[0].startCol < startCol {
+					startCol = pendingInChain[0].startCol
+				}
 				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
 				leadToks := pendingTokens
 				pendingPrivate = false
@@ -1719,12 +1810,12 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				// Consume any one-shot `... in` prefix chain strictly for this declaration.
 				var directInDigest, directInDisplay string
 				if len(pendingInChain) > 0 {
-					if declKind != DeclAxiom && !skipModelDecls {
+					if !skipModelDecls {
 						inCanons := make([]string, len(pendingInChain))
 						inDisps := make([]string, len(pendingInChain))
-						for idx, it := range pendingInChain {
-							inCanons[idx] = it.canonical
-							inDisps[idx] = it.display
+						for idx, pi := range pendingInChain {
+							inCanons[idx] = pi.item.canonical
+							inDisps[idx] = pi.item.display
 						}
 						directInDigest = receipt.SHA256Digest([]byte(strings.Join(inCanons, "\x1e")))
 						directInDisplay = truncateModelSummary(strings.Join(inDisps, " ; "))
@@ -1732,7 +1823,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					pendingInChain = nil
 				}
 
-				if !skipModelDecls && declKind != DeclAxiom && hasTheoremElabAttribute(leadToks) {
+				if !skipModelDecls && hasTheoremElabAttribute(leadToks) {
 					scopePrefix := qualifyScopePrefix(scopes)
 					attrBuilder := &modelDeclBuilder{
 						kind:          "attribute",
@@ -1760,19 +1851,19 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					Private:             isPriv,
 					SignatureNormalized: sig,
 				})
+				if !skipModelDecls {
+					pendingThmCtxs = append(pendingThmCtxs, pendingTheoremContext{
+						file:            relPath,
+						fullName:        fullName,
+						isPrivate:       isPriv,
+						sig:             sig,
+						enclosingNS:     activeNamespacePath(scopes),
+						directInDigest:  directInDigest,
+						directInDisplay: directInDisplay,
+						seqLen:          len(nonProofSeq),
+					})
+				}
 				if declKind != DeclAxiom {
-					if !skipModelDecls {
-						pendingThmCtxs = append(pendingThmCtxs, pendingTheoremContext{
-							file:            relPath,
-							fullName:        fullName,
-							isPrivate:       isPriv,
-							sig:             sig,
-							enclosingNS:     activeNamespacePath(scopes),
-							directInDigest:  directInDigest,
-							directInDisplay: directInDisplay,
-							seqLen:          len(nonProofSeq),
-						})
-					}
 					inProofBody = true
 					proofStartCol = startCol
 				}
@@ -1781,11 +1872,14 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 
 			case "example":
 				flushModel()
-				pendingInChain = nil
 				startCol := tok.col
 				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
 					startCol = pendingTokens[0].col
 				}
+				if len(pendingInChain) > 0 && pendingInChain[0].startCol < startCol {
+					startCol = pendingInChain[0].startCol
+				}
+				pendingInChain = nil
 				pendingPrivate = false
 				pendingPublic = false
 				pendingTokens = nil
@@ -1870,15 +1964,66 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			}
 		}
 
-		if tok.kind == tokPunct && tok.text == "#" && isTopLevelCommandStart(tokens, i) {
-			flushModel()
-			pendingInChain = nil
-			inProofBody = false
-			pendingPrivate = false
-			pendingPublic = false
-			pendingTokens = nil
-			i++
-			continue
+		if tok.kind == tokPunct && tok.text == "#" {
+			if inIdx := findHashInPrefixEnd(tokens, i); inIdx >= 0 {
+				flushModel()
+				inProofBody = false
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
+					pendingInChain = append(pendingInChain, inPrefixItem{
+						item: seqItem{
+							key:       "#prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+							canonical: "#prefix\x00" + scopePrefix + "\x00" + bodyCanon,
+							display:   bodyDisp,
+						},
+						kind:          "prefix",
+						scopePrefix:   scopePrefix,
+						bodyCanonical: bodyCanon,
+						startCol:      tok.col,
+					})
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i = inIdx + 1
+				continue
+			}
+			if isTopLevelCommandStart(tokens, i) {
+				flushModel()
+				pendingInChain = nil
+				inProofBody = false
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
+				continue
+			}
+		}
+
+		if activeModel == nil && !inProofBody && len(pendingInChain) > 0 {
+			if inIdx := findChainedPrefixInToken(tokens, i); inIdx >= 0 {
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
+					pendingInChain = append(pendingInChain, inPrefixItem{
+						item: seqItem{
+							key:       "prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+							canonical: "prefix\x00" + scopePrefix + "\x00" + bodyCanon,
+							display:   bodyDisp,
+						},
+						kind:          "prefix",
+						scopePrefix:   scopePrefix,
+						bodyCanonical: bodyCanon,
+						startCol:      tok.col,
+					})
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i = inIdx + 1
+				continue
+			}
 		}
 
 		pendingPrivate = false
@@ -2195,6 +2340,99 @@ func findScopedInToken(tokens []lexToken, idx int) (int, bool) {
 	return 0, false
 }
 
+// findHashInPrefixEnd checks whether tokens[hashIdx] begins an adjacent `#<cmd> ... in`
+// prefix (e.g. `#guard_msgs in`, `#guard_msgs (drop info) in`, `#count_heartbeats in`)
+// ending with a depth-0 `in` token right before a top-level command or another chained
+// `... in` prefix. Returns the index of `in` (or -1 if none).
+func findHashInPrefixEnd(tokens []lexToken, hashIdx int) int {
+	if hashIdx < 0 || hashIdx >= len(tokens) || tokens[hashIdx].kind != tokPunct || tokens[hashIdx].text != "#" {
+		return -1
+	}
+	if hashIdx > 0 {
+		prev := tokens[hashIdx-1]
+		onNewLine := tokens[hashIdx].line != prev.line
+		afterIn := prev.kind == tokIdent && !prev.isGuillemet && prev.text == "in"
+		if !onNewLine && !afterIn {
+			return -1
+		}
+	}
+	return findChainedPrefixInTokenBounded(tokens, hashIdx, 0)
+}
+
+// findChainedPrefixInToken checks whether tokens[idx] starts a single-command `... in`
+// prefix (either `#<cmd> ... in` or `<ident> ... in`, stopping before `:=`, `by`, or
+// another command start) whose `in` token leads (directly or via further chained `... in`)
+// to a top-level command start. Returns the index of `in` (or -1 if none).
+func findChainedPrefixInToken(tokens []lexToken, idx int) int {
+	return findChainedPrefixInTokenBounded(tokens, idx, 0)
+}
+
+func leadsToTopLevelCommand(tokens []lexToken, idx, depth int) bool {
+	if depth >= 32 || idx < 0 || idx >= len(tokens) {
+		return false
+	}
+	if isTopLevelCommandStart(tokens, idx) {
+		if nextIn, chained := findScopedInToken(tokens, idx); chained {
+			return leadsToTopLevelCommand(tokens, nextIn+1, depth+1)
+		}
+		return true
+	}
+	return findChainedPrefixInTokenBounded(tokens, idx, depth+1) >= 0
+}
+
+func findChainedPrefixInTokenBounded(tokens []lexToken, idx, depth int) int {
+	if depth >= 32 || idx < 0 || idx >= len(tokens) {
+		return -1
+	}
+	var startScan int
+	tok := tokens[idx]
+	switch {
+	case tok.kind == tokPunct && tok.text == "#":
+		if idx+1 >= len(tokens) || tokens[idx+1].start != tok.end || tokens[idx+1].kind != tokIdent || tokens[idx+1].isGuillemet {
+			return -1
+		}
+		startScan = idx + 2
+	case tok.kind == tokIdent && !tok.isGuillemet:
+		switch tok.text {
+		case "in", "by", "let", "have", "match", "fun", "if", "do":
+			return -1
+		}
+		startScan = idx + 1
+	default:
+		return -1
+	}
+	d := 0
+	for j := startScan; j < len(tokens); j++ {
+		t := tokens[j]
+		if d == 0 {
+			if t.kind == tokIdent && !t.isGuillemet && t.text == "in" {
+				if leadsToTopLevelCommand(tokens, j+1, depth+1) {
+					return j
+				}
+				return -1
+			}
+			if (t.kind == tokPunct && t.text == ":=") || (t.kind == tokIdent && !t.isGuillemet && t.text == "by") {
+				return -1
+			}
+			if j == idx+1 && tok.kind == tokIdent && tok.text == "open" && t.kind == tokIdent && !t.isGuillemet && t.text == "scoped" {
+				continue
+			}
+			if isTopLevelCommandStart(tokens, j) {
+				return -1
+			}
+		}
+		if isOpenDelim(t) {
+			d++
+		} else if isCloseDelim(t) {
+			if d == 0 {
+				return -1
+			}
+			d--
+		}
+	}
+	return -1
+}
+
 // matchScopedTermInPrefix reports whether tokens[idx] begins a term-level
 // `open ... in` or `set_option ... in` prefix (not a top-level command prefix
 // before another declaration) and returns the index of the first `in` token.
@@ -2210,6 +2448,9 @@ func matchScopedTermInPrefix(tokens []lexToken, idx int) (int, bool) {
 			return 0, false
 		}
 		if !isTopLevelCommandStart(tokens, next) {
+			if findChainedPrefixInToken(tokens, next) >= 0 {
+				return 0, false
+			}
 			return firstIn, true
 		}
 		nextIn, chained := findScopedInToken(tokens, next)
