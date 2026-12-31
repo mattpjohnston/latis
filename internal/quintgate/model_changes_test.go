@@ -11,6 +11,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/quintgate"
 	"github.com/mattpjohnston/latis/internal/receipt"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func fakeQuintExecOK(_ context.Context, _, _ string, args ...string) (string, error) {
@@ -131,6 +132,15 @@ func TestVerifyProjectModelChangesGuttedStepAndFleetMutations(t *testing.T) {
 		if !strings.Contains(rendered, "FleetConcurrency.step") {
 			t.Fatalf("expected FleetConcurrency.step in RenderText:\n%s", rendered)
 		}
+		testutil.CheckRepair(t, res, "model_changed", "proof quint ", "--invariants safetyInv", "--repo ", "--base ", "--head ")
+		if !strings.Contains(res.Fix, "verify-step --approve-model-changes") {
+			t.Fatalf("expected model_changed Fix to mention verify-step --approve-model-changes, got %q", res.Fix)
+		}
+		for _, want := range []string{"  Triage: model_changed\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof quint "} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("RenderText missing %q:\n%s", want, rendered)
+			}
+		}
 
 		raw, err := json.Marshal(res)
 		if err != nil {
@@ -247,6 +257,7 @@ func TestVerifyProjectModelChangesGuttedStepAndFleetMutations(t *testing.T) {
 		if rendered := quintgate.RenderText(res); strings.Contains(rendered, "Model changed since base") {
 			t.Fatalf("did not expect model-changed warning banner on unchanged spec:\n%s", rendered)
 		}
+		testutil.CheckRepair(t, res, "")
 	})
 
 	t.Run("weakened_invariant_stays_disproven_spec_weakened", func(t *testing.T) {
@@ -265,6 +276,7 @@ func TestVerifyProjectModelChangesGuttedStepAndFleetMutations(t *testing.T) {
 		if len(res.DriftViolations) == 0 {
 			t.Fatalf("expected non-empty drift_violations, got %+v", res)
 		}
+		testutil.CheckRepair(t, res, "spec_weakened", "proof quint ", "--invariants safetyInv")
 	})
 }
 
@@ -322,6 +334,7 @@ module Main {
 		if len(res.ModelChanges) != 0 {
 			t.Fatalf("expected zero model_changes for comments, run test edits, and unimported module edits, got %+v", res.ModelChanges)
 		}
+		testutil.CheckRepair(t, res, "")
 	})
 
 	t.Run("same_name_in_other_module_cannot_hide_edit_in_checked_module", func(t *testing.T) {

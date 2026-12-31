@@ -21,6 +21,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/rustproof"
 	"github.com/mattpjohnston/latis/internal/smtcert"
 	"github.com/mattpjohnston/latis/internal/sshdiff"
+	"github.com/mattpjohnston/latis/internal/testutil"
 	"github.com/mattpjohnston/latis/internal/tofudiff"
 )
 
@@ -147,6 +148,7 @@ func TestCLIProofLean(t *testing.T) {
 	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled {
 		t.Fatalf("unexpected lean no-exec result: %+v", noExecParsed)
 	}
+	testutil.CheckRepair(t, noExecParsed, "solver_unknown", "proof lean "+model.ShellArg(standaloneDir), "--no-exec")
 
 	// Without lake on PATH, non-no-exec reports checker_unavailable (exit 1).
 	if _, lookErr := exec.LookPath("lake"); lookErr != nil {
@@ -159,6 +161,7 @@ func TestCLIProofLean(t *testing.T) {
 		if unavailParsed.Outcome != model.OutcomeUnknown || unavailParsed.ReasonCode != model.ReasonCheckerUnavailable {
 			t.Fatalf("unexpected lean unavailable result: %+v", unavailParsed)
 		}
+		testutil.CheckRepair(t, unavailParsed, "solver_unknown", "proof lean "+model.ShellArg(standaloneDir))
 	}
 
 	// Git repo anti-drift catches weakened theorem signature even under --no-exec.
@@ -191,6 +194,11 @@ func TestCLIProofLean(t *testing.T) {
 		driftParsed.Counterexample == nil {
 		t.Fatalf("expected disproven/spec_weakened with counterexample, got %+v", driftParsed)
 	}
+	testutil.CheckRepair(t, driftParsed, "spec_weakened",
+		"proof lean "+model.ShellArg(filepath.Join(repo, "formal")),
+		"--repo "+model.ShellArg(repo),
+		"--no-exec",
+	)
 
 	// Full-tree import completeness: unimported Scratch.lean fails closed even under --no-exec.
 	unimportedDir := filepath.Join(tmp, "unimported-lean")
@@ -208,6 +216,7 @@ func TestCLIProofLean(t *testing.T) {
 	if unimpParsed.Outcome != model.OutcomeFailed || unimpParsed.ReasonCode != model.ReasonCertificateInvalid || len(unimpParsed.UnimportedModules) != 1 || unimpParsed.UnimportedModules[0].File != "Scratch.lean" {
 		t.Fatalf("expected failed/certificate_invalid with Scratch.lean unimported, got %+v", unimpParsed)
 	}
+	testutil.CheckRepair(t, unimpParsed, "reachable_violation", "proof lean "+model.ShellArg(unimportedDir), "--no-exec")
 
 	// Invalid --roots exits 2.
 	assertExitCode(t, runLatis(t, tmp, "proof", "lean", standaloneDir, "--roots", "bad-module", "--no-exec"), 2)
@@ -247,6 +256,23 @@ func TestCLIProofLean(t *testing.T) {
 	if witnessParsed.Outcome != model.OutcomeUnknown || witnessParsed.ReasonCode != model.ReasonExecDisabled {
 		t.Fatalf("expected unknown/exec_disabled when unconditional witness and imports pass under --no-exec, got %+v", witnessParsed)
 	}
+	testutil.CheckRepair(t, witnessParsed, "solver_unknown",
+		"proof lean "+model.ShellArg(witnessDir),
+		"--roots Root",
+		"--require-witnesses",
+		"--no-exec",
+	)
+
+	// Directory path containing $(id) is shell-quoted in Verify.
+	quotedLeanDir := filepath.Join(tmp, "lean;$(id)")
+	writeTestFile(t, quotedLeanDir, "Demo.lean", "theorem id_eq (x : Nat) : x = x := rfl\n")
+	quotedLeanRes := runLatis(t, tmp, "proof", "lean", quotedLeanDir, "--no-exec", "--json")
+	assertExitCode(t, quotedLeanRes, 1)
+	var quotedLeanParsed lean4.Result
+	if err := json.Unmarshal([]byte(quotedLeanRes.stdout), &quotedLeanParsed); err != nil {
+		t.Fatalf("unmarshal quoted lean JSON: %v\n%s", err, quotedLeanRes.stdout)
+	}
+	testutil.CheckRepair(t, quotedLeanParsed, "solver_unknown", "proof lean '"+quotedLeanDir+"'", "--no-exec")
 }
 
 func TestCLIProofQuint(t *testing.T) {
@@ -269,6 +295,18 @@ func TestCLIProofQuint(t *testing.T) {
 	if noExecParsed.Outcome != model.OutcomeUnknown || noExecParsed.ReasonCode != model.ReasonExecDisabled {
 		t.Fatalf("unexpected quint no-exec result: %+v", noExecParsed)
 	}
+	testutil.CheckRepair(t, noExecParsed, "solver_unknown", "proof quint "+model.ShellArg(standaloneDir), "--no-exec")
+
+	// Standalone vacuous invariant reports reachable_violation and quotes $(id) path.
+	vacDir := filepath.Join(tmp, "quint;$(id)")
+	writeTestFile(t, vacDir, "Spec.qnt", "module Spec { val safetyInv = true }\n")
+	vacRes := runLatis(t, tmp, "proof", "quint", vacDir, "--no-exec", "--json")
+	assertExitCode(t, vacRes, 1)
+	var vacParsed quintgate.Result
+	if err := json.Unmarshal([]byte(vacRes.stdout), &vacParsed); err != nil {
+		t.Fatalf("unmarshal quint vacuous JSON: %v\n%s", err, vacRes.stdout)
+	}
+	testutil.CheckRepair(t, vacParsed, "reachable_violation", "proof quint '"+vacDir+"'", "--no-exec")
 
 	// Without quint on PATH, non-no-exec reports checker_unavailable (exit 1).
 	if _, lookErr := exec.LookPath("quint"); lookErr != nil {
@@ -281,6 +319,7 @@ func TestCLIProofQuint(t *testing.T) {
 		if unavailParsed.Outcome != model.OutcomeUnknown || unavailParsed.ReasonCode != model.ReasonCheckerUnavailable {
 			t.Fatalf("unexpected quint unavailable result: %+v", unavailParsed)
 		}
+		testutil.CheckRepair(t, unavailParsed, "solver_unknown", "proof quint "+model.ShellArg(standaloneDir))
 	}
 
 	// Git repo anti-drift and vacuity catch weakened/vacuous invariants even under --no-exec.
@@ -320,6 +359,12 @@ func TestCLIProofQuint(t *testing.T) {
 			parsed.Counterexample == nil {
 			t.Fatalf("expected disproven/spec_weakened with counterexample for %s, got %+v", branch, parsed)
 		}
+		testutil.CheckRepair(t, parsed, "spec_weakened",
+			"proof quint "+model.ShellArg(filepath.Join(repo, "specs")),
+			"--invariants safetyInv",
+			"--repo "+model.ShellArg(repo),
+			"--no-exec",
+		)
 	}
 
 	// verify-step wires --quint-dir / --quint-invariants / --quint-max-steps into ProofConfig and catches drift.
@@ -1005,6 +1050,11 @@ func TestCLIProofQuintModelChangesDisclosureAndGating(t *testing.T) {
 	if !strings.Contains(txtRes.stdout, "Model changed since base (result covers head model only; owner review required)") {
 		t.Fatalf("expected prominent model-changed banner in standalone text output:\n%s", txtRes.stdout)
 	}
+	for _, want := range []string{"  Triage: model_changed\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof quint "} {
+		if !strings.Contains(txtRes.stdout, want) {
+			t.Errorf("standalone quint text output missing %q:\n%s", want, txtRes.stdout)
+		}
+	}
 	jsonRes := runWithFakeQuint("proof", "quint", "specs", "--repo", repo, "--base", "main", "--head", "gutted", "--invariants", "safetyInv", "--json")
 	assertExitCode(t, jsonRes, 0)
 	var parsed quintgate.Result
@@ -1014,6 +1064,11 @@ func TestCLIProofQuintModelChangesDisclosureAndGating(t *testing.T) {
 	if parsed.Outcome != model.OutcomeProven || len(parsed.ModelChanges) == 0 || !slices.Contains(parsed.Obligation.Assumptions, receipt.ModelChangedAssumption) {
 		t.Fatalf("unexpected standalone quint JSON result: %+v", parsed)
 	}
+	testutil.CheckRepair(t, parsed, "model_changed",
+		"proof quint "+model.ShellArg(filepath.Join(repo, "specs")),
+		"--invariants safetyInv",
+		"--repo "+model.ShellArg(repo),
+	)
 
 	// `latis verify-step` fails closed (exit 1, verdict review_required) on gutted model without --approve-model-changes.
 	rcptUnapproved := filepath.Join(tmp, "unapproved.receipt.json")
@@ -1112,6 +1167,11 @@ func TestCLIProofLeanModelChangesDisclosureAndGating(t *testing.T) {
 		!strings.Contains(txtRes.stdout, "IsSafe") {
 		t.Fatalf("expected warning banner and IsSafe in standalone text output:\n%s", txtRes.stdout)
 	}
+	for _, want := range []string{"  Triage: model_changed\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof lean "} {
+		if !strings.Contains(txtRes.stdout, want) {
+			t.Errorf("standalone lean text output missing %q:\n%s", want, txtRes.stdout)
+		}
+	}
 	jsonRes := runWithFakeLean("proof", "lean", "formal", "--repo", repo, "--base", "main", "--head", "weak-def", "--json")
 	assertExitCode(t, jsonRes, 0)
 	var parsed lean4.Result
@@ -1121,6 +1181,13 @@ func TestCLIProofLeanModelChangesDisclosureAndGating(t *testing.T) {
 	if parsed.Outcome != model.OutcomeProven || len(parsed.ModelChanges) != 1 || parsed.ModelChanges[0].QualifiedName != "IsSafe" ||
 		!slices.Contains(parsed.Obligation.Assumptions, receipt.ModelChangedAssumption) {
 		t.Fatalf("unexpected standalone lean JSON result: %+v", parsed)
+	}
+	testutil.CheckRepair(t, parsed, "model_changed",
+		"proof lean "+model.ShellArg(filepath.Join(repo, "formal")),
+		"--repo "+model.ShellArg(repo),
+	)
+	if strings.Contains(parsed.Verify, "latis-proof-lean-wt-") {
+		t.Fatalf("standalone lean Verify leaked detached worktree path: %q", parsed.Verify)
 	}
 
 	// Proof-body-only edit emits zero model_changes.
@@ -1133,6 +1200,7 @@ func TestCLIProofLeanModelChangesDisclosureAndGating(t *testing.T) {
 	if cleanParsed.Outcome != model.OutcomeProven || len(cleanParsed.ModelChanges) != 0 {
 		t.Fatalf("expected clean proven result with zero model_changes on proof-only edit, got %+v", cleanParsed)
 	}
+	testutil.CheckRepair(t, cleanParsed, "")
 
 	// `latis verify-step` fails closed (exit 1, review_required) on weakened def without --approve-model-changes.
 	rcptUnapproved := filepath.Join(tmp, "lean-unapproved.receipt.json")

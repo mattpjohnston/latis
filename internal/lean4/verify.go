@@ -70,6 +70,70 @@ type loadedProject struct {
 	toolchain            string
 }
 
+func (opts *Options) repairHints(
+	outcome model.CheckOutcome,
+	reason model.ReasonCode,
+	hasDrift, hasAxiomViolations, hasSorriesOrMeta, hasUnimported, hasModelChanges bool,
+) model.RepairHints {
+	if outcome.IsSatisfied() && !hasModelChanges {
+		return model.RepairHints{}
+	}
+	cmd := model.ProofCommand{
+		Name: "lean", Path: opts.ProjectDir, Repo: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA,
+		NoExec: opts.NoExec, ObligationID: opts.ObligationID,
+	}
+	// Git mode may build in a detached temp worktree; anchor the rerun to the repository path.
+	if opts.RepoRoot != "" {
+		cmd.Path = ""
+		if opts.RelDir != "" && opts.RelDir != "." {
+			cmd.Path = filepath.Join(opts.RepoRoot, filepath.FromSlash(opts.RelDir))
+		}
+	}
+	var args []string
+	if len(opts.ApprovedAxioms) > 0 {
+		args = append(args, "--axioms", strings.Join(opts.ApprovedAxioms, ","))
+	}
+	if len(opts.RootModules) > 0 {
+		args = append(args, "--roots", strings.Join(opts.RootModules, ","))
+	}
+	if opts.RequireWitnesses {
+		args = append(args, "--require-witnesses")
+	}
+	h := model.RepairHints{Verify: cmd.Rerun(args...), Triage: model.TriageSolverUnknown}
+	switch {
+	case outcome.IsSatisfied() && hasModelChanges:
+		h.Triage = model.TriageModelChanged
+		h.Fix = "Review the disclosed model_changes and either restore the base definitions or run latis verify-step --approve-model-changes if authorized."
+		h.Breaks = "Approving accepts verification over the modified Lean model definitions rather than the base model."
+	case reason == model.ReasonSpecWeakened || hasDrift:
+		h.Triage = model.TriageSpecWeakened
+		h.Fix = "Restore the tracked base theorem signatures and remove any unapproved axioms."
+		h.Breaks = "Existing proofs may need updates to establish the original theorem statements."
+	case hasAxiomViolations:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Eliminate unapproved or sorry axioms from the reported theorems, or restore the approved axiom list if authorized."
+		h.Breaks = "Removing custom axioms may require constructive proofs or additional lemmas."
+	case hasSorriesOrMeta:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Replace sorry/admit placeholders and remove forbidden metaprogramming, init, or FFI constructs."
+		h.Breaks = "Incomplete theorems will fail lake build until fully proved."
+	case hasUnimported:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Import the reported modules from a verified root module, pass --roots explicitly, or remove unused .lean files."
+		h.Breaks = "Importing extra modules includes their declarations and axioms in the build and audit."
+	case reason == model.ReasonExecDisabled || reason == model.ReasonCheckerUnavailable:
+		h.Fix = "Run lake build and #print axioms in a trusted environment with execution enabled."
+		h.Breaks = "This executes the external Lake and Lean toolchain on the project."
+	case reason == model.ReasonSolverBudgetExhausted:
+		h.Fix = "Split heavy proof tactics or increase the verification timeout so lake build and axiom checks complete."
+		h.Breaks = "Longer verification timeouts increase CI run duration."
+	default:
+		h.Fix = "Resolve the reported Lean build, witness, or project configuration diagnostics and re-verify."
+		h.Breaks = "Updating proof files or Lake configuration may require rebuilding dependent modules."
+	}
+	return h
+}
+
 // VerifyProject runs the Lean 4 theorem-signature anti-drift gate, static sorry/admit
 // scan, optional lake build, and `#print axioms` verification, returning a structured
 // Result with a receipt-ready ObligationEntry.
@@ -140,7 +204,16 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			}
 		}
 		return Result{
-			Schema:              SchemaVersion,
+			Schema: SchemaVersion,
+			RepairHints: opts.repairHints(
+				outcome,
+				reason,
+				len(drift) > 0,
+				len(axiomViolations) > 0,
+				len(headProj.sorries) > 0 || len(headProj.forbiddenMeta) > 0,
+				len(modAudit.unimported) > 0,
+				len(modelChanges) > 0,
+			),
 			Outcome:             outcome,
 			ReasonCode:          reason,
 			Summary:             summary,

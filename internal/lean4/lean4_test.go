@@ -806,6 +806,7 @@ exit 2
 		if res.Outcome != model.OutcomeProven {
 			t.Fatalf("Outcome = %q (reason %q, summary %q), want proven", res.Outcome, res.ReasonCode, res.Summary)
 		}
+		testutil.CheckRepair(t, res, "")
 		capturedBytes, readErr := os.ReadFile(stdinCapture)
 		if readErr != nil {
 			t.Fatalf("read captured stdin: %v", readErr)
@@ -873,6 +874,7 @@ exit 2
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonCheckerUnavailable {
 			t.Fatalf("got (%q, %q), want (unknown, checker_unavailable)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
 		if res.Obligation.Coverage.CompleteForScope {
 			t.Errorf("expected CompleteForScope=false")
 		}
@@ -890,6 +892,7 @@ exit 2
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonExecDisabled {
 			t.Fatalf("got (%q, %q), want (unknown, exec_disabled)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir), "--no-exec")
 	})
 
 	t.Run("static sorry fails even with NoExec", func(t *testing.T) {
@@ -904,6 +907,7 @@ exit 2
 		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("got (%q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir), "--no-exec")
 	})
 
 	t.Run("sorryAx rejected even when caller passes sorryAx in ApprovedAxioms", func(t *testing.T) {
@@ -933,6 +937,7 @@ fi
 		if len(res.AxiomViolations) == 0 || res.AxiomViolations[0].Kind != "sorry_axiom" {
 			t.Errorf("expected sorry_axiom violation, got %+v", res.AxiomViolations)
 		}
+		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir), "--axioms 'propext,sorryAx'")
 	})
 
 	t.Run("unapproved axiom Lean.ofReduceBool rejected", func(t *testing.T) {
@@ -958,6 +963,7 @@ fi
 		if len(res.AxiomViolations) != 1 || res.AxiomViolations[0].Axiom != "Lean.ofReduceBool" {
 			t.Errorf("expected Lean.ofReduceBool violation, got %+v", res.AxiomViolations)
 		}
+		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir))
 	})
 
 	t.Run("lake build emitting declaration uses sorry fails closed", func(t *testing.T) {
@@ -979,6 +985,7 @@ exit 0
 		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("got (%q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
 	})
 
 	t.Run("missing theorem in print axioms output fails closed", func(t *testing.T) {
@@ -1005,6 +1012,7 @@ fi
 		if len(res.AxiomViolations) != 1 || res.AxiomViolations[0].Kind != "missing_axiom_report" || res.AxiomViolations[0].Theorem != "t2" {
 			t.Errorf("expected missing_axiom_report for t2, got %+v", res.AxiomViolations)
 		}
+		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir))
 	})
 
 	t.Run("private-only theorem project fails closed as incomplete_inputs after clean audit", func(t *testing.T) {
@@ -1046,6 +1054,7 @@ exit 1
 		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("got (%q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
 		if !strings.Contains(res.BuildOutput, "type mismatch") {
 			t.Errorf("expected BuildOutput to include compiler error, got %q", res.BuildOutput)
 		}
@@ -1065,6 +1074,7 @@ exit 1
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonSolverBudgetExhausted {
 			t.Fatalf("got (%q, %q), want (unknown, solver_budget_exhausted)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
 	})
 
 	t.Run("symlinked lean file inside project dir is rejected", func(t *testing.T) {
@@ -1087,6 +1097,7 @@ exit 1
 		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("got (%q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode)
 		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir), "--no-exec")
 	})
 
 	t.Run("metaprogramming elab initialize and FFI override attributes fail closed", func(t *testing.T) {
@@ -1129,6 +1140,7 @@ exit 1
 				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
 				}
+				testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir), "--no-exec")
 			})
 		}
 	})
@@ -2138,6 +2150,13 @@ func TestVerifyProjectGitAntiDriftPriority(t *testing.T) {
 	if len(resDrift.DriftViolations) != 2 {
 		t.Errorf("expected 2 drift violations (signature changed + new axiom), got %+v", resDrift.DriftViolations)
 	}
+	testutil.CheckRepair(t, resDrift, "spec_weakened",
+		"proof lean "+model.ShellArg(filepath.Join(repoDir, "proofs")),
+		"--repo "+model.ShellArg(repoDir),
+		"--base "+baseSHA,
+		"--head "+weakenedSHA,
+		"--no-exec",
+	)
 
 	// Commit 4: zero-hash raw string r"\" desync attack MUST be caught as disproven/spec_weakened.
 	rawStrDesync := "namespace Spec\ndef pad1 := r\"\\\"\ntheorem safety (n : Nat) : True := trivial\n/- \"\ntheorem safety (n : Nat) : n + 0 = n := Nat.add_zero n\n-- -/\nend Spec\n"
@@ -2544,5 +2563,84 @@ func TestRenderTextEscapesANSIAndNewlines(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("lean4.RenderText missing escaped sequence %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestVerifyProjectRepairHintsUnimportedQuotingAndRenderText(t *testing.T) {
+	t.Parallel()
+
+	// Unimported module with $(id) directory name produces reachable_violation and POSIX-quoted flags.
+	quotedDir := filepath.Join(t.TempDir(), "lean;$(id)")
+	for rel, content := range map[string]string{
+		"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Root\n",
+		"Root.lean":     "theorem root_ok : True := trivial\n",
+		"Scratch.lean":  "theorem orphan_ok : True := trivial\n",
+	} {
+		full := filepath.Join(quotedDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	unimp := lean4.VerifyProject(t.Context(), lean4.Options{
+		ProjectDir:       quotedDir,
+		ApprovedAxioms:   []string{"propext"},
+		RootModules:      []string{"Root"},
+		RequireWitnesses: true,
+		ObligationID:     "lean4.quoted.check",
+		NoExec:           true,
+	})
+	if unimp.Outcome != model.OutcomeFailed || unimp.ReasonCode != model.ReasonCertificateInvalid || len(unimp.UnimportedModules) != 1 {
+		t.Fatalf("expected failed/certificate_invalid with 1 unimported module, got %+v", unimp)
+	}
+	testutil.CheckRepair(t, unimp, "reachable_violation",
+		"proof lean "+model.ShellArg(quotedDir),
+		"--axioms propext",
+		"--roots Root",
+		"--require-witnesses",
+		"--obligation-id lean4.quoted.check",
+		"--no-exec",
+	)
+	if !strings.Contains(unimp.Verify, "'"+quotedDir+"'") {
+		t.Fatalf("expected POSIX single-quoted $(id) path in Verify, got %q", unimp.Verify)
+	}
+	rendered := lean4.RenderText(unimp)
+	for _, want := range []string{"  Triage: reachable_violation\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof lean "} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("RenderText missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// Git mode at repo root with a detached temp worktree ProjectDir must NOT leak the temp worktree path.
+	repoDir := filepath.Join(t.TempDir(), "repo;$(id)")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit(t, repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+		t.Fatalf("write Demo.lean: %v", err)
+	}
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base")
+	sha := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	resRootGit := lean4.VerifyProject(t.Context(), lean4.Options{
+		ProjectDir: "/tmp/latis-proof-lean-wt-ephemeral/checkout",
+		RepoRoot:   repoDir,
+		BaseSHA:    sha,
+		HeadSHA:    sha,
+		NoExec:     true,
+	})
+	testutil.CheckRepair(t, resRootGit, "solver_unknown",
+		"--repo "+model.ShellArg(repoDir),
+		"--base "+sha,
+		"--head "+sha,
+		"--no-exec",
+	)
+	if strings.Contains(resRootGit.Verify, "latis-proof-lean-wt-ephemeral") {
+		t.Fatalf("Verify must not leak ephemeral worktree path: %q", resRootGit.Verify)
 	}
 }

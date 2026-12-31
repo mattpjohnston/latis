@@ -65,6 +65,72 @@ type loadedProject struct {
 	decls []Declaration
 }
 
+func (opts *Options) repairHints(
+	outcome model.CheckOutcome,
+	reason model.ReasonCode,
+	invariants []string,
+	inductiveInv string,
+	hasVacuity, hasModelChanges, failedInductive bool,
+) model.RepairHints {
+	if outcome.IsSatisfied() && !hasModelChanges {
+		return model.RepairHints{}
+	}
+	cmd := model.ProofCommand{
+		Name: "quint", Path: opts.ProjectDir, Repo: opts.RepoRoot, Base: opts.BaseSHA, Head: opts.HeadSHA,
+		NoExec: opts.NoExec, ObligationID: opts.ObligationID,
+	}
+	// A relative spec path could resolve under the caller's subdirectory.
+	if opts.RepoRoot != "" {
+		cmd.Path = ""
+		if opts.RelDir != "" && opts.RelDir != "." {
+			cmd.Path = filepath.Join(opts.RepoRoot, filepath.FromSlash(opts.RelDir))
+		}
+	}
+	var args []string
+	if len(invariants) > 0 {
+		args = append(args, "--invariants", strings.Join(invariants, ","))
+	}
+	if opts.MaxSteps > 0 {
+		args = append(args, "--max-steps", strconv.Itoa(opts.MaxSteps))
+	}
+	if inductiveInv != "" {
+		args = append(args, "--inductive-invariant", inductiveInv)
+	}
+	h := model.RepairHints{Verify: cmd.Rerun(args...), Triage: model.TriageSolverUnknown}
+	switch {
+	case outcome.IsSatisfied() && hasModelChanges:
+		h.Triage = model.TriageModelChanged
+		h.Fix = "Review the disclosed model_changes and either restore the base transition model or run latis verify-step --approve-model-changes if authorized."
+		h.Breaks = "Approving accepts verification over the modified transition model rather than the base model."
+	case hasVacuity:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Replace the vacuous or missing invariant with a non-trivial state predicate."
+		h.Breaks = "The transition model may fail once the non-trivial invariant is checked."
+	case reason == model.ReasonSpecWeakened:
+		h.Triage = model.TriageSpecWeakened
+		h.Fix = "Restore the tracked base invariants, temporal properties and assumptions."
+		h.Breaks = "The transition model may need updates to satisfy the original specification."
+	case reason == model.ReasonCounterexampleFound && failedInductive:
+		h.Triage = model.TriageSolverUnknown
+		h.Fix = "Run a bounded quint check from init to determine whether this state is reachable before editing invariants."
+		h.Breaks = "Bounded model checking explores only up to the chosen step depth."
+	case reason == model.ReasonCounterexampleFound:
+		h.Triage = model.TriageReachableViolation
+		h.Fix = "Fix the failing transition action or guard shown in the counterexample trace and re-verify."
+		h.Breaks = "Restricting transitions may block previously allowed state changes or require updating callers."
+	case reason == model.ReasonExecDisabled || reason == model.ReasonCheckerUnavailable:
+		h.Fix = "Run quint typecheck and verify in a trusted environment with execution enabled."
+		h.Breaks = "This executes the external Quint and Apalache or TLC checker toolchain."
+	case reason == model.ReasonSolverBudgetExhausted:
+		h.Fix = "Bound the state space, lower --max-steps, or split verification into smaller modules or properties."
+		h.Breaks = "A smaller bound checks fewer reachable states."
+	default:
+		h.Fix = "Fix the Quint specification syntax, imports, or checker diagnostics and re-verify."
+		h.Breaks = "Changing specification declarations or imports may require updating dependent modules."
+	}
+	return h
+}
+
 // VerifyProject runs base-ref Quint spec anti-drift, static vacuity and syntax
 // checks, and optional external `quint typecheck` + `quint verify` execution
 // inside an isolated snapshot materialized strictly from the inspected bytes.
@@ -100,6 +166,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	var vacuity []VacuityViolation
 	var ce *model.Counterexample
 	var combined strings.Builder
+	var failedInductive bool
 	verMode := "bounded"
 
 	finalize := func(
@@ -146,6 +213,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		}
 		return Result{
 			Schema:              SchemaVersion,
+			RepairHints:         opts.repairHints(outcome, reason, invariants, inductiveInv, len(vacuity) > 0, len(modelChanges) > 0, failedInductive),
 			Outcome:             outcome,
 			ReasonCode:          reason,
 			Summary:             summary,
@@ -360,6 +428,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		trace, traceSHA, itfExists, itfErr := readConfinedITFTrace(itfDir, itfName)
 		isDeadlock := hasDeadlockMarker(out)
 		if (itfExists && itfErr == nil) || isDeadlock || hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
+			failedInductive = inv.inductive
 			kind, headResult := "invariant_violation", "invariant violated"
 			summary := fmt.Sprintf("quint verify found counterexample for %s", verifyTargetLabel(inv))
 			if isDeadlock {
@@ -470,9 +539,10 @@ func materializeSnapshot(proj loadedProject) (string, error) {
 }
 
 type verifyInvocation struct {
-	relFile  string
-	property string
-	args     []string
+	relFile   string
+	property  string
+	inductive bool
+	args      []string
 }
 
 func buildVerifyInvocations(proj loadedProject, invariants []string, maxSteps int, inductiveInv string) ([]verifyInvocation, error) {
@@ -491,9 +561,10 @@ func buildVerifyInvocations(proj loadedProject, invariants []string, maxSteps in
 			args = append(args, "--max-steps="+strconv.Itoa(maxSteps))
 		}
 		out = append(out, verifyInvocation{
-			relFile:  d.File,
-			property: d.FullName,
-			args:     args,
+			relFile:   d.File,
+			property:  d.FullName,
+			inductive: flagName == "--inductive-invariant",
+			args:      args,
 		})
 	}
 
