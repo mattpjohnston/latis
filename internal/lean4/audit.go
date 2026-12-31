@@ -155,9 +155,25 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 	if err != nil {
 		return lakeProjectConfig{}, fmt.Errorf("parse %s targets: %w", relPath, err)
 	}
+	braceDepth := 0
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.kind != tokIdent || (i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == ".") {
+		if tok.kind == tokPunct && tok.text == "{" {
+			braceDepth++
+			continue
+		}
+		if tok.kind == tokPunct && tok.text == "}" {
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			continue
+		}
+		if tok.kind != tokIdent {
+			continue
+		}
+		isAssign := i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == ":="
+		isTyped := i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == ":"
+		if braceDepth == 0 && !isAssign && !isTyped && i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == "." {
 			continue
 		}
 		segs := splitCleanLeanSegments(tok.text)
@@ -168,7 +184,7 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 		if !isLakeDirConfigKey(last) {
 			continue
 		}
-		if i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == ":=" {
+		if isAssign {
 			nextIdx, _, dirErr := parseLakeLeanDirField(relPath, tokens, i, last)
 			if dirErr != nil {
 				return lakeProjectConfig{}, dirErr
@@ -177,9 +193,19 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 			continue
 		}
 		// Dotted reads such as `p.buildDir` or `ws.root.buildDir` lex as a single
-		// multi-segment identifier; dotted `:=` assignments are already checked above.
-		if len(segs) > 1 {
-			continue
+		// multi-segment identifier; only allow them outside struct literals,
+		// type annotations, and declaration heads.
+		if len(segs) > 1 && braceDepth == 0 && !isTyped {
+			prevDecl := false
+			if i > 0 && tokens[i-1].kind == tokIdent && !tokens[i-1].isGuillemet {
+				switch tokens[i-1].text {
+				case "def", "abbrev", "opaque", "instance", "let", "letI", "let_fun", "theorem", "lemma":
+					prevDecl = true
+				}
+			}
+			if !prevDecl {
+				continue
+			}
 		}
 		return lakeProjectConfig{}, fmt.Errorf("unsupported %s expression in %s at line %d", last, relPath, tok.line)
 	}

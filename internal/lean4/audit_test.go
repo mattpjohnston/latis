@@ -2667,6 +2667,21 @@ fi
 				lakefile: "lakefile.lean",
 				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { toPackageConfig.buildDir := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
 			},
+			{
+				name:     "lean_dotted_typed_brace_field_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { toPackageConfig.buildDir : System.FilePath := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dotted_def_typed_and_brace_shorthand_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef toPackageConfig.buildDir : System.FilePath := \"../prebuilt\"\ndef cfg : PackageConfig := { name := `demo, toPackageConfig.buildDir }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_space_before_dot_assignment_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  toPackageConfig .buildDir := \"../prebuilt\"\nlean_lib Demo\n",
+			},
 		}
 		for _, tc := range badDirCases {
 			t.Run(tc.name, func(t *testing.T) {
