@@ -2,6 +2,8 @@ package quintgate
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,61 +64,74 @@ type canonicalITFItem struct {
 // counterexample trace and compresses states into an initial full state followed by
 // per-step canonical deltas bounded to MaxBuildOutputBytes serialized JSON.
 func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
+	trace, _, err := parseITFTraceWithDigest(raw)
+	return trace, err
+}
+
+func parseITFTraceWithDigest(raw []byte) (*DeltaTrace, string, error) {
 	if int64(len(raw)) > MaxITFBytes {
-		return nil, errITFLimit
+		return nil, "", errITFLimit
 	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) || !json.Valid(raw) {
-		return nil, errInvalidITF
+		return nil, "", errInvalidITF
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	decoded, err := decodeStrictITFToken(dec, 0)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, trailErr := dec.Token(); !errors.Is(trailErr, io.EOF) {
-		return nil, errInvalidITF
+		return nil, "", errInvalidITF
 	}
 
 	root, ok := decoded.(map[string]any)
 	if !ok {
-		return nil, errInvalidITF
+		return nil, "", errInvalidITF
 	}
 
 	if rawMeta, hasMeta := root["#meta"]; hasMeta {
 		metaObj, metaOK := rawMeta.(map[string]any)
 		if !metaOK {
-			return nil, errInvalidITF
+			return nil, "", errInvalidITF
 		}
 		if rawFmt, hasFmt := metaObj["format"]; hasFmt {
 			if fmtStr, fmtOK := rawFmt.(string); !fmtOK || fmtStr != "ITF" {
-				return nil, errInvalidITF
+				return nil, "", errInvalidITF
 			}
 		}
 	}
 
-	varSet := make(map[string]struct{})
+	varSet := make(map[string]any)
 	if rawVars, hasVars := root["vars"]; hasVars {
 		varArr, varsOK := rawVars.([]any)
 		if !varsOK || len(varArr) > maxITFFieldsPerState {
-			return nil, errInvalidITF
+			return nil, "", errInvalidITF
 		}
 		for _, item := range varArr {
 			name, nameOK := item.(string)
 			if !nameOK {
-				return nil, errInvalidITF
+				return nil, "", errInvalidITF
 			}
 			if name != "#meta" {
-				varSet[name] = struct{}{}
+				varSet[name] = nil
 			}
 		}
 	}
 
 	rawStates, statesOK := root["states"].([]any)
 	if !statesOK || len(rawStates) == 0 || len(rawStates) > maxITFStates {
-		return nil, errInvalidITF
+		return nil, "", errInvalidITF
 	}
+
+	// Stream the full untruncated canonical trace (excluding #meta.description) into SHA-256.
+	h := sha256.New()
+	var hbuf bytes.Buffer
+	hbuf.WriteString(`{"format":"ITF","step_count":`)
+	hbuf.WriteString(strconv.Itoa(len(rawStates)))
+	hbuf.WriteString(`,"steps":[`)
+	_, _ = h.Write(hbuf.Bytes())
 
 	steps := make([]ITFTraceStep, 0, min(len(rawStates), 32))
 	var prevCanon map[string]string
@@ -126,54 +141,50 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 	for i, rawState := range rawStates {
 		stateObj, objOK := rawState.(map[string]any)
 		if !objOK {
-			return nil, errInvalidITF
+			return nil, "", errInvalidITF
 		}
 
 		stepIndex, action := i, ""
-		fieldCount := len(stateObj)
 		if rawStateMeta, hasMeta := stateObj["#meta"]; hasMeta {
-			fieldCount--
+			delete(stateObj, "#meta")
 			metaObj, metaOK := rawStateMeta.(map[string]any)
 			if !metaOK {
-				return nil, errInvalidITF
+				return nil, "", errInvalidITF
 			}
 			if rawIdx, hasIdx := metaObj["index"]; hasIdx {
 				num, numOK := rawIdx.(json.Number)
 				if !numOK || !isUnsignedDecimalInt(string(num)) {
-					return nil, errInvalidITF
+					return nil, "", errInvalidITF
 				}
 				n, parseErr := strconv.ParseInt(string(num), 10, 64)
 				if parseErr != nil || n < 0 || n > maxSafeJSONInt || n > int64(math.MaxInt) {
-					return nil, errInvalidITF
+					return nil, "", errInvalidITF
 				}
 				stepIndex = int(n)
 			}
 			if rawAct, hasAct := metaObj["action"]; hasAct {
 				actStr, actOK := rawAct.(string)
 				if !actOK {
-					return nil, errInvalidITF
+					return nil, "", errInvalidITF
 				}
 				action = actStr
 			}
 		}
-		if fieldCount > maxITFFieldsPerState {
-			return nil, errITFLimit
+		if len(stateObj) > maxITFFieldsPerState {
+			return nil, "", errITFLimit
 		}
 
-		allKeys := sortedMapKeys(stateObj)
-		normState := make(map[string]any, fieldCount)
-		curCanon := make(map[string]string, fieldCount)
-		for _, k := range allKeys {
-			if k == "#meta" {
-				continue
-			}
+		keys := sortedMapKeys(stateObj)
+		normState := make(map[string]any, len(keys))
+		curCanon := make(map[string]string, len(keys))
+		for _, k := range keys {
 			normVal, valCanon, normErr := normalizeITFValue(stateObj[k], 0)
 			if normErr != nil {
-				return nil, normErr
+				return nil, "", normErr
 			}
 			normState[k] = normVal
 			curCanon[k] = valCanon
-			varSet[k] = struct{}{}
+			varSet[k] = nil
 		}
 
 		if action == "" {
@@ -182,52 +193,83 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 			}
 		}
 
+		var changedKeys, removed []string
+		if i > 0 {
+			for _, k := range keys {
+				if prevVal, existed := prevCanon[k]; !existed || prevVal != curCanon[k] {
+					changedKeys = append(changedKeys, k)
+				}
+			}
+			for k := range prevCanon {
+				if _, exists := curCanon[k]; !exists {
+					removed = append(removed, k)
+				}
+			}
+			sort.Strings(removed)
+		}
+
+		hbuf.Reset()
+		if i > 0 {
+			hbuf.WriteByte(',')
+		}
+		hbuf.WriteByte('{')
+		if action != "" {
+			hbuf.WriteString(`"action":`)
+			hbuf.WriteString(canonicalJSONString(action))
+			hbuf.WriteByte(',')
+		}
+		if i > 0 && len(changedKeys) > 0 {
+			writeCanonSeq(&hbuf, `"changes":{`, changedKeys, curCanon, '}')
+			hbuf.WriteByte(',')
+		}
+		hbuf.WriteString(`"index":`)
+		hbuf.WriteString(strconv.Itoa(stepIndex))
+		if i > 0 && len(removed) > 0 {
+			writeCanonSeq(&hbuf, `,"removed":[`, removed, nil, ']')
+		}
+		if i == 0 && len(keys) > 0 {
+			writeCanonSeq(&hbuf, `,"state":{`, keys, curCanon, '}')
+		}
+		hbuf.WriteByte('}')
+		_, _ = h.Write(hbuf.Bytes())
+
 		if i == 0 {
-			step0, step0Bytes, step0Trunc := buildBoundedStep0(stepIndex, action, allKeys, normState, curCanon)
+			step0, step0Bytes, step0Trunc := buildBoundedStep0(stepIndex, action, keys, normState, curCanon)
 			steps = append(steps, step0)
 			usedBytes = step0Bytes
 			truncated = step0Trunc
 		} else if !truncated {
-			changes := make(map[string]any)
-			estBytes := 16 + len(action)
-			for _, k := range allKeys {
-				if k == "#meta" {
-					continue
-				}
-				if prevVal, existed := prevCanon[k]; !existed || prevVal != curCanon[k] {
-					changes[k] = normState[k]
-					estBytes += len(k) + len(curCanon[k]) + 4
-				}
-			}
-			var removed []string
-			for k := range prevCanon {
-				if _, exists := curCanon[k]; !exists {
-					removed = append(removed, k)
-					estBytes += len(k) + 3
-				}
-			}
-			sort.Strings(removed)
-			if len(changes) == 0 {
-				changes = nil
-			}
-			step := ITFTraceStep{Index: stepIndex, Action: action, Changes: changes, Removed: removed}
-			if usedBytes+1+estBytes > MaxBuildOutputBytes {
-				truncated = true
-			} else if n := jsonLen(step); usedBytes+1+n > MaxBuildOutputBytes {
+			if usedBytes+1+hbuf.Len() > MaxBuildOutputBytes {
 				truncated = true
 			} else {
-				steps = append(steps, step)
-				usedBytes += 1 + n
+				var changes map[string]any
+				if len(changedKeys) > 0 {
+					changes = make(map[string]any, len(changedKeys))
+					for _, k := range changedKeys {
+						changes[k] = normState[k]
+					}
+				}
+				step := ITFTraceStep{Index: stepIndex, Action: action, Changes: changes, Removed: removed}
+				if n := jsonLen(step); usedBytes+1+n > MaxBuildOutputBytes {
+					truncated = true
+				} else {
+					steps = append(steps, step)
+					usedBytes += 1 + n
+				}
 			}
 		}
 		prevCanon = curCanon
 	}
 
-	vars := make([]string, 0, len(varSet))
-	for k := range varSet {
-		vars = append(vars, k)
+	vars := sortedMapKeys(varSet)
+
+	hbuf.Reset()
+	hbuf.WriteByte(']')
+	if len(vars) > 0 {
+		writeCanonSeq(&hbuf, `,"vars":[`, vars, nil, ']')
 	}
-	sort.Strings(vars)
+	hbuf.WriteByte('}')
+	_, _ = h.Write(hbuf.Bytes())
 
 	return &DeltaTrace{
 		Format:    "ITF",
@@ -235,7 +277,22 @@ func ParseITFTrace(raw []byte) (*DeltaTrace, error) {
 		StepCount: len(rawStates),
 		Steps:     steps,
 		Truncated: truncated,
-	}, nil
+	}, "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeCanonSeq(buf *bytes.Buffer, prefix string, items []string, canons map[string]string, closer byte) {
+	buf.WriteString(prefix)
+	for i, s := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString(canonicalJSONString(s))
+		if canons != nil {
+			buf.WriteByte(':')
+			buf.WriteString(canons[s])
+		}
+	}
+	buf.WriteByte(closer)
 }
 
 func jsonLen(v any) int {
@@ -248,16 +305,18 @@ func jsonLen(v any) int {
 
 func buildBoundedStep0(stepIndex int, action string, keys []string, normState map[string]any, curCanon map[string]string) (ITFTraceStep, int, bool) {
 	truncated := false
-	if action != "" && jsonLen(action) > MaxBuildOutputBytes-64 {
-		action = model.TruncateUTF8(action, (MaxBuildOutputBytes-64)/6, "...")
-		truncated = true
+	used := 12 + len(strconv.Itoa(stepIndex)) // [{"index":N}]
+	if action != "" {
+		al := jsonLen(action)
+		if al > MaxBuildOutputBytes-64 {
+			action = model.TruncateUTF8(action, (MaxBuildOutputBytes-64)/6, "...")
+			al = jsonLen(action)
+			truncated = true
+		}
+		used += 10 + al // ,"action":...
 	}
-	used := 2 + jsonLen(ITFTraceStep{Index: stepIndex, Action: action})
 	kept := make(map[string]any, len(keys))
 	for _, k := range keys {
-		if k == "#meta" {
-			continue
-		}
 		extra := 1
 		if len(kept) == 0 {
 			extra = len(`,"state":{}`)
@@ -278,9 +337,6 @@ func buildBoundedStep0(stepIndex int, action string, keys []string, normState ma
 }
 
 func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
-	if depth > maxITFDepth {
-		return nil, errITFLimit
-	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -313,7 +369,7 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 			}
 			obj[key] = val
 		}
-		if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim('}') {
+		if _, endErr := dec.Token(); endErr != nil {
 			return nil, errInvalidITF
 		}
 		return obj, nil
@@ -326,7 +382,7 @@ func decodeStrictITFToken(dec *json.Decoder, depth int) (any, error) {
 			}
 			arr = append(arr, elem)
 		}
-		if endTok, endErr := dec.Token(); endErr != nil || endTok != json.Delim(']') {
+		if _, endErr := dec.Token(); endErr != nil {
 			return nil, errInvalidITF
 		}
 		return arr, nil
@@ -353,20 +409,18 @@ func isUnsignedDecimalInt(s string) bool {
 	return true
 }
 
-func canonicalJSONString(s string) (string, error) {
+func canonicalJSONString(s string) string {
 	for i := range len(s) {
 		c := s[i]
 		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
 			var buf bytes.Buffer
 			enc := json.NewEncoder(&buf)
 			enc.SetEscapeHTML(false)
-			if err := enc.Encode(s); err != nil {
-				return "", err
-			}
-			return strings.TrimSuffix(buf.String(), "\n"), nil
+			_ = enc.Encode(s)
+			return strings.TrimSuffix(buf.String(), "\n")
 		}
 	}
-	return `"` + s + `"`, nil
+	return `"` + s + `"`
 }
 
 func normalizeITFSlice(elems []any, depth int) ([]any, string, error) {
@@ -393,8 +447,7 @@ func normalizeITFValue(v any, depth int) (any, string, error) {
 	case bool:
 		return x, strconv.FormatBool(x), nil
 	case string:
-		canon, err := canonicalJSONString(x)
-		return x, canon, err
+		return x, canonicalJSONString(x), nil
 	case json.Number:
 		if n, err := strconv.ParseInt(string(x), 10, 64); err == nil && n >= -maxSafeJSONInt && n <= maxSafeJSONInt {
 			return n, strconv.FormatInt(n, 10), nil
@@ -439,8 +492,7 @@ func normalizeITFValue(v any, depth int) (any, string, error) {
 					if !ok {
 						return nil, "", errInvalidITF
 					}
-					sCanon, err := canonicalJSONString(s)
-					return map[string]any{"#unserializable": s}, `{"#unserializable":` + sCanon + `}`, err
+					return map[string]any{"#unserializable": s}, `{"#unserializable":` + canonicalJSONString(s) + `}`, nil
 				}
 			}
 		}
@@ -453,16 +505,12 @@ func normalizeITFValue(v any, depth int) (any, string, error) {
 			case "#bigint", "#set", "#map", "#tup", "#unserializable":
 				return nil, "", errInvalidITF
 			}
-			kCanon, kErr := canonicalJSONString(k)
-			if kErr != nil {
-				return nil, "", kErr
-			}
 			norm, vCanon, err := normalizeITFValue(x[k], depth+1)
 			if err != nil {
 				return nil, "", err
 			}
 			out[k] = norm
-			entries[i] = kCanon + ":" + vCanon
+			entries[i] = canonicalJSONString(k) + ":" + vCanon
 		}
 		return out, "{" + strings.Join(entries, ",") + "}", nil
 	default:
@@ -545,38 +593,30 @@ func FormatDeltaTraceText(trace *DeltaTrace) string {
 			b.WriteString(model.SanitizeDisplayText(step.Action))
 			b.WriteByte(']')
 		}
-		if i == 0 {
+		var fields map[string]any
+		switch {
+		case i == 0:
 			b.WriteByte(':')
-			keys := sortedMapKeys(step.State)
-			if len(keys) == 0 {
+			if len(step.State) == 0 {
 				b.WriteString("\n  (empty state)")
 				continue
 			}
-			for _, k := range keys {
-				if b.Len() > MaxBuildOutputBytes {
-					break
-				}
-				b.WriteString("\n  ")
-				b.WriteString(model.SanitizeDisplayText(k))
-				b.WriteString(" = ")
-				writeITFValue(&b, step.State[k], 0)
-			}
-			continue
-		}
-
-		if len(step.Changes) == 0 && len(step.Removed) == 0 {
+			fields = step.State
+		case len(step.Changes) == 0 && len(step.Removed) == 0:
 			b.WriteString(" (no state changes)")
 			continue
+		default:
+			b.WriteString(" (changed):")
+			fields = step.Changes
 		}
-		b.WriteString(" (changed):")
-		for _, k := range sortedMapKeys(step.Changes) {
+		for _, k := range sortedMapKeys(fields) {
 			if b.Len() > MaxBuildOutputBytes {
 				break
 			}
 			b.WriteString("\n  ")
 			b.WriteString(model.SanitizeDisplayText(k))
 			b.WriteString(" = ")
-			writeITFValue(&b, step.Changes[k], 0)
+			writeITFValue(&b, fields[k], 0)
 		}
 		for _, k := range step.Removed {
 			if b.Len() > MaxBuildOutputBytes {
@@ -648,48 +688,56 @@ func writeITFValue(b *strings.Builder, v any, depth int) {
 		writeITFList(b, "[", x, "]", depth+1)
 	case map[string]any:
 		if len(x) == 1 {
-			if s, ok := x["#bigint"].(string); ok {
-				b.WriteString(model.SanitizeDisplayText(s))
-				return
-			}
-			if elems, ok := x["#set"].([]any); ok {
-				writeITFList(b, "Set(", elems, ")", depth+1)
-				return
-			}
-			if pairs, ok := x["#map"].([]any); ok {
-				b.WriteString("Map(")
-				for i, entry := range pairs {
-					if b.Len() > MaxBuildOutputBytes {
-						break
+			for k, rawVal := range x {
+				switch k {
+				case "#bigint":
+					if s, ok := rawVal.(string); ok {
+						b.WriteString(model.SanitizeDisplayText(s))
+						return
 					}
-					if i > 0 {
-						b.WriteString(", ")
+				case "#set":
+					if elems, ok := rawVal.([]any); ok {
+						writeITFList(b, "Set(", elems, ")", depth+1)
+						return
 					}
-					if pair, pairOK := entry.([]any); pairOK && len(pair) == 2 {
-						writeITFValue(b, pair[0], depth+1)
-						b.WriteString(" -> ")
-						writeITFValue(b, pair[1], depth+1)
-					} else {
-						writeITFValue(b, entry, depth+1)
+				case "#map":
+					if pairs, ok := rawVal.([]any); ok {
+						b.WriteString("Map(")
+						for i, entry := range pairs {
+							if b.Len() > MaxBuildOutputBytes {
+								break
+							}
+							if i > 0 {
+								b.WriteString(", ")
+							}
+							if pair, pairOK := entry.([]any); pairOK && len(pair) == 2 {
+								writeITFValue(b, pair[0], depth+1)
+								b.WriteString(" -> ")
+								writeITFValue(b, pair[1], depth+1)
+							} else {
+								writeITFValue(b, entry, depth+1)
+							}
+						}
+						b.WriteByte(')')
+						return
+					}
+				case "#tup":
+					if elems, ok := rawVal.([]any); ok {
+						writeITFList(b, "(", elems, ")", depth+1)
+						return
+					}
+				case "#unserializable":
+					if s, ok := rawVal.(string); ok {
+						b.WriteString("<unserializable: ")
+						b.WriteString(model.SanitizeDisplayText(s))
+						b.WriteByte('>')
+						return
 					}
 				}
-				b.WriteByte(')')
-				return
-			}
-			if elems, ok := x["#tup"].([]any); ok {
-				writeITFList(b, "(", elems, ")", depth+1)
-				return
-			}
-			if s, ok := x["#unserializable"].(string); ok {
-				b.WriteString("<unserializable: ")
-				b.WriteString(model.SanitizeDisplayText(s))
-				b.WriteByte('>')
-				return
 			}
 		}
-		keys := sortedMapKeys(x)
 		b.WriteByte('{')
-		for i, k := range keys {
+		for i, k := range sortedMapKeys(x) {
 			if b.Len() > MaxBuildOutputBytes {
 				break
 			}
@@ -714,11 +762,7 @@ func readConfinedITFTrace(itfDir, fileName string) (*DeltaTrace, string, bool, e
 		}
 		return nil, "", true, err
 	}
-	parsed, err := ParseITFTrace(raw)
-	if err != nil {
-		return nil, "", true, err
-	}
-	digest, err := receipt.CanonicalDigest(parsed)
+	parsed, digest, err := parseITFTraceWithDigest(raw)
 	if err != nil {
 		return nil, "", true, err
 	}

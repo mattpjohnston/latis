@@ -358,29 +358,23 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		}
 
 		trace, traceSHA, itfExists, itfErr := readConfinedITFTrace(itfDir, itfName)
-		if itfExists && itfErr == nil {
+		isDeadlock := hasDeadlockMarker(out)
+		if (itfExists && itfErr == nil) || isDeadlock || hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
 			kind, headResult := "invariant_violation", "invariant violated"
 			summary := fmt.Sprintf("quint verify found counterexample for %s", verifyTargetLabel(inv))
-			if hasDeadlockMarker(out) {
+			if isDeadlock {
 				kind, headResult = "deadlock", "deadlock reached"
 				summary = fmt.Sprintf("quint verify found deadlock in %s", inv.relFile)
 			}
-			ce = buildITFCounterexample(obligationID, inv.relFile, inv.property, kind, headResult, trace, traceSHA)
+			if itfExists && itfErr == nil {
+				ce = buildITFCounterexample(obligationID, inv.relFile, inv.property, kind, headResult, trace, traceSHA)
+			} else {
+				ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, kind, headResult, out)
+				if itfErr != nil {
+					ce.Input["itf_error"] = itfErr.Error()
+				}
+			}
 			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, summary, "", digest)
-		}
-		if hasDeadlockMarker(out) {
-			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "deadlock", "deadlock reached", out)
-			if itfErr != nil {
-				ce.Input["itf_error"] = itfErr.Error()
-			}
-			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found deadlock in %s", inv.relFile), "", digest)
-		}
-		if hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
-			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "invariant_violation", "invariant violated", out)
-			if itfErr != nil {
-				ce.Input["itf_error"] = itfErr.Error()
-			}
-			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found counterexample for %s", verifyTargetLabel(inv)), "", digest)
 		}
 		if itfExists {
 			return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify %s produced invalid ITF trace: %v", inv.relFile, itfErr), "", "")

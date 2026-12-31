@@ -922,3 +922,107 @@ func TestParseITFTraceDeepNestedSetLinearPerformanceAndStep0Truncation(t *testin
 		t.Fatalf("expected truncation notice in FormatDeltaTraceText:\n%s", text)
 	}
 }
+
+func TestVerifyProjectITFDigestCoversFullUntruncatedTrace(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFile(t, dir, "Spec.qnt", "module Spec {\n  var clock: int\n  val safetyInv = clock >= 0\n  action init = clock' = 0\n  action step = clock' = clock + 1\n}\n")
+
+	runWithITF := func(t *testing.T, payload []byte) quintgate.Result {
+		t.Helper()
+		return quintgate.VerifyProject(t.Context(), quintgate.Options{
+			ProjectDir: dir,
+			Invariants: []string{"safetyInv"},
+			LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+			ExecCmd: func(_ context.Context, _, _ string, args ...string) (string, error) {
+				if args[0] == "verify" {
+					if err := os.WriteFile(extractOutITFPath(args), payload, 0o600); err != nil {
+						t.Fatalf("write ITF: %v", err)
+					}
+					return "[violation] Found an issue", errors.New("exit status 1")
+				}
+				return "ok", nil
+			},
+		})
+	}
+
+	t.Run("330-step truncated lease-map traces differing only at step 329 clock have distinct digests", func(t *testing.T) {
+		t.Parallel()
+		buildLeaseTrace := func(finalClock int) []byte {
+			var sb strings.Builder
+			sb.WriteString(`{"#meta":{"format":"ITF","description":"ts"},"vars":["clock","leases"],"states":[`)
+			for i := range 330 {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				clk := i
+				if i == 329 {
+					clk = finalClock
+				}
+				fmt.Fprintf(&sb,
+					`{"#meta":{"index":%d},"clock":{"#bigint":"%d"},"leases":{"#map":[["repo-a/w%d",{"expiresAt":{"#bigint":"%d"},"owner":"worker-%d","resPRs":{"#bigint":"1"},"resRepos":{"#bigint":"1"},"resSteps":{"#bigint":"2"},"token":{"#bigint":"%d"}}],["repo-b/w%d",{"expiresAt":{"#bigint":"%d"},"owner":"worker-2","resPRs":{"#bigint":"0"},"resRepos":{"#bigint":"1"},"resSteps":{"#bigint":"1"},"token":{"#bigint":"%d"}}]]}}`,
+					i, clk, i, i+10, i%2, i+1, i, i+20, i+2,
+				)
+			}
+			sb.WriteString(`]}`)
+			return []byte(sb.String())
+		}
+
+		resA := runWithITF(t, buildLeaseTrace(329))
+		resB := runWithITF(t, buildLeaseTrace(9999))
+		if resA.Outcome != model.OutcomeDisproven || resB.Outcome != model.OutcomeDisproven {
+			t.Fatalf("expected disproven for both runs, got %s and %s", resA.Outcome, resB.Outcome)
+		}
+		if truncated, _ := resA.Counterexample.Input["trace_truncated"].(bool); !truncated {
+			t.Fatal("expected 330-step lease-map trace to be truncated at 64 KiB")
+		}
+		if resA.Counterexample.Input["step_count"] != 330 || resB.Counterexample.Input["step_count"] != 330 {
+			t.Fatalf("expected step_count=330, got %v and %v", resA.Counterexample.Input["step_count"], resB.Counterexample.Input["step_count"])
+		}
+		if resA.Counterexample.Input["trace_sha256"] == resB.Counterexample.Input["trace_sha256"] {
+			t.Fatalf("truncated tail change at step 329 produced identical trace_sha256: %v", resA.Counterexample.Input["trace_sha256"])
+		}
+		if resA.Obligation.CounterexampleDigest == resB.Obligation.CounterexampleDigest {
+			t.Fatalf("truncated tail change at step 329 produced identical CounterexampleDigest: %q", resA.Obligation.CounterexampleDigest)
+		}
+	})
+
+	t.Run("oversized Step 0 traces (70000 a vs 70000 b) have distinct digests", func(t *testing.T) {
+		t.Parallel()
+		makeStep0 := func(ch string) []byte {
+			return []byte(`{"#meta":{"format":"ITF"},"states":[{"#meta":{"index":0},"blob":"` + strings.Repeat(ch, 70000) + `","clock":{"#bigint":"1"}}]}`)
+		}
+		resA := runWithITF(t, makeStep0("a"))
+		resB := runWithITF(t, makeStep0("b"))
+		if resA.Outcome != model.OutcomeDisproven || resB.Outcome != model.OutcomeDisproven {
+			t.Fatalf("expected disproven for both oversized Step 0 runs, got %s and %s", resA.Outcome, resB.Outcome)
+		}
+		if truncated, _ := resA.Counterexample.Input["trace_truncated"].(bool); !truncated {
+			t.Fatal("expected oversized Step 0 trace to set trace_truncated=true")
+		}
+		if resA.Counterexample.Input["trace_sha256"] == resB.Counterexample.Input["trace_sha256"] {
+			t.Fatalf("oversized Step 0 payloads produced identical trace_sha256: %v", resA.Counterexample.Input["trace_sha256"])
+		}
+		if resA.Obligation.CounterexampleDigest == resB.Obligation.CounterexampleDigest {
+			t.Fatalf("oversized Step 0 payloads produced identical CounterexampleDigest: %q", resA.Obligation.CounterexampleDigest)
+		}
+	})
+
+	t.Run("traces differing only in #meta.description produce identical trace_sha256 and CounterexampleDigest", func(t *testing.T) {
+		t.Parallel()
+		makeDesc := func(desc string) []byte {
+			return []byte(`{"#meta":{"format":"ITF","description":"` + desc + `"},"states":[{"#meta":{"index":0},"clock":{"#bigint":"0"}},{"#meta":{"index":1},"clock":{"#bigint":"-1"}}]}`)
+		}
+		resA := runWithITF(t, makeDesc("Created by Apalache on Thu Dec 31 06:00:00 GMT 2026"))
+		resB := runWithITF(t, makeDesc("Created by Apalache on Thu Dec 31 06:05:00 GMT 2026"))
+		if resA.Counterexample.Input["trace_sha256"] != resB.Counterexample.Input["trace_sha256"] {
+			t.Fatalf("trace_sha256 drifted across #meta.description: %v vs %v",
+				resA.Counterexample.Input["trace_sha256"], resB.Counterexample.Input["trace_sha256"])
+		}
+		if resA.Obligation.CounterexampleDigest != resB.Obligation.CounterexampleDigest {
+			t.Fatalf("CounterexampleDigest drifted across #meta.description: %q vs %q",
+				resA.Obligation.CounterexampleDigest, resB.Obligation.CounterexampleDigest)
+		}
+	})
+}
