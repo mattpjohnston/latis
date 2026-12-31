@@ -2662,6 +2662,11 @@ fi
 				lakefile: "lakefile.lean",
 				content:  "import Lake\nopen Lake DSL\ndef mkCfg : System.FilePath → PackageConfig :=\n  fun buildDir => {\n    name := `demo\n    buildDir\n  }\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
 			},
+			{
+				name:     "lean_dotted_assignment_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { toPackageConfig.buildDir := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
 		}
 		for _, tc := range badDirCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2721,6 +2726,14 @@ fi
 					`  let dir := (← getRootPackage).buildDir`,
 					`  IO.println dir`,
 					`  pure 0`,
+					`script info do`,
+					`  let p ← getRootPackage`,
+					`  IO.println p.buildDir`,
+					`  return 0`,
+					`script wsInfo do`,
+					`  let ws ← getWorkspace`,
+					`  IO.println ws.root.buildDir`,
+					`  return 0`,
 					`@[default_target]`,
 					`lean_lib Demo`,
 				}, "\n") + "\n",

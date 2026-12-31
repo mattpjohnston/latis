@@ -176,6 +176,11 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 			i = nextIdx - 1
 			continue
 		}
+		// Dotted reads such as `p.buildDir` or `ws.root.buildDir` lex as a single
+		// multi-segment identifier; dotted `:=` assignments are already checked above.
+		if len(segs) > 1 {
+			continue
+		}
 		return lakeProjectConfig{}, fmt.Errorf("unsupported %s expression in %s at line %d", last, relPath, tok.line)
 	}
 
