@@ -270,6 +270,14 @@ func RenderText(res Result) string {
 		if res.Counterexample.HeadResult != "" {
 			fmt.Fprintf(&b, "  head: %s\n", model.SanitizeDisplayText(res.Counterexample.HeadResult))
 		}
+		if fmtName, _ := res.Counterexample.Input["trace_format"].(string); fmtName == "itf" {
+			if traceText, _ := res.Counterexample.Input["trace"].(string); strings.TrimSpace(traceText) != "" {
+				b.WriteString("  trace (ITF delta):\n")
+				for _, line := range strings.Split(strings.TrimRight(traceText, "\n"), "\n") {
+					fmt.Fprintf(&b, "    %s\n", model.SanitizeDisplayText(line))
+				}
+			}
+		}
 	}
 
 	return b.String()

@@ -551,6 +551,22 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if _, statErr := os.Stat(seenWorkDir); !os.IsNotExist(statErr) {
 		t.Fatalf("expected snapshot dir %q to be cleaned up, statErr=%v", seenWorkDir, statErr)
 	}
+	assertVerifyCallWithITF := func(t *testing.T, got, wantPrefix []string, wantFile string) string {
+		t.Helper()
+		if len(got) != len(wantPrefix)+1 {
+			t.Fatalf("verify args length mismatch:\n got: %v\nwant prefix + --out-itf: %v", got, wantPrefix)
+		}
+		if !slices.Equal(got[:len(wantPrefix)], wantPrefix) {
+			t.Fatalf("verify args prefix mismatch:\n got: %v\nwant: %v", got[:len(wantPrefix)], wantPrefix)
+		}
+		outFlag := got[len(wantPrefix)]
+		itfPath, ok := strings.CutPrefix(outFlag, "--out-itf=")
+		if !ok || filepath.Base(itfPath) != wantFile {
+			t.Fatalf("expected --out-itf=.../%s, got %q", wantFile, outFlag)
+		}
+		return filepath.Dir(itfPath)
+	}
+
 	wantDefault := [][]string{
 		{"typecheck", "Spec.qnt"},
 		{"verify", "Spec.qnt", "--main=Spec", "--backend=tlc", "--temporal=liveProp"},
@@ -559,10 +575,16 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if len(calls) != len(wantDefault) {
 		t.Fatalf("calls mismatch:\n got: %v\nwant: %v", calls, wantDefault)
 	}
-	for i := range wantDefault {
-		if !slices.Equal(calls[i], wantDefault[i]) {
-			t.Fatalf("call[%d] = %v, want %v", i, calls[i], wantDefault[i])
-		}
+	if !slices.Equal(calls[0], wantDefault[0]) {
+		t.Fatalf("call[0] = %v, want %v", calls[0], wantDefault[0])
+	}
+	itfDir0 := assertVerifyCallWithITF(t, calls[1], wantDefault[1], "trace-0.itf.json")
+	itfDir1 := assertVerifyCallWithITF(t, calls[2], wantDefault[2], "trace-1.itf.json")
+	if itfDir0 == "" || itfDir0 != itfDir1 || itfDir0 == seenWorkDir || itfDir0 == dir {
+		t.Fatalf("expected shared isolated itfDir != snapDir/projectDir, got %q and %q", itfDir0, itfDir1)
+	}
+	if _, statErr := os.Stat(itfDir0); !os.IsNotExist(statErr) {
+		t.Fatalf("expected itfDir %q to be cleaned up, statErr=%v", itfDir0, statErr)
 	}
 
 	// Bounded verify ok -> proven with solver_result and honest bounded assumptions.
@@ -585,8 +607,12 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 		!slices.Contains(bounded.Obligation.Assumptions, "max_steps:12") {
 		t.Fatalf("expected honest bounded assumptions, got %v", bounded.Obligation.Assumptions)
 	}
-	if len(calls) != 2 || !slices.Equal(calls[1], []string{"verify", "Spec.qnt", "--main=Spec", "--invariant=safetyInv", "--max-steps=12"}) {
+	if len(calls) != 2 {
 		t.Fatalf("unexpected bounded calls: %v", calls)
+	}
+	boundedITFDir := assertVerifyCallWithITF(t, calls[1], []string{"verify", "Spec.qnt", "--main=Spec", "--invariant=safetyInv", "--max-steps=12"}, "trace-0.itf.json")
+	if _, statErr := os.Stat(boundedITFDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected bounded itfDir %q to be cleaned up, statErr=%v", boundedITFDir, statErr)
 	}
 
 	// Inductive invariant mode records honest inductive assumption metadata.
@@ -603,8 +629,12 @@ func TestVerifyProjectInjectableQuintExec(t *testing.T) {
 	if inductive.Outcome != model.OutcomeProven || inductive.VerificationMode != "inductive" {
 		t.Fatalf("expected proven inductive result, got %+v", inductive)
 	}
-	if len(calls) != 2 || !slices.Equal(calls[1], []string{"verify", "Spec.qnt", "--main=Spec", "--inductive-invariant=safetyInv"}) {
+	if len(calls) != 2 {
 		t.Fatalf("unexpected inductive calls: %v", calls)
+	}
+	inductiveITFDir := assertVerifyCallWithITF(t, calls[1], []string{"verify", "Spec.qnt", "--main=Spec", "--inductive-invariant=safetyInv"}, "trace-0.itf.json")
+	if _, statErr := os.Stat(inductiveITFDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected inductive itfDir %q to be cleaned up, statErr=%v", inductiveITFDir, statErr)
 	}
 
 	// Violation WITH State 0 trace sets ReproducibleInEvaluator=true.

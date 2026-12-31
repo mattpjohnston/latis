@@ -288,6 +288,13 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 	defer func() { _ = os.RemoveAll(snapDir) }()
 
+	// Create a private directory for --out-itf counterexample trace files.
+	itfDir, itfDirErr := os.MkdirTemp("", "latis-quint-itf-*")
+	if itfDirErr != nil {
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, model.MethodWorkingDirCommand, fmt.Sprintf("create isolated quint ITF output directory: %v", itfDirErr), "", "")
+	}
+	defer func() { _ = os.RemoveAll(itfDir) }()
+
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -341,23 +348,36 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 
 	// Step 2: run quint verify with explicit --main (when inside a module) and explicit property flags.
-	for _, inv := range invocations {
-		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, inv.args...)
+	for idx, inv := range invocations {
+		itfName := fmt.Sprintf("trace-%d.itf.json", idx)
+		verifyArgs := append(slices.Clone(inv.args), "--out-itf="+filepath.Join(itfDir, itfName))
+		rawOut, runErr := execCmd(runCtx, snapDir, quintPath, verifyArgs...)
 		out := normalizeOutput(rawOut)
 		if res, done := classifyCmd("verify", inv.relFile, rawOut, out, runErr, 0); done {
 			return res
 		}
-		if hasDeadlockMarker(out) {
-			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "deadlock", "deadlock reached", out)
-			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found deadlock in %s", inv.relFile), "", digest)
-		}
-		if hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
-			ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, "invariant_violation", "invariant violated", out)
-			label := inv.relFile
-			if inv.property != "" {
-				label = fmt.Sprintf("%s (%s)", inv.relFile, inv.property)
+
+		trace, traceSHA, itfExists, itfErr := readConfinedITFTrace(itfDir, itfName)
+		isDeadlock := hasDeadlockMarker(out)
+		if (itfExists && itfErr == nil) || isDeadlock || hasViolationTrace(out) || positiveViolationRe.MatchString(out) {
+			kind, headResult := "invariant_violation", "invariant violated"
+			summary := fmt.Sprintf("quint verify found counterexample for %s", verifyTargetLabel(inv))
+			if isDeadlock {
+				kind, headResult = "deadlock", "deadlock reached"
+				summary = fmt.Sprintf("quint verify found deadlock in %s", inv.relFile)
 			}
-			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify found counterexample for %s", label), "", digest)
+			if itfExists && itfErr == nil {
+				ce = buildITFCounterexample(obligationID, inv.relFile, inv.property, kind, headResult, trace, traceSHA)
+			} else {
+				ce = buildTraceCounterexample(obligationID, inv.relFile, inv.property, kind, headResult, out)
+				if itfErr != nil {
+					ce.Input["itf_error"] = itfErr.Error()
+				}
+			}
+			return finalize(model.OutcomeDisproven, model.ReasonCounterexampleFound, model.MethodWorkingDirCommand, summary, "", digest)
+		}
+		if itfExists {
+			return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, model.MethodWorkingDirCommand, fmt.Sprintf("quint verify %s produced invalid ITF trace: %v", inv.relFile, itfErr), "", "")
 		}
 		if res, done := classifyCmd("verify", inv.relFile, "", out, runErr, 1); done {
 			return res
@@ -627,6 +647,28 @@ func buildVacuityCounterexample(vacuity []VacuityViolation) *model.Counterexampl
 		HeadResult:              nonEmptyOr(first.Body, "<missing>"),
 		ReproducibleInEvaluator: true,
 	}
+}
+
+func verifyTargetLabel(inv verifyInvocation) string {
+	if inv.property != "" {
+		return fmt.Sprintf("%s (%s)", inv.relFile, inv.property)
+	}
+	return inv.relFile
+}
+
+func buildITFCounterexample(obligationID, relFile, prop, kind, headResult string, trace *DeltaTrace, traceSHA string) *model.Counterexample {
+	ce := buildTraceCounterexample(obligationID, relFile, prop, kind, headResult, "")
+	ce.Input["trace_format"] = "itf"
+	ce.Input["trace_sha256"] = traceSHA
+	ce.Input["step_count"] = trace.StepCount
+	ce.Input["vars"] = trace.Vars
+	ce.Input["delta_trace"] = trace.Steps
+	ce.Input["trace"] = FormatDeltaTraceText(trace)
+	if trace.Truncated {
+		ce.Input["trace_truncated"] = true
+	}
+	ce.ReproducibleInEvaluator = true
+	return ce
 }
 
 func buildTraceCounterexample(obligationID, relFile, prop, kind, headResult, output string) *model.Counterexample {
