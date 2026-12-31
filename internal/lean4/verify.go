@@ -392,6 +392,13 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
 		)
 	}
+	if shadowErr := checkLakeToolchainShadowing(workDir); shadowErr != nil {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			shadowErr.Error(),
+			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
+		)
+	}
 
 	// Step G1: Ephemeral all-declaration transitive axiom audit via `lake env lean --stdin`
 	// importing all verified project modules and sweeping Lean.collectAxioms across all

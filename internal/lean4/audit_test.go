@@ -520,6 +520,144 @@ fi
 			t.Errorf("git-tree UnimportedModules = %+v, want [Scratch.lean]", gitRes.UnimportedModules)
 		}
 	})
+
+	t.Run("reserved Lean toolchain namespace shadowing fails closed statically and in .lake artifacts", func(t *testing.T) {
+		t.Parallel()
+
+		// Layer 1: Static rejection of Lean/Init/Std/Lake (case-insensitive) inside configured srcDir.
+		staticCases := []struct {
+			name  string
+			files map[string]string
+			roots []string
+		}{
+			{
+				name:  "Lean.lean alone",
+				files: map[string]string{"Lean.lean": "theorem ok : True := trivial\n"},
+			},
+			{
+				name: "Lean.lean alongside Demo.lean",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo\nlean_lib Lean\n",
+					"Demo.lean":     "import Lean\ntheorem demo_ok : True := trivial\n",
+					"Lean.lean":     "theorem shadow_ok : True := trivial\n",
+				},
+			},
+			{
+				name: "Lean/Core.lean nested under Lean",
+				files: map[string]string{
+					"Lean/Core.lean": "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name:  "Init.lean",
+				files: map[string]string{"Init.lean": "theorem ok : True := trivial\n"},
+			},
+			{
+				name:  "Std.lean inside srcDir",
+				files: map[string]string{"Std.lean": "theorem ok : True := trivial\n"},
+			},
+			{
+				name:  "Lake.lean",
+				files: map[string]string{"Lake.lean": "theorem ok : True := trivial\n"},
+			},
+			{
+				name:  "lowercase lean.lean",
+				files: map[string]string{"lean.lean": "theorem ok : True := trivial\n"},
+			},
+			{
+				name:  "explicit --roots Lean",
+				files: map[string]string{"Demo.lean": "theorem ok : True := trivial\n"},
+				roots: []string{"Lean"},
+			},
+		}
+		for _, tc := range staticCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir := writeLeanProjectFixture(t, tc.files)
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir:  dir,
+					RootModules: tc.roots,
+					NoExec:      true,
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+				}
+				if !strings.Contains(res.Summary, "shadows reserved Lean toolchain namespace") {
+					t.Errorf("%s: summary = %q, want reserved toolchain namespace shadow message", tc.name, res.Summary)
+				}
+			})
+		}
+
+		// Demo/Lean.lean (Demo.Lean) is NOT a reserved root and passes cleanly.
+		nestedCleanDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.lean":  "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo\n",
+			"Demo.lean":      "import Demo.Lean\ntheorem demo_ok : True := sub_ok\n",
+			"Demo/Lean.lean": "theorem sub_ok : True := trivial\n",
+		})
+		nestedCleanLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'demo_ok' does not depend on any axioms"
+echo "'sub_ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=2 declarations=2"
+fi
+`)
+		// Pre-planting .lake/build/lib/lean/Demo/Lean.olean must NOT trigger a false positive.
+		if err := os.MkdirAll(filepath.Join(nestedCleanDir, ".lake", "build", "lib", "lean", "Demo"), 0o755); err != nil {
+			t.Fatalf("mkdir Demo olean dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedCleanDir, ".lake", "build", "lib", "lean", "Demo", "Lean.olean"), []byte("fake"), 0o600); err != nil {
+			t.Fatalf("write Demo/Lean.olean: %v", err)
+		}
+		nestedRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: nestedCleanDir,
+			LookPath:   func(string) (string, error) { return nestedCleanLake, nil },
+		})
+		if nestedRes.Outcome != model.OutcomeProven || nestedRes.TheoremsChecked != 2 {
+			t.Fatalf("Demo/Lean.lean with Demo/Lean.olean: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
+				nestedRes.Outcome, nestedRes.ReasonCode, nestedRes.TheoremsChecked, nestedRes.Summary)
+		}
+
+		// Layer 2: Pre-planted .lake/build/lib/lean/Lean.olean and .lake/packages/evil/.lake/build/lib/lean/Lean.olean fail closed.
+		for _, artifactRel := range []string{
+			".lake/build/lib/lean/Lean.olean",
+			".lake/build/lib/lean/Lean.olean.private",
+			".lake/packages/evil/.lake/build/lib/lean/Lean.olean",
+		} {
+			t.Run("planted "+artifactRel, func(t *testing.T) {
+				t.Parallel()
+				dir := writeLeanProjectFixture(t, map[string]string{
+					"Demo.lean": "theorem ok : True := trivial\n",
+				})
+				fullArtifact := filepath.Join(dir, filepath.FromSlash(artifactRel))
+				if err := os.MkdirAll(filepath.Dir(fullArtifact), 0o755); err != nil {
+					t.Fatalf("mkdir artifact dir: %v", err)
+				}
+				if err := os.WriteFile(fullArtifact, []byte("fake-olean"), 0o600); err != nil {
+					t.Fatalf("write planted artifact: %v", err)
+				}
+				lakeBin := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+echo "SHOULD_NOT_RUN" >&2
+exit 1
+`)
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: dir,
+					LookPath:   func(string) (string, error) { return lakeBin, nil },
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("planted %s: got (%q, %q, %q), want (failed, certificate_invalid)", artifactRel, res.Outcome, res.ReasonCode, res.Summary)
+				}
+				if !strings.Contains(res.Summary, "shadows reserved Lean toolchain namespace") {
+					t.Errorf("planted %s: summary = %q, want toolchain shadow message", artifactRel, res.Summary)
+				}
+				if strings.Contains(res.BuildOutput, "SHOULD_NOT_RUN") {
+					t.Errorf("planted %s: stdin audit should not run after shadow check fails", artifactRel)
+				}
+			})
+		}
+	})
 }
 
 func TestAllDeclarationTransitiveAxiomAudit(t *testing.T) {

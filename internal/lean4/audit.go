@@ -1,7 +1,9 @@
 package lean4
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -766,6 +768,81 @@ func matchSrcDir(relPath, srcDir string) (trimmed string, ok bool) {
 	return strings.CutPrefix(slashed, srcDir+"/")
 }
 
+func isReservedToolchainRoot(seg string) bool {
+	return strings.EqualFold(seg, "Lean") ||
+		strings.EqualFold(seg, "Init") ||
+		strings.EqualFold(seg, "Std") ||
+		strings.EqualFold(seg, "Lake")
+}
+
+// checkLakeToolchainShadowing inspects direct entries of Lake's build and
+// package output directories for artifacts that would shadow the Lean toolchain
+// namespaces (Lean, Init, Std, Lake) ahead of the toolchain on LEAN_PATH.
+func checkLakeToolchainShadowing(workDir string) error {
+	checkLibDir := func(dir string, allowLeanSubdir bool) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("inspect lake build directory %q: %w", dir, err)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if allowLeanSubdir && e.IsDir() && e.Type()&os.ModeSymlink == 0 && name == "lean" {
+				// Lake places Lean 4.15+ .olean outputs under .lake/build/lib/lean/,
+				// which is inspected directly in the next pass with allowLeanSubdir=false.
+				continue
+			}
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				if isReservedToolchainRoot(name) {
+					return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), name)
+				}
+				if e.IsDir() {
+					continue
+				}
+			}
+			for _, suffix := range []string{".olean.private", ".olean.server", ".olean"} {
+				if base, ok := strings.CutSuffix(name, suffix); ok {
+					if isReservedToolchainRoot(base) {
+						return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), base)
+					}
+					break
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := checkLibDir(filepath.Join(workDir, ".lake", "build", "lib"), true); err != nil {
+		return err
+	}
+	if err := checkLibDir(filepath.Join(workDir, ".lake", "build", "lib", "lean"), false); err != nil {
+		return err
+	}
+
+	pkgRoot := filepath.Join(workDir, ".lake", "packages")
+	pkgs, err := os.ReadDir(pkgRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect lake packages directory %q: %w", pkgRoot, err)
+	}
+	for _, pkg := range pkgs {
+		if !pkg.IsDir() && pkg.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		if err := checkLibDir(filepath.Join(pkgRoot, pkg.Name(), ".lake", "build", "lib"), true); err != nil {
+			return err
+		}
+		if err := checkLibDir(filepath.Join(pkgRoot, pkg.Name(), ".lake", "build", "lib", "lean"), false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) moduleAuditResult {
 	res := moduleAuditResult{
 		fileModules: make(map[string]string),
@@ -842,6 +919,10 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 			})
 			continue
 		}
+		if firstSeg, _, _ := strings.Cut(matchedMod, "."); isReservedToolchainRoot(firstSeg) {
+			res.errDetail = fmt.Sprintf("Lean module %q (%q) shadows reserved Lean toolchain namespace %q", matchedMod, f.relPath, firstSeg)
+			return res
+		}
 		if prev, dup := res.moduleFiles[matchedMod]; dup {
 			res.errDetail = fmt.Sprintf("duplicate Lean module %q mapped by both %q and %q", matchedMod, prev, f.relPath)
 			return res
@@ -885,6 +966,10 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 				res.errDetail = fmt.Sprintf("invalid explicit root module %q: %v", raw, err)
 				return res
 			}
+			if firstSeg, _, _ := strings.Cut(r, "."); isReservedToolchainRoot(firstSeg) {
+				res.errDetail = fmt.Sprintf("explicit root module %q shadows reserved Lean toolchain namespace %q", r, firstSeg)
+				return res
+			}
 			rel, ok := res.moduleFiles[r]
 			if !ok {
 				res.errDetail = fmt.Sprintf("explicit root module %q does not match any .lean file in project", r)
@@ -919,6 +1004,10 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 			for _, r := range t.roots {
 				if err := ValidateModuleName(r); err != nil {
 					res.errDetail = fmt.Sprintf("lakefile %s %q specifies unsafe root module %q", t.kind, t.name, r)
+					return res
+				}
+				if firstSeg, _, _ := strings.Cut(r, "."); isReservedToolchainRoot(firstSeg) {
+					res.errDetail = fmt.Sprintf("lakefile %s %q root module %q shadows reserved Lean toolchain namespace %q", t.kind, t.name, r, firstSeg)
 					return res
 				}
 				rel, ok := res.moduleFiles[r]
