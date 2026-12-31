@@ -302,7 +302,7 @@ func parseLakeLeanClauseFields(relPath string, clause []lexToken, kind string) (
 			i = valStart
 		case "root":
 			if kind != "lean_exe" {
-				continue
+				return "", nil, fmt.Errorf("unsupported root field on %s in %s at line %d (use roots on lean_lib)", kind, relPath, t.line)
 			}
 			mod, nextIdx, ok := parseLakeLeanLiteralName(clause, valStart)
 			if !ok || !isLakeLeanFieldBoundary(clause, nextIdx) {
@@ -312,7 +312,7 @@ func parseLakeLeanClauseFields(relPath string, clause []lexToken, kind string) (
 			i = nextIdx - 1
 		case "roots":
 			if kind != "lean_lib" {
-				continue
+				return "", nil, fmt.Errorf("unsupported roots field on %s in %s at line %d (use root on lean_exe)", kind, relPath, t.line)
 			}
 			arrStart := valStart
 			if arrStart < len(clause) && clause[arrStart].kind == tokPunct && clause[arrStart].text == "#" {
@@ -645,7 +645,7 @@ func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string) e
 		target.srcDir = normDir
 	case "root":
 		if target.kind != "lean_exe" {
-			return nil
+			return fmt.Errorf("unsupported root field on %s in %s (use roots on lean_lib)", target.kind, relPath)
 		}
 		s, ok := parseTOMLStringValue(val)
 		if !ok || strings.TrimSpace(s) == "" {
@@ -654,7 +654,7 @@ func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string) e
 		target.roots = []string{strings.TrimSpace(s)}
 	case "roots":
 		if target.kind != "lean_lib" {
-			return nil
+			return fmt.Errorf("unsupported roots field on %s in %s (use root on lean_exe)", target.kind, relPath)
 		}
 		arr, ok := parseTOMLStringArray(val)
 		if !ok || len(arr) == 0 {
@@ -1038,9 +1038,22 @@ func inferUniqueGraphRoot(
 // buildAllDeclAuditScript builds an ephemeral Lean 4 meta-audit script piped to
 // `lake env lean --stdin` (never written into the repository) that imports every
 // project module, sweeps `_root_.Lean.collectAxioms` across ALL declarations in
-// those modules (including private theorems/lemmas/defs and generated helpers),
-// optionally validates elaborated separating-example witnesses in Lean's
-// Environment, and emits a mandatory terminal `latis-audit-complete:` summary.
+// those modules (including private theorems/lemmas/defs and generated helpers,
+// skipping only compiler-generated unsafe IR/erasure helpers whose sole extra
+// axioms are Lean's internal proof-erasure axioms), optionally validates
+// elaborated separating-pair witnesses in Lean's Environment, and emits a
+// mandatory terminal `latis-audit-complete:` summary.
+//
+// Separating-pair witness contract (--require-witnesses):
+// A valid witness must be an unconditional public theorem (zero outer forallE
+// binders, levelParams.isEmpty, clean of sorryAx and unapproved axioms) proving
+// both a positive instance and a negative instance of the same predicate P:
+//   - Shape A (direct pair):       P a1...an ∧ ¬ (P b1...bn) (or swapped)
+//   - Shape B (existential pair):  (∃ x : α, bodyPos) ∧ (∃ y : α, ¬ bodyNeg) (or swapped)
+//   - Shape C (nested pair):       ∃ x : α, ∃ y : α, body (Shape A or bodyPos[x] ∧ ¬ bodyPos[y])
+//
+// This makes it mathematically impossible for any universally-true or
+// universally-false predicate (even opaque or @[irreducible]) to qualify.
 //
 // approvedAxioms MUST already be normalized once at the VerifyProject boundary.
 func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses bool) (string, error) {
@@ -1093,96 +1106,126 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 
 const (
 	leanWitnessHelpers = `
-private def latisIsVacuousExpr : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Meta.MetaM _root_.Bool
-  | 0, _ => _root_.Pure.pure true
-  | n + 1, e => do
-    let e ← _root_.Lean.Meta.whnf e
-    if e.isConstOf ` + "`True" + ` || e.isConstOf ` + "`Unit" + ` || e.isConstOf ` + "`PUnit" + ` then
-      _root_.Pure.pure true
-    else if e.isForall then
-      match e with
-      | .forallE _ dom body _ =>
-        if !body.hasLooseBVars then
-          let body' ← _root_.Lean.Meta.whnf body
-          if body'.isConstOf ` + "`False" + ` then
-            let dom' ← _root_.Lean.Meta.whnf dom
-            _root_.Pure.pure (dom'.isConstOf ` + "`False" + ` || dom'.isConstOf ` + "`Empty" + ` || dom'.isConstOf ` + "`PEmpty" + `)
-          else
-            _root_.Pure.pure true
-        else
-          _root_.Pure.pure true
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`Eq" + ` 3 then
-      match e.getAppArgs.toList with
-      | [_, lhs, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`HEq" + ` 4 then
-      match e.getAppArgs.toList with
-      | [_, lhs, _, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`Iff" + ` 2 then
-      match e.getAppArgs.toList with
-      | [lhs, rhs] => _root_.Lean.Meta.isDefEq lhs rhs
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`Or" + ` 2 then
-      match e.getAppArgs.toList with
-      | [lhs, rhs] => do
-        if (← latisIsVacuousExpr n lhs) then
-          _root_.Pure.pure true
-        else
-          latisIsVacuousExpr n rhs
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`And" + ` 2 then
-      match e.getAppArgs.toList with
-      | [lhs, rhs] => do
-        if (← latisIsVacuousExpr n lhs) then
-          _root_.Pure.pure true
-        else
-          latisIsVacuousExpr n rhs
-      | _ => _root_.Pure.pure true
-    else if e.isAppOfArity ` + "`Exists" + ` 2 then
-      match e.getAppArgs.toList with
-      | [_, pred] => do
-        let pred ← _root_.Lean.Meta.whnf pred
-        _root_.Lean.Meta.lambdaTelescope pred fun xs body => do
-          if xs.isEmpty then
-            _root_.Pure.pure true
-          else
-            latisIsVacuousExpr n body
-      | _ => _root_.Pure.pure true
-    else
-      _root_.Pure.pure false
+namespace _LatisAudit
+private abbrev M := _root_.Lean.Meta.MetaM
+private abbrev E := _root_.Lean.Expr
+private abbrev O := _root_.Option
+private abbrev B := _root_.Bool
+private def lp {α} (x : α) : M α := _root_.Pure.pure x
 
-private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root_.Lean.Meta.MetaM _root_.Bool
-  | 0, _ => _root_.Pure.pure false
-  | n + 1, e => do
-    let e ← _root_.Lean.Meta.whnf e
-    if e.isForall then
-      _root_.Pure.pure false
-    else if e.isAppOfArity ` + "`And" + ` 2 then
-      match e.getAppArgs.toList with
-      | [lhs, rhs] => do
-        if (← latisIsVacuousExpr n lhs) then
-          _root_.Pure.pure false
-        else
-          _root_.Pure.pure !(← latisIsVacuousExpr n rhs)
-      | _ => _root_.Pure.pure false
-    else if e.isAppOfArity ` + "`Exists" + ` 2 then
-      match e.getAppArgs.toList with
-      | [_, pred] => do
-        let pred ← _root_.Lean.Meta.whnf pred
-        _root_.Lean.Meta.lambdaTelescope pred fun xs body => do
-          if xs.isEmpty then
-            _root_.Pure.pure false
-          else
-            let body' ← _root_.Lean.Meta.whnf body
-            if body'.isAppOfArity ` + "`Exists" + ` 2 then
-              latisIsSeparatingWitness n body'
-            else
-              _root_.Pure.pure !(← latisIsVacuousExpr n body')
-      | _ => _root_.Pure.pure false
+private def latisUnwrap : _root_.Nat → E → E
+  | 0, e => e
+  | n + 1, e => match e.consumeMData with
+    | .letE _ _ v b _ => latisUnwrap n (b.instantiate1 v)
+    | e' => e'
+
+private def latisSplitNeg (e : E) : M (O E) := do
+  let e0 := latisUnwrap 8 e
+  if e0.isAppOfArity ` + "`Not" + ` 1 then lp (.some e0.appArg!)
+  else
+    let ew ← _root_.Lean.Meta.whnf e0
+    if ew.isAppOfArity ` + "`Not" + ` 1 then lp (.some ew.appArg!)
+    else match ew with
+    | .forallE _ d b _ =>
+      if !b.hasLooseBVars && (← _root_.Lean.Meta.whnf b).isConstOf ` + "`False" + ` then lp (.some d)
+      else lp .none
+    | _ => lp .none
+
+private def latisMatchDirect (pos neg : E) : M B := do
+  let fp := pos.getAppFn.consumeMData; let ap := pos.getAppArgs
+  let fn := neg.getAppFn.consumeMData; let an := neg.getAppArgs
+  let isConn (f : E) := f.isConstOf ` + "`And" + ` || f.isConstOf ` + "`Or" + ` || f.isConstOf ` + "`Iff" + ` || f.isConstOf ` + "`Not" + ` || f.isConstOf ` + "`Exists" + `
+  if ap.size == 0 || ap.size != an.size || isConn fp || isConn fn then lp false
+  else if !(← _root_.Lean.Meta.isDefEq fp fn) then lp false
+  else
+    let mut diff := false
+    for i in [:ap.size] do
+      if h1 : i < ap.size then if h2 : i < an.size then
+        if !(← _root_.Lean.Meta.isDefEq ap[i] an[i]) then diff := true; break
+    lp diff
+
+private def latisIsDirectPair (lhs rhs : E) : M B := do
+  let chk (p n : E) : M B := do
+    match (← latisSplitNeg n) with
+    | .none => lp false
+    | .some ni =>
+      let p0 := latisUnwrap 8 p; let n0 := latisUnwrap 8 ni
+      if (← latisMatchDirect p0 n0) then lp true
+      else latisMatchDirect (← _root_.Lean.Meta.whnf p0) (← _root_.Lean.Meta.whnf n0)
+  if (← chk lhs rhs) then lp true else chk rhs lhs
+
+private def latisApplyPred (pred z : E) : M (O E) := do
+  match (← _root_.Lean.Meta.whnf pred) with
+  | .lam _ _ b _ =>
+    if !b.hasLooseBVar 0 then lp .none
     else
-      _root_.Pure.pure false
+      let inst := b.instantiate1 z
+      if inst.containsFVar z.fvarId! then lp (.some inst) else lp .none
+  | p => lp (.some (_root_.Lean.Expr.app p z))
+
+private def latisIsExistsPair (lhs rhs : E) : M B := do
+  let l ← _root_.Lean.Meta.whnf lhs; let r ← _root_.Lean.Meta.whnf rhs
+  if !l.isAppOfArity ` + "`Exists" + ` 2 || !r.isAppOfArity ` + "`Exists" + ` 2 then lp false
+  else match l.getAppArgs.toList, r.getAppArgs.toList with
+  | [α1, p1], [α2, p2] =>
+    if !(← _root_.Lean.Meta.isDefEq α1 α2) then lp false
+    else _root_.Lean.Meta.withLocalDeclD ` + "`z" + ` α1 fun z => do
+      match (← latisApplyPred p1 z), (← latisApplyPred p2 z) with
+      | .some b1, .some b2 =>
+        let eqNeg (p n : E) : M B := do
+          match (← latisSplitNeg n) with
+          | .some ni => _root_.Lean.Meta.isDefEq p ni
+          | .none => lp false
+        if (← eqNeg b1 b2) then lp true else eqNeg b2 b1
+      | _, _ => lp false
+  | _, _ => lp false
+
+private def latisIsNestedExistsPair (e : E) : M B := do
+  match e.getAppArgs.toList with
+  | [α1, p1] =>
+    _root_.Lean.Meta.withLocalDeclD ` + "`x" + ` α1 fun x => do
+      match (← latisApplyPred p1 x) with
+      | .none => lp false
+      | .some b1 =>
+        let b1 ← _root_.Lean.Meta.whnf b1
+        if !b1.isAppOfArity ` + "`Exists" + ` 2 then lp false
+        else match b1.getAppArgs.toList with
+        | [α2, p2] =>
+          if !(← _root_.Lean.Meta.isDefEq α1 α2) then lp false
+          else _root_.Lean.Meta.withLocalDeclD ` + "`y" + ` α2 fun y => do
+            match (← latisApplyPred p2 y) with
+            | .none => lp false
+            | .some b2 =>
+              let b2 ← _root_.Lean.Meta.whnf b2
+              if !b2.isAppOfArity ` + "`And" + ` 2 then lp false
+              else match b2.getAppArgs.toList with
+              | [lhs, rhs] =>
+                let chk (p n : E) : M B := do
+                  match (← latisSplitNeg n) with
+                  | .none => lp false
+                  | .some ni =>
+                    let ord (a b : E) : M B := do
+                      if !p.containsFVar a.fvarId! || !ni.containsFVar b.fvarId! ||
+                          p.containsFVar b.fvarId! || ni.containsFVar a.fvarId! then lp false
+                      else _root_.Lean.Meta.withLocalDeclD ` + "`z" + ` α1 fun z =>
+                        _root_.Lean.Meta.isDefEq (p.replaceFVar a z) (ni.replaceFVar b z)
+                    if (← ord x y) then lp true else ord y x
+                if (← chk lhs rhs) then lp true
+                else if (← chk rhs lhs) then lp true
+                else latisIsDirectPair lhs rhs
+              | _ => lp false
+        | _ => lp false
+  | _ => lp false
+
+private def latisIsSeparatingWitness (e : E) : M B := do
+  let e ← _root_.Lean.Meta.whnf e
+  if e.isForall then lp false
+  else if e.isAppOfArity ` + "`And" + ` 2 then
+    match e.getAppArgs.toList with
+    | [lhs, rhs] => if (← latisIsDirectPair lhs rhs) then lp true else latisIsExistsPair lhs rhs
+    | _ => lp false
+  else if e.isAppOfArity ` + "`Exists" + ` 2 then latisIsNestedExistsPair e else lp false
+end _LatisAudit
 `
 	leanAuditEvalHeader = `
 #eval show _root_.Lean.Core.CoreM _root_.Unit from do
@@ -1200,31 +1243,39 @@ private def latisIsSeparatingWitness : _root_.Nat → _root_.Lean.Expr → _root
         if h2 : i < env.header.moduleData.size then
           let modData := env.header.moduleData[i]
           for constName in modData.constNames do
-            let axioms ← _root_.Lean.collectAxioms constName
-            checked := checked + 1
-            let hasUnapproved := axioms.any (fun ax => ax == ` + "`sorryAx" + ` || !approved.contains ax)
             let info? := env.find? constName
-            let reportDecl :=
-              hasUnapproved ||
-              _root_.Lean.isPrivateName constName ||
+            let axioms ← _root_.Lean.collectAxioms constName
+            let skipCompilerUnsafe :=
               match info? with
-              | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo _) => true
-              | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => true
-              | _ => false
-            if reportDecl then
-              if axioms.isEmpty then
-                _root_.IO.println s!"'{constName}' does not depend on any axioms"
-              else
-                let axList := _root_.String.intercalate ", " (axioms.toList.map _root_.ToString.toString)
-                _root_.IO.println s!"'{constName}' depends on axioms: [{axList}]"
+              | _root_.Option.some cinfo =>
+                cinfo.isUnsafe && constName.isInternal &&
+                (match constName with | .str _ s => s.startsWith "_" | _ => false) &&
+                !axioms.any (fun ax => ax == ` + "`sorryAx" + ` || (!approved.contains ax && ax != ` + "`lcProof" + ` && ax != ` + "`lcErased" + ` && ax != ` + "`lcCast" + ` && ax != ` + "`lcAny" + `))
+              | _root_.Option.none => false
+            if !skipCompilerUnsafe then
+              checked := checked + 1
+              let hasUnapproved := axioms.any (fun ax => ax == ` + "`sorryAx" + ` || !approved.contains ax)
+              let reportDecl :=
+                hasUnapproved ||
+                _root_.Lean.isPrivateName constName ||
+                match info? with
+                | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo _) => true
+                | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => true
+                | _ => false
+              if reportDecl then
+                if axioms.isEmpty then
+                  _root_.IO.println s!"'{constName}' does not depend on any axioms"
+                else
+                  let axList := _root_.String.intercalate ", " (axioms.toList.map _root_.ToString.toString)
+                  _root_.IO.println s!"'{constName}' depends on axioms: [{axList}]"
 `
-	leanAuditWitnessCollect = `            if !hasUnapproved && !_root_.Lean.isPrivateName constName && !constName.isInternal then
-              match info? with
-              | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo val) =>
-                if val.levelParams.isEmpty then
-                  if (← _root_.Lean.Meta.MetaM.run' (latisIsSeparatingWitness 32 val.type)) then
-                    witnesses := constName :: witnesses
-              | _ => _root_.Pure.pure ()
+	leanAuditWitnessCollect = `              if !hasUnapproved && !_root_.Lean.isPrivateName constName && !constName.isInternal then
+                match info? with
+                | _root_.Option.some (_root_.Lean.ConstantInfo.thmInfo val) =>
+                  if val.levelParams.isEmpty then
+                    if (← _root_.Lean.Meta.MetaM.run' (_LatisAudit.latisIsSeparatingWitness val.type)) then
+                      witnesses := constName :: witnesses
+                | _ => _root_.Pure.pure ()
 `
 	leanAuditCheckMods = `  for modName in targetMods do
     if !foundMods.contains modName then

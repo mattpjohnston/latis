@@ -682,7 +682,7 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 	repoDir := fs.String("repo", "", "optional git repository root for theorem-signature anti-drift")
 	axiomsCSV := fs.String("axioms", "", "optional comma-separated approved Lean 4 axioms")
 	rootsCSV := fs.String("roots", "", "optional comma-separated root Lean module names for full-tree import completeness")
-	requireWitnesses := fs.Bool("require-witnesses", false, "require at least one unconditional separating-example witness theorem verified clean of sorry and unapproved axioms")
+	requireWitnesses := fs.Bool("require-witnesses", false, "require at least one unconditional public separating-example witness theorem (proving both a positive and negative instance of the same predicate, clean of sorry and unapproved axioms)")
 	obligationID := fs.String("obligation-id", "", "optional obligation ID (default: "+lean4.DefaultObligationID+")")
 	noExec := fs.Bool("no-exec", false, "skip lake build and #print axioms (still runs static anti-drift, import completeness, witness, and sorry/admit checks)")
 	jsonOut := fs.Bool("json", false, "print structured JSON result to stdout")

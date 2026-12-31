@@ -236,7 +236,7 @@ func TestCLIProofLean(t *testing.T) {
 	}
 
 	witnessDir := filepath.Join(tmp, "good-witness-lean")
-	writeTestFile(t, witnessDir, "Root.lean", "import Leaf\ntheorem witness_sep : ∃ x : Nat, x > 0 ∧ x ≠ 1 := ⟨2, by omega, by omega⟩\n")
+	writeTestFile(t, witnessDir, "Root.lean", "import Leaf\ndef isPos (n : Nat) : Prop := n > 0\ntheorem witness_sep : isPos 1 ∧ ¬ isPos 0 := ⟨Nat.zero_lt_one, Nat.not_lt_zero 0⟩\n")
 	writeTestFile(t, witnessDir, "Leaf.lean", "theorem leaf_ok (n : Nat) : n + 0 = n := Nat.add_zero n\n")
 	witnessRes := runLatis(t, tmp, "proof", "lean", witnessDir, "--roots", "Root", "--require-witnesses", "--no-exec", "--json")
 	assertExitCode(t, witnessRes, 1)

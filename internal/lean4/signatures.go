@@ -39,6 +39,8 @@ var leanModifiers = map[string]bool{
 	"public":        true,
 	"protected":     true,
 	"noncomputable": true,
+	"nonrec":        true,
+	"meta":          true,
 	"unsafe":        true,
 	"partial":       true,
 	"local":         true,

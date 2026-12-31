@@ -582,6 +582,14 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
 		)
 	}
+	if !opts.RequireWitnesses && len(auditMeta.witnesses) > 0 {
+		return finalize(
+			model.OutcomeFailed, model.ReasonCertificateInvalid,
+			fmt.Sprintf("unexpected latis-audit-witness record(s) when --require-witnesses is disabled: %s", strings.Join(auditMeta.witnesses, ", ")),
+			headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, false, nil,
+			computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
+		)
+	}
 	// Restore the publicCount == 0 fail-closed guard after checking all private declarations for violations.
 	if publicCount == 0 {
 		return finalize(
@@ -593,22 +601,31 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 
 	if opts.RequireWitnesses {
+		approvedSet := approvedAxiomSet(approvedAxioms)
+		var witnessErr string
 		for _, w := range auditMeta.witnesses {
-			if !declaredPublicSet[w] {
-				continue
+			pubAxs, inPub := parsedAxioms[w]
+			auditAxs, inAudit := auditAxioms[w]
+			switch {
+			case !declaredPublicSet[w]:
+				witnessErr = fmt.Sprintf("unexpected undeclared latis-audit-witness record %q", w)
+			case !inPub || !inAudit:
+				witnessErr = fmt.Sprintf("latis-audit-witness %q missing from axiom audit output", w)
+			case len(forbiddenAxioms(w, pubAxs, approvedSet)) > 0 || len(forbiddenAxioms(w, auditAxs, approvedSet)) > 0:
+				witnessErr = fmt.Sprintf("latis-audit-witness %q depends on unapproved or forbidden axioms", w)
+			default:
+				witnessesVerified = append(witnessesVerified, w)
 			}
-			if _, inPub := parsedAxioms[w]; !inPub {
-				continue
+			if witnessErr != "" {
+				break
 			}
-			if _, inAudit := auditAxioms[w]; !inAudit {
-				continue
-			}
-			witnessesVerified = append(witnessesVerified, w)
 		}
-		if len(witnessesVerified) == 0 {
+		if witnessErr == "" && len(witnessesVerified) == 0 {
+			witnessErr = "--require-witnesses enabled: Lean audit confirmed zero valid unconditional separating-example witnesses"
+		}
+		if witnessErr != "" {
 			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				"--require-witnesses enabled: Lean audit confirmed zero valid unconditional separating-example witnesses",
+				model.OutcomeFailed, model.ReasonCertificateInvalid, witnessErr,
 				headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, false, nil,
 				computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
 			)

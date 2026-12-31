@@ -392,6 +392,49 @@ fi
 		if malRes.Outcome != model.OutcomeFailed || malRes.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("inactive malicious lakefile.toml: got (%q, %q, %q), want (failed, certificate_invalid)", malRes.Outcome, malRes.ReasonCode, malRes.Summary)
 		}
+
+		// Singular `root` / `«root»` on `lean_lib` (and `roots` on `lean_exe`) must fail closed
+		// instead of silently ignoring the field and falling back to the target name.
+		for _, tc := range []struct {
+			name  string
+			files map[string]string
+		}{
+			{
+				name: "lakefile.lean singular «root» on lean_lib",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo where\n  «root» := `Actual\n",
+					"Demo.lean":     "theorem demo_ok : True := trivial\n",
+					"Actual.lean":   "theorem actual_ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile.lean singular root on lean_lib",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo where\n  root := `Actual\n",
+					"Demo.lean":     "theorem demo_ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile.lean plural roots on lean_exe",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nlean_exe cli where\n  roots := #[`Main]\n",
+					"Main.lean":     "theorem main_ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile.toml singular root on lean_lib",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\nroot = \"Actual\"\n",
+					"Demo.lean":     "theorem demo_ok : True := trivial\n",
+				},
+			},
+		} {
+			badFieldDir := writeLeanProjectFixture(t, tc.files)
+			badFieldRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: badFieldDir, NoExec: true})
+			if badFieldRes.Outcome != model.OutcomeFailed || badFieldRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, badFieldRes.Outcome, badFieldRes.ReasonCode, badFieldRes.Summary)
+			}
+		}
 	})
 
 	t.Run("unsafe module filename, escaping srcDir, missing root, and git-tree unimported file fail closed", func(t *testing.T) {
@@ -847,12 +890,19 @@ echo "'pub_ok' does not depend on any axioms"
 	t.Run("Lean 4 module files track default-private visibility and public section scopes", func(t *testing.T) {
 		t.Parallel()
 
-		// Case 1: module file with default-private helper + public witness + public section + explicit private inside public section.
+		// Case 1: module file with default-private helper + public witness + public section +
+		// public meta section + public nonrec theorem + attribute/doc-comment modifiers.
 		mixedDir := writeLeanProjectFixture(t, map[string]string{
 			"Demo.lean": strings.Join([]string{
 				"module",
+				"def isPos (n : Nat) : Prop := n > 0",
 				"theorem hidden_helper : True := trivial",
-				"public theorem witness_sep : ∃ x : Nat, x ≠ 0 ∧ x < 2 := ⟨1, by decide, by decide⟩",
+				"public theorem witness_sep : isPos 1 ∧ ¬ isPos 0 := ⟨Nat.zero_lt_one, Nat.not_lt_zero 0⟩",
+				"public nonrec theorem nonrec_pub : True := trivial",
+				"public @[simp] /-- doc comment -/ nonrec theorem attr_pub : True := trivial",
+				"public meta section",
+				"  theorem meta_sec_pub : True := trivial",
+				"end",
 				"public section PubSec",
 				"  theorem sec_pub : True := trivial",
 				"  private theorem sec_priv : True := trivial",
@@ -869,13 +919,19 @@ if echo "$stdin_data" | grep -q "collectAxioms"; then
   echo "'_private.Demo.0.sec_priv' does not depend on any axioms"
   echo "'_private.Demo.0.after_sec_priv' does not depend on any axioms"
   echo "'witness_sep' does not depend on any axioms"
+  echo "'nonrec_pub' does not depend on any axioms"
+  echo "'attr_pub' does not depend on any axioms"
+  echo "'meta_sec_pub' does not depend on any axioms"
   echo "'sec_pub' does not depend on any axioms"
   echo "latis-audit-witness: 'witness_sep'"
-  echo "latis-audit-complete: modules=1 declarations=5"
+  echo "latis-audit-complete: modules=1 declarations=9"
   exit 0
 fi
 printf "%s\n" "$stdin_data" > "`+pubScriptCapture+`"
 echo "'witness_sep' does not depend on any axioms"
+echo "'nonrec_pub' does not depend on any axioms"
+echo "'attr_pub' does not depend on any axioms"
+echo "'meta_sec_pub' does not depend on any axioms"
 echo "'sec_pub' does not depend on any axioms"
 `)
 		mixedRes := lean4.VerifyProject(ctx, lean4.Options{
@@ -883,15 +939,15 @@ echo "'sec_pub' does not depend on any axioms"
 			RequireWitnesses: true,
 			LookPath:         func(string) (string, error) { return mixedLake, nil },
 		})
-		if mixedRes.Outcome != model.OutcomeProven || mixedRes.TheoremsChecked != 5 || !slices.Equal(mixedRes.WitnessesVerified, []string{"witness_sep"}) {
-			t.Fatalf("module mixed visibility: got (%q, %q, theorems=%d, witnesses=%v, %q), want proven with 5 theorems and [witness_sep]",
+		if mixedRes.Outcome != model.OutcomeProven || mixedRes.TheoremsChecked != 8 || !slices.Equal(mixedRes.WitnessesVerified, []string{"witness_sep"}) {
+			t.Fatalf("module mixed visibility: got (%q, %q, theorems=%d, witnesses=%v, %q), want proven with 8 theorems and [witness_sep]",
 				mixedRes.Outcome, mixedRes.ReasonCode, mixedRes.TheoremsChecked, mixedRes.WitnessesVerified, mixedRes.Summary)
 		}
 		pubStdin, err := os.ReadFile(pubScriptCapture)
 		if err != nil {
 			t.Fatalf("read public stdin: %v", err)
 		}
-		wantPub := "import Demo\n#print axioms sec_pub\n#print axioms witness_sep\n"
+		wantPub := "import Demo\n#print axioms attr_pub\n#print axioms meta_sec_pub\n#print axioms nonrec_pub\n#print axioms sec_pub\n#print axioms witness_sep\n"
 		if string(pubStdin) != wantPub {
 			t.Errorf("#print axioms script = %q, want %q (default-private theorems must not be queried via #print axioms)", string(pubStdin), wantPub)
 		}
@@ -921,10 +977,15 @@ func TestRequireWitnessesFlag(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("passes when Lean elaborated audit confirms unconditional separating witness", func(t *testing.T) {
+	t.Run("passes when Lean elaborated audit confirms unconditional separating-pair witness", func(t *testing.T) {
 		t.Parallel()
 		projDir := writeLeanProjectFixture(t, map[string]string{
-			"Demo.lean": "theorem witness_sep : ∃ x : Nat, x > 0 ∧ x ≠ 1 := ⟨2, by omega, by omega⟩\n",
+			"Demo.lean": strings.Join([]string{
+				"def isPos (n : Nat) : Prop := n > 0",
+				"theorem witness_a : isPos 1 ∧ ¬ isPos 0 := ⟨Nat.zero_lt_one, Nat.not_lt_zero 0⟩",
+				"theorem witness_b : (∃ x : Nat, isPos x) ∧ (∃ y : Nat, ¬ isPos y) := ⟨⟨1, Nat.zero_lt_one⟩, ⟨0, Nat.not_lt_zero 0⟩⟩",
+				"theorem witness_c : ∃ x : Nat, ∃ y : Nat, isPos x ∧ ¬ isPos y := ⟨1, 0, Nat.zero_lt_one, Nat.not_lt_zero 0⟩",
+			}, "\n") + "\n",
 		})
 		auditCapture := filepath.Join(t.TempDir(), "audit.lean")
 		lakeBin := writeFakeLake(t, `
@@ -932,12 +993,18 @@ if [ "$1" = "build" ]; then exit 0; fi
 stdin_data=$(cat)
 if echo "$stdin_data" | grep -q "collectAxioms"; then
   printf "%s" "$stdin_data" > "`+auditCapture+`"
-  echo "'witness_sep' does not depend on any axioms"
-  echo "latis-audit-witness: 'witness_sep'"
-  echo "latis-audit-complete: modules=1 declarations=1"
+  echo "'witness_a' does not depend on any axioms"
+  echo "'witness_b' does not depend on any axioms"
+  echo "'witness_c' does not depend on any axioms"
+  echo "latis-audit-witness: 'witness_a'"
+  echo "latis-audit-witness: 'witness_b'"
+  echo "latis-audit-witness: 'witness_c'"
+  echo "latis-audit-complete: modules=1 declarations=4"
   exit 0
 fi
-echo "'witness_sep' does not depend on any axioms"
+echo "'witness_a' does not depend on any axioms"
+echo "'witness_b' does not depend on any axioms"
+echo "'witness_c' does not depend on any axioms"
 `)
 		res := lean4.VerifyProject(ctx, lean4.Options{
 			ProjectDir:       projDir,
@@ -947,14 +1014,15 @@ echo "'witness_sep' does not depend on any axioms"
 		if res.Outcome != model.OutcomeProven || res.ReasonCode != model.ReasonNone {
 			t.Fatalf("got (%q, %q, %q), want (proven, none)", res.Outcome, res.ReasonCode, res.Summary)
 		}
-		if !slices.Equal(res.WitnessesVerified, []string{"witness_sep"}) {
-			t.Errorf("WitnessesVerified = %v, want [witness_sep]", res.WitnessesVerified)
+		if !slices.Equal(res.WitnessesVerified, []string{"witness_a", "witness_b", "witness_c"}) {
+			t.Errorf("WitnessesVerified = %v, want [witness_a witness_b witness_c]", res.WitnessesVerified)
 		}
 		if !slices.Contains(res.Obligation.Assumptions, "lean-require-witnesses:true") {
 			t.Errorf("missing lean-require-witnesses:true assumption in %v", res.Obligation.Assumptions)
 		}
-		// Verify the generated Lean audit script checks elaborated MetaM/Expr/ConstantInfo for
-		// whnf, isDefEq, lambdaTelescope, forallE, Eq/HEq/Iff, Or/And/Exists, and public visibility.
+		// Verify the generated Lean audit script enforces the separating-pair contract
+		// in Lean.Meta.MetaM (Shapes A/B/C) and skips only compiler-generated unsafe
+		// proof-erasure helpers without globally approving lcProof.
 		script, err := os.ReadFile(auditCapture)
 		if err != nil {
 			t.Fatalf("read audit script: %v", err)
@@ -966,13 +1034,13 @@ echo "'witness_sep' does not depend on any axioms"
 			"_root_.Lean.Meta.MetaM.run'",
 			"_root_.Lean.Meta.whnf",
 			"_root_.Lean.Meta.isDefEq",
-			"_root_.Lean.Meta.lambdaTelescope",
-			"latisIsVacuousExpr",
-			"isAppOfArity `Eq 3",
-			"isAppOfArity `Or 2",
-			"isAppOfArity `And 2",
-			"isAppOfArity `Exists 2",
+			"_root_.Lean.Meta.withLocalDeclD",
+			"latisSplitNeg",
+			"latisIsDirectPair",
+			"latisIsExistsPair",
+			"latisIsNestedExistsPair",
 			"latisIsSeparatingWitness",
+			"cinfo.isUnsafe && constName.isInternal",
 			"!_root_.Lean.isPrivateName constName && !constName.isInternal",
 			"val.levelParams.isEmpty",
 			"latis-audit-witness:",
@@ -981,12 +1049,15 @@ echo "'witness_sep' does not depend on any axioms"
 				t.Errorf("witness audit script missing %q:\n%s", want, string(script))
 			}
 		}
+		if strings.Contains(string(script), "approved : _root_.List _root_.Lean.Name := [`Classical.choice, `Quot.sound, `lcProof") {
+			t.Errorf("lcProof must never be globally added to approved axioms:\n%s", string(script))
+		}
 	})
 
-	t.Run("injected undeclared theorem and witness in fake output fail closed", func(t *testing.T) {
+	t.Run("injected, mixed, or unexpected witness records fail closed", func(t *testing.T) {
 		t.Parallel()
 		projDir := writeLeanProjectFixture(t, map[string]string{
-			"Demo.lean": "theorem pub : 1 = 1 := rfl\n",
+			"Demo.lean": "def isPos (n : Nat) : Prop := n > 0\ntheorem pub : isPos 1 ∧ ¬ isPos 0 := ⟨Nat.zero_lt_one, Nat.not_lt_zero 0⟩\n",
 		})
 		// Case 1: Both #print axioms and audit inject undeclared 'other' + latis-audit-witness: 'other'.
 		injectBoth := writeFakeLake(t, `
@@ -1026,6 +1097,45 @@ fi
 		})
 		if res2.Outcome != model.OutcomeFailed || res2.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("injected audit-only witness: got (%q, %q, %q), want (failed, certificate_invalid)", res2.Outcome, res2.ReasonCode, res2.Summary)
+		}
+
+		// Case 3: Mixed genuine 'pub' AND unexpected 'other' witness records MUST fail closed (never silently skipped).
+		mixedWitness := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'pub' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-witness: 'pub'"
+  echo "latis-audit-witness: 'other'"
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
+`)
+		res3 := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:       projDir,
+			RequireWitnesses: true,
+			LookPath:         func(string) (string, error) { return mixedWitness, nil },
+		})
+		if res3.Outcome != model.OutcomeFailed || res3.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("mixed valid+unexpected witness: got (%q, %q, %q), want (failed, certificate_invalid)", res3.Outcome, res3.ReasonCode, res3.Summary)
+		}
+
+		// Case 4: Any witness stdout record emitted when RequireWitnesses=false MUST fail closed.
+		unexpectedDisabled := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'pub' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-witness: 'pub'"
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
+`)
+		res4 := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:       projDir,
+			RequireWitnesses: false,
+			LookPath:         func(string) (string, error) { return unexpectedDisabled, nil },
+		})
+		if res4.Outcome != model.OutcomeFailed || res4.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("witness record when RequireWitnesses=false: got (%q, %q, %q), want (failed, certificate_invalid)", res4.Outcome, res4.ReasonCode, res4.Summary)
 		}
 	})
 
