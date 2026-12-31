@@ -755,7 +755,7 @@ func executeStep(
 	if err != nil {
 		return failStepSetup("git-worktree", err.Error())
 	}
-	wtDir := filepath.Join(wtParent, "checkout")
+	wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 	var lastWtHeadSHA string
 	defer func() {
 		if h, hErr := gitRevParse(context.Background(), wtDir, "HEAD"); hErr == nil && h != "" {
@@ -1256,7 +1256,7 @@ func runInstallGate(ctx context.Context, opts Options, report *Report) error {
 	if err != nil {
 		return fmt.Errorf("create gate worktree temp dir: %w", err)
 	}
-	wtDir := filepath.Join(wtParent, "checkout")
+	wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 	defer func() {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		_ = os.RemoveAll(wtParent)

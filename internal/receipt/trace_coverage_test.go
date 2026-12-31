@@ -809,3 +809,108 @@ func TestRenderVerifyTextSanitizesTraceCoverageSubject(t *testing.T) {
 		t.Fatalf("RenderVerifyText missing sanitized trace coverage line %q:\n%s", wantLine, got)
 	}
 }
+
+func TestTraceCoverageDecodeErrorsCleanPrefixAndNoWireLeak(t *testing.T) {
+	t.Parallel()
+
+	validRaw, err := json.Marshal(makeValidTraceCoverage("formal/fleet_concurrency.qnt"))
+	if err != nil {
+		t.Fatalf("marshal valid: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		raw            []byte
+		wantField      string
+		handledByOuter bool
+	}{
+		{
+			name:      "string_for_int_matched_steps",
+			raw:       bytes.Replace(validRaw, []byte(`"matched_steps":604`), []byte(`"matched_steps":"ten"`), 1),
+			wantField: "matched_steps",
+		},
+		{
+			name:      "int_for_string_subject",
+			raw:       bytes.Replace(validRaw, []byte(`"subject":"formal/fleet_concurrency.qnt"`), []byte(`"subject":42`), 1),
+			wantField: "subject",
+		},
+		{
+			name:      "int_element_in_actions_covered",
+			raw:       bytes.Replace(validRaw, []byte(`"advance_clock"`), []byte(`123`), 1),
+			wantField: "actions_covered",
+		},
+		{
+			name:      "unknown_field",
+			raw:       []byte(string(validRaw[:len(validRaw)-1]) + `,"extra":true}`),
+			wantField: "extra",
+		},
+		{
+			name:           "duplicate_key",
+			raw:            bytes.Replace(validRaw, []byte(`"total_steps":604`), []byte(`"total_steps":604,"total_steps":604`), 1),
+			wantField:      "total_steps",
+			handledByOuter: true,
+		},
+	}
+
+	checkErr := func(t *testing.T, label string, gotErr error, wantField string, wantTraceLabel bool) {
+		t.Helper()
+		if gotErr == nil {
+			t.Fatalf("%s unexpectedly succeeded", label)
+		}
+		msg := gotErr.Error()
+		if strings.Contains(msg, "traceCoverageWire") {
+			t.Errorf("%s leaked unexported struct name traceCoverageWire: %s", label, msg)
+		}
+		if count := strings.Count(msg, "decode strict JSON:"); count > 1 {
+			t.Errorf("%s repeated 'decode strict JSON:' %d times: %s", label, count, msg)
+		}
+		if !strings.Contains(msg, wantField) {
+			t.Errorf("%s expected %q in error, got: %s", label, wantField, msg)
+		}
+		if wantTraceLabel && !strings.Contains(msg, "trace_coverage") {
+			t.Errorf("%s expected trace_coverage in error, got: %s", label, msg)
+		}
+	}
+
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			t.Parallel()
+			if bytes.Equal(tcCase.raw, validRaw) {
+				t.Fatalf("test fixture mutation for %s did not change input", tcCase.name)
+			}
+
+			_, parseErr := receipt.ParseTraceCoverage(tcCase.raw)
+			checkErr(t, "ParseTraceCoverage", parseErr, tcCase.wantField, !tcCase.handledByOuter)
+
+			// Direct json.Unmarshal should also stay clean without decode strict JSON prefix or wire leak.
+			var direct receipt.TraceCoverage
+			unmarshalErr := json.Unmarshal(tcCase.raw, &direct)
+			checkErr(t, "json.Unmarshal", unmarshalErr, tcCase.wantField, true)
+			if strings.Contains(unmarshalErr.Error(), "decode strict JSON:") {
+				t.Errorf("json.Unmarshal unexpectedly included decode strict JSON prefix: %s", unmarshalErr)
+			}
+
+			// Nested inside an obligation parsed via ParseReceipt.
+			r := makeValidSealedReceipt(t)
+			r.Obligations = []receipt.ObligationEntry{{
+				ID:              "trace.decode.err",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomePassed,
+				Engine:          receipt.ObligationEngine{Name: "go-test"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence:        receipt.ObligationEvidence{Kind: model.EvidencePassedTest},
+			}}
+			rawR, mErr := json.Marshal(r)
+			if mErr != nil {
+				t.Fatalf("marshal receipt: %v", mErr)
+			}
+			needle := []byte(`"evidence":{"kind":"passed_test"}`)
+			repl := append(bytes.Clone(needle), []byte(`,"trace_coverage":`)...)
+			repl = append(repl, tcCase.raw...)
+			nestedRaw := bytes.Replace(rawR, needle, repl, 1)
+			_, receiptErr := receipt.ParseReceipt(nestedRaw)
+			checkErr(t, "ParseReceipt(obligation)", receiptErr, tcCase.wantField, !tcCase.handledByOuter)
+		})
+	}
+}

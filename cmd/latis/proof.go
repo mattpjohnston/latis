@@ -838,7 +838,7 @@ func runProofLean(ctx context.Context, args []string) (int, error) {
 			if mkErr != nil {
 				return 2, fmt.Errorf("create temp worktree dir: %w", mkErr)
 			}
-			wtDir := filepath.Join(wtParent, "checkout")
+			wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 			defer func() {
 				_ = gitutil.Command(context.Background(), absRepo, "worktree", "remove", "--force", wtDir).Run()
 				_ = os.RemoveAll(wtParent)

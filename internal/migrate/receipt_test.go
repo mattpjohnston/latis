@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2638,18 +2639,21 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 	binDir := t.TempDir()
 	countFile := filepath.Join(binDir, "worktree-add-count")
 	modeFile := filepath.Join(binDir, "fail-mode")
-	if wErr := os.WriteFile(modeFile, []byte("transient"), 0o600); wErr != nil {
-		t.Fatal(wErr)
-	}
+	wtDirFile := filepath.Join(binDir, "worktree-add-dirs")
 	shimPath := filepath.Join(binDir, "git")
 	shimScript := "#!/bin/sh\n" +
 		"is_wt_add=0\n" +
 		"prev=\"\"\n" +
+		"wt_dir=\"\"\n" +
+		"capture_wt_dir=0\n" +
 		"for arg in \"$@\"; do\n" +
-		"  if [ \"$prev\" = \"worktree\" ] && [ \"$arg\" = \"add\" ]; then is_wt_add=1; break; fi\n" +
+		"  if [ \"$capture_wt_dir\" -eq 1 ]; then wt_dir=\"$arg\"; capture_wt_dir=0; fi\n" +
+		"  if [ \"$prev\" = \"worktree\" ] && [ \"$arg\" = \"add\" ]; then is_wt_add=1; fi\n" +
+		"  if [ \"$is_wt_add\" -eq 1 ] && [ \"$arg\" = \"--detach\" ]; then capture_wt_dir=1; fi\n" +
 		"  prev=\"$arg\"\n" +
 		"done\n" +
 		"if [ \"$is_wt_add\" -eq 1 ]; then\n" +
+		"  printf '%s\\n' \"$wt_dir\" >> \"" + wtDirFile + "\"\n" +
 		"  n=0\n" +
 		"  if [ -f \"" + countFile + "\" ]; then n=$(cat \"" + countFile + "\"); fi\n" +
 		"  n=$((n + 1))\n" +
@@ -2657,6 +2661,10 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 		"  mode=$(cat \"" + modeFile + "\")\n" +
 		"  if [ \"$n\" -eq 1 ] && [ \"$mode\" = \"transient\" ]; then\n" +
 		"    echo \"fatal: failed to read '/repo/.git/worktrees/other/commondir': No such file or directory\" >&2\n" +
+		"    exit 128\n" +
+		"  fi\n" +
+		"  if [ \"$n\" -eq 1 ] && [ \"$mode\" = \"mkdir_race\" ]; then\n" +
+		"    echo \"fatal: could not create directory of '.git/worktrees/checkout': No such file or directory\" >&2\n" +
 		"    exit 128\n" +
 		"  fi\n" +
 		"  if [ \"$mode\" = \"permanent\" ]; then\n" +
@@ -2670,24 +2678,57 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	// Transient commondir failure on first worktree add retries once and succeeds.
-	res, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
-		ReceiptPath: rcptPath,
-		RepoRoot:    dir,
-		Replay:      true,
-	})
-	if err != nil {
-		t.Fatalf("VerifyReceipt expected transient worktree add retry to succeed, got err: %v", err)
-	}
-	if res.Replay != receipt.ReplayMatched || !res.ChangeAccepted {
-		t.Fatalf("expected ReplayMatched and ChangeAccepted after transient retry, got %+v", res)
-	}
-	countBytes, rErr := os.ReadFile(countFile)
-	if rErr != nil {
-		t.Fatalf("read worktree add counter: %v", rErr)
-	}
-	if strings.TrimSpace(string(countBytes)) != "2" {
-		t.Fatalf("expected exactly 2 worktree add attempts (1 failure + 1 retry), got %q", strings.TrimSpace(string(countBytes)))
+	// Transient commondir and .git/worktrees mkdir races retry once and succeed,
+	// passing a unique parent-derived leaf name instead of fixed "checkout".
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"commondir_missing", "transient"},
+		{"worktrees_mkdir_race", "mkdir_race"},
+	} {
+		if rmErr := os.Remove(countFile); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			t.Fatal(rmErr)
+		}
+		if rmErr := os.Remove(wtDirFile); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			t.Fatal(rmErr)
+		}
+		if wErr := os.WriteFile(modeFile, []byte(tc.mode), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		res, vErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+			ReceiptPath: rcptPath,
+			RepoRoot:    dir,
+			Replay:      true,
+		})
+		if vErr != nil {
+			t.Fatalf("%s: VerifyReceipt expected transient worktree add retry to succeed, got err: %v", tc.name, vErr)
+		}
+		if res.Replay != receipt.ReplayMatched || !res.ChangeAccepted {
+			t.Fatalf("%s: expected ReplayMatched and ChangeAccepted after transient retry, got %+v", tc.name, res)
+		}
+		countBytes, rErr := os.ReadFile(countFile)
+		if rErr != nil {
+			t.Fatalf("%s: read worktree add counter: %v", tc.name, rErr)
+		}
+		if strings.TrimSpace(string(countBytes)) != "2" {
+			t.Fatalf("%s: expected exactly 2 worktree add attempts (1 failure + 1 retry), got %q", tc.name, strings.TrimSpace(string(countBytes)))
+		}
+		dirBytes, dErr := os.ReadFile(wtDirFile)
+		if dErr != nil {
+			t.Fatalf("%s: read recorded worktree dirs: %v", tc.name, dErr)
+		}
+		recorded := strings.Split(strings.TrimSpace(string(dirBytes)), "\n")
+		if len(recorded) != 2 {
+			t.Fatalf("%s: expected 2 recorded worktree paths, got %v", tc.name, recorded)
+		}
+		for _, wtDir := range recorded {
+			leaf := filepath.Base(wtDir)
+			parentBase := filepath.Base(filepath.Dir(wtDir))
+			if leaf == "checkout" || leaf != parentBase || !strings.HasPrefix(leaf, "latis-receipt-replay-") {
+				t.Fatalf("%s: expected wtDir leaf to match unique parent temp basename, got %q (leaf=%q, parent=%q)", tc.name, wtDir, leaf, parentBase)
+			}
+		}
 	}
 
 	// Non-transient worktree add error is NOT retried.
@@ -2710,5 +2751,82 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 	}
 	if strings.TrimSpace(string(permCount)) != "1" {
 		t.Fatalf("expected non-transient worktree error not to retry (1 attempt), got %q", strings.TrimSpace(string(permCount)))
+	}
+}
+
+func TestVerifyReceiptConcurrentReplayNoWorktreeCollision(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": receiptBadNginx,
+	})
+	commitFile(t, dir, "fix-waf", "nginx.conf", receiptGoodNginx, "harden nginx")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "concurrent.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "fix-waf",
+		Targets:     []string{"nginx.conf"},
+		Rules:       []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:      true,
+		ReceiptPath: rcptPath,
+	})
+	if err != nil || rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("RunVerifyStep: err=%v verdict=%q", err, rep.Verdict)
+	}
+
+	const workers = 6
+	start := make(chan struct{})
+	type workerResult struct {
+		idx int
+		res *receipt.VerifyResult
+		err error
+	}
+	results := make(chan workerResult, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res, vErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+				ReceiptPath: rcptPath,
+				RepoRoot:    dir,
+				Replay:      true,
+			})
+			results <- workerResult{idx: idx, res: res, err: vErr}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	for r := range results {
+		if r.err != nil {
+			t.Errorf("worker %d VerifyReceipt replay failed: %v", r.idx, r.err)
+			continue
+		}
+		if r.res == nil ||
+			r.res.Integrity != receipt.IntegrityValid ||
+			r.res.GitBinding != receipt.GitBindingValid ||
+			r.res.Replay != receipt.ReplayMatched ||
+			!r.res.ChangeAccepted {
+			t.Errorf("worker %d unexpected replay result: %+v", r.idx, r.res)
+		}
+	}
+
+	if _, statErr := os.Stat(filepath.Join(dir, ".git", "worktrees", "checkout")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected shared .git/worktrees/checkout entry: statErr=%v", statErr)
+	}
+	wtOut, wtErr := exec.CommandContext(t.Context(), "git", "-C", dir, "worktree", "list", "--porcelain").CombinedOutput()
+	if wtErr != nil {
+		t.Fatalf("git worktree list: %v (%s)", wtErr, string(wtOut))
+	}
+	if strings.Contains(string(wtOut), "latis-receipt-replay-") {
+		t.Fatalf("lingering replay worktrees after concurrent verification:\n%s", string(wtOut))
 	}
 }

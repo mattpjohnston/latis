@@ -486,7 +486,7 @@ func runChallengerAtCommit(
 	if mkErr != nil {
 		return failInconclusive(fmt.Sprintf("create challenger temp dir: %v", mkErr), "")
 	}
-	wtDir := filepath.Join(wtParent, "checkout")
+	wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 	defer func() {
 		gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 		_ = os.RemoveAll(wtParent)

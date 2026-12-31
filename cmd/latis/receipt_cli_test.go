@@ -337,7 +337,13 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 	if !strings.Contains(helpRes.stdout, "latis receipt verify <path> [flags]") {
 		t.Fatalf("expected receipt verify in top-level usage, got:\n%s", helpRes.stdout)
 	}
-	assertExitCode(t, runLatis(t, tmp, "receipt", "--help"), 0)
+	receiptHelp := runLatis(t, tmp, "receipt", "--help")
+	assertExitCode(t, receiptHelp, 0)
+	normalizedHelp := strings.Join(strings.Fields(receiptHelp.stdout), " ")
+	if !strings.Contains(normalizedHelp, "Map verified evidence to framework controls") ||
+		strings.Contains(receiptHelp.stdout, "--required-manifest") {
+		t.Fatalf("unexpected receipt map summary in receipt --help:\n%s", receiptHelp.stdout)
+	}
 	assertExitCode(t, runLatis(t, tmp, "receipt", "verify", "--help"), 0)
 
 	invalidCases := []struct {
@@ -357,11 +363,68 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 		{"nonexistent_repo_dir", []string{"receipt", "verify", rcptPath, "--repo", filepath.Join(tmp, "no-such-repo")}},
 		{"whitespace_repo_flag", []string{"receipt", "verify", rcptPath, "--repo", " "}},
 		{"whitespace_manifest_flag", []string{"receipt", "verify", rcptPath, "--required-manifest", " "}},
+		{"map_whitespace_manifest_flag", []string{"receipt", "map", "--receipt", rcptPath, "--repo", repo, "--required-manifest", " "}},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			res := runLatis(t, tmp, tc.args...)
 			assertExitCode(t, res, 2)
+		})
+	}
+
+	// Whitespace-only --required-manifest produces aligned error wording across receipt verify and receipt map.
+	const wantWSManifestErr = "invalid --required-manifest path: must not be whitespace-only"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"verify", []string{"receipt", "verify", rcptPath, "--required-manifest", " "}},
+		{"map", []string{"receipt", "map", "--receipt", rcptPath, "--repo", repo, "--required-manifest", " "}},
+	} {
+		t.Run("whitespace_manifest_wording_"+tc.name, func(t *testing.T) {
+			res := runLatis(t, tmp, tc.args...)
+			assertExitCode(t, res, 2)
+			if !strings.Contains(res.stderr, wantWSManifestErr) {
+				t.Fatalf("expected stderr containing %q, got:\n%s", wantWSManifestErr, res.stderr)
+			}
+		})
+	}
+
+	// Unsigned receipt with a recorded failed verdict must not suggest --replay.
+	failedRaw, readErr := os.ReadFile(rcptPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	failedReceipt, parseErr := receipt.ParseReceipt(failedRaw)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	failedReceipt.Verdict = model.VerifyVerdictFailed
+	if sealErr := receipt.NormalizeAndSeal(failedReceipt); sealErr != nil {
+		t.Fatal(sealErr)
+	}
+	failedBytes, marshalErr := json.MarshalIndent(failedReceipt, "", "  ")
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	failedPath := writeTestFile(t, tmp, "failed-verdict.receipt.json", string(failedBytes)+"\n")
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"passive", []string{"receipt", "verify", failedPath}},
+		{"with_repo", []string{"receipt", "verify", failedPath, "--repo", repo}},
+	} {
+		t.Run("unsigned_failed_verdict_no_replay_hint_"+tc.name, func(t *testing.T) {
+			res := runLatis(t, tmp, tc.args...)
+			assertExitCode(t, res, 0)
+			if !strings.Contains(res.stdout, "Change accepted:    no") ||
+				!strings.Contains(res.stdout, `Limiting reason:    receipt verdict is "failed"`) {
+				t.Fatalf("expected rejected failed-verdict text, got:\n%s", res.stdout)
+			}
+			if strings.Contains(res.stdout, "--replay") {
+				t.Fatalf("failed-verdict receipt must not suggest --replay, got:\n%s", res.stdout)
+			}
 		})
 	}
 

@@ -1852,6 +1852,74 @@ func TestRenderVerifyTextTrustedProducerWithoutReplay(t *testing.T) {
 	}
 }
 
+func TestRenderVerifyTextUnsignedFailedVerdictOmitsReplayHint(t *testing.T) {
+	t.Parallel()
+
+	for _, verdict := range []model.VerifyVerdict{
+		model.VerifyVerdictFailed,
+		model.VerifyVerdictReviewRequired,
+	} {
+		t.Run("unsigned_"+string(verdict), func(t *testing.T) {
+			t.Parallel()
+			r := makeValidSealedReceipt(t)
+			r.Verdict = verdict
+			if err := receipt.NormalizeAndSeal(r); err != nil {
+				t.Fatalf("NormalizeAndSeal: %v", err)
+			}
+			eval := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+				Receipt:           r,
+				Integrity:         receipt.IntegrityValid,
+				GitBinding:        receipt.GitBindingValid,
+				Replay:            receipt.ReplayNotPerformed,
+				ScopeCompleteness: receipt.ScopeComplete,
+				TrustedProducer:   receipt.ProducerNotEstablished,
+			})
+			got := receipt.RenderVerifyText(&eval)
+			if strings.Contains(got, "--replay") {
+				t.Errorf("unsigned receipt with recorded verdict %q must not suggest --replay:\n%s", verdict, got)
+			}
+			if !strings.Contains(got, `receipt verdict is "`+string(verdict)+`"`) {
+				t.Errorf("expected recorded verdict reason in output:\n%s", got)
+			}
+		})
+	}
+
+	t.Run("unsigned_passed_still_suggests_replay", func(t *testing.T) {
+		t.Parallel()
+		r := makeValidSealedReceipt(t)
+		eval := receipt.EvaluateAcceptance(receipt.AcceptanceInput{
+			Receipt:           r,
+			Integrity:         receipt.IntegrityValid,
+			GitBinding:        receipt.GitBindingValid,
+			Replay:            receipt.ReplayNotPerformed,
+			ScopeCompleteness: receipt.ScopeComplete,
+			TrustedProducer:   receipt.ProducerNotEstablished,
+		})
+		got := receipt.RenderVerifyText(&eval)
+		if !strings.Contains(got, "Next:               re-run with --repo <dir> --replay --require-verified to independently verify this receipt\n") {
+			t.Errorf("unsigned passed receipt should still suggest --replay:\n%s", got)
+		}
+	})
+
+	t.Run("nil_receipt_failed_verdict_omits_replay", func(t *testing.T) {
+		t.Parallel()
+		res := &receipt.VerifyResult{
+			Verdict:           model.VerifyVerdictFailed,
+			Integrity:         receipt.IntegrityValid,
+			GitBinding:        receipt.GitBindingValid,
+			Replay:            receipt.ReplayNotPerformed,
+			ScopeCompleteness: receipt.ScopeComplete,
+			TrustedProducer:   receipt.ProducerNotEstablished,
+			ChangeAccepted:    false,
+			Reasons:           []string{`receipt verdict is "failed"`},
+		}
+		got := receipt.RenderVerifyText(res)
+		if strings.Contains(got, "--replay") {
+			t.Errorf("failed verdict VerifyResult must not suggest --replay:\n%s", got)
+		}
+	})
+}
+
 func TestRenderVerifyTextEscapesANSIAndNewlines(t *testing.T) {
 	t.Parallel()
 	res := &receipt.VerifyResult{
