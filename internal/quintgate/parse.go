@@ -454,7 +454,8 @@ func isObservationDeclStart(tokens []qntToken, idx int) bool {
 					return true
 				}
 				if (t.kind == tokPunct && (t.text == "}" || t.text == ";")) ||
-					(t.kind == tokIdent && quintDeclStarters[t.text]) {
+					(t.kind == tokIdent && quintDeclStarters[t.text]) ||
+					(t.kind == tokIdent && t.text == "observation" && k+1 < len(tokens) && tokens[k+1].kind == tokIdent) {
 					return false
 				}
 			}
@@ -825,8 +826,7 @@ func parseTrackedDeclaration(
 	bodyStart := eqIdx + 1
 	bodyEnd := bodyStart
 	depth = baseDepth
-	inLocalBinding := false
-	localOK := true // Allow unbraced local `val`/`def`/`pure`/`nondet` immediately after '=' or after ';' ending a local binding.
+	localOK := true // Allow a single unbraced local `val`/`def`/`pure`/`nondet` only immediately after '='.
 	for bodyEnd < len(tokens) {
 		t := tokens[bodyEnd]
 		if depth == baseDepth {
@@ -837,20 +837,18 @@ func parseTrackedDeclaration(
 				(t.text == "pure" && bodyEnd+1 < len(tokens) && tokens[bodyEnd+1].kind == tokIdent &&
 					(tokens[bodyEnd+1].text == "val" || tokens[bodyEnd+1].text == "def")))
 			if localOK && isLocalStarter {
-				inLocalBinding = true
 				localOK = false
-				bodyEnd++
+				if t.text == "pure" {
+					bodyEnd += 2
+				} else {
+					bodyEnd++
+				}
 				continue
 			}
 			if isModuleDeclBoundary(tokens, bodyEnd) {
 				break
 			}
-			if t.kind == tokPunct && t.text == ";" {
-				localOK = inLocalBinding
-				inLocalBinding = false
-			} else {
-				localOK = false
-			}
+			localOK = false
 		}
 		if t.kind == tokPunct {
 			switch t.text {

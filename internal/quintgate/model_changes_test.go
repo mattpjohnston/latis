@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/quintgate"
@@ -1282,6 +1283,200 @@ module Main {
 		)
 		if !hasModelChange(resAlias.ModelChanges, "modified", "A.delta") {
 			t.Fatalf("expected modified A.delta through shadowed alias X, got %+v", resAlias.ModelChanges)
+		}
+	})
+
+	t.Run("nested_unbraced_local_val_followed_by_semicolon_never_swallows_next_invariant", func(t *testing.T) {
+		t.Parallel()
+		unrelatedMain := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  val safetyInv = n >= 0
+}
+`
+		// (a) Inside `run`: `run t = val a = val b = 1\n b\n init;\n val secondInv = m >= 0;`
+		runBase := `module Second {
+  var m: int
+  action init = m' = 0
+  action step = m' = m + 1
+  run t = val a = val b = 1
+    b
+    init;
+  val secondInv = m >= 0;
+}
+`
+		runHead := strings.Replace(runBase, "val secondInv = m >= 0;", "val secondInv = true;", 1)
+		resRun := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": unrelatedMain, "specs/Second.qnt": runBase},
+			map[string]string{"specs/Main.qnt": unrelatedMain, "specs/Second.qnt": runHead},
+			nil,
+			"",
+		)
+		if resRun.Outcome != model.OutcomeDisproven || resRun.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("(a) expected disproven/spec_weakened when secondInv weakened after nested local val in run, got %+v", resRun)
+		}
+
+		// (b) Module-level (without run): `val a = val b = 1\n b;\n val secondInv = m >= 0;`
+		modBase := `module Second {
+  var m: int
+  action init = m' = 0
+  action step = m' = m + 1
+  val a = val b = 1
+    b;
+  val secondInv = m >= 0;
+}
+`
+		modHead := strings.Replace(modBase, "val secondInv = m >= 0;", "val secondInv = true;", 1)
+		resMod := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": unrelatedMain, "specs/Second.qnt": modBase},
+			map[string]string{"specs/Main.qnt": unrelatedMain, "specs/Second.qnt": modHead},
+			nil,
+			"",
+		)
+		if resMod.Outcome != model.OutcomeDisproven || resMod.ReasonCode != model.ReasonSpecWeakened {
+			t.Fatalf("(b) expected disproven/spec_weakened when secondInv weakened after module-level nested local val, got %+v", resMod)
+		}
+	})
+
+	t.Run("adding_invariants_or_spec_files_emits_no_spurious_root_label_model_changes", func(t *testing.T) {
+		t.Parallel()
+		// (a) Adding `val deltaInv = delta >= 1` to imported lib.qnt that has its own `import Defs.*`.
+		libBase := `module Defs {
+  pure val delta: int = 1
+}
+module Lib {
+  import Defs.*
+  pure val stepDelta: int = delta
+}
+`
+		libHead := `module Defs {
+  pure val delta: int = 1
+}
+module Lib {
+  import Defs.*
+  pure val stepDelta: int = delta
+  val deltaInv = delta >= 1
+}
+`
+		mainSrc := `module Main {
+  import Lib.* from "./lib"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + stepDelta
+  val safetyInv = n >= 0
+}
+`
+		resAddInv := runModelChangeCase(t,
+			map[string]string{"specs/lib.qnt": libBase, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/lib.qnt": libHead, "specs/Main.qnt": mainSrc},
+			nil,
+			"",
+		)
+		if len(resAddInv.ModelChanges) != 0 {
+			t.Fatalf("(a) expected 0 model_changes when adding invariant to imported lib.qnt with pathless import, got %+v", resAddInv.ModelChanges)
+		}
+
+		// (b) Adding a new spec file Spec2.qnt importing ./lib must NOT mark Lib as modified.
+		spec2Src := `module Spec2 {
+  import Lib.* from "./lib"
+  var m: int
+  action init = m' = 0
+  action step = m' = m + stepDelta
+  val spec2Inv = m >= 0
+}
+`
+		resAddSpec := runModelChangeCase(t,
+			map[string]string{"specs/lib.qnt": libBase, "specs/Main.qnt": mainSrc},
+			map[string]string{"specs/lib.qnt": libBase, "specs/Main.qnt": mainSrc, "specs/Spec2.qnt": spec2Src},
+			nil,
+			"",
+		)
+		for _, mc := range resAddSpec.ModelChanges {
+			if mc.QualifiedName == "Lib" || strings.HasPrefix(mc.QualifiedName, "Lib.") {
+				t.Fatalf("(b) adding Spec2.qnt must not mark Lib as changed, got %+v", resAddSpec.ModelChanges)
+			}
+		}
+
+		// (c) Adding the project's first invariant (leaving init/step fallback roots) emits 0 model_changes.
+		firstBaseLib := `module Defs {
+  pure val delta: int = 1
+}
+module Lib {
+  import Defs.*
+  var n: int
+  action init = n' = 0
+  action step = n' = n + delta
+}
+`
+		firstBaseMain := `module Main {
+  import Lib.* from "./lib"
+}
+`
+		firstHeadMain := `module Main {
+  import Lib.* from "./lib"
+  val safetyInv = n >= 0
+}
+`
+		resFirstInv := runModelChangeCase(t,
+			map[string]string{"specs/lib.qnt": firstBaseLib, "specs/Main.qnt": firstBaseMain},
+			map[string]string{"specs/lib.qnt": firstBaseLib, "specs/Main.qnt": firstHeadMain},
+			nil,
+			"",
+		)
+		if len(resFirstInv.ModelChanges) != 0 {
+			t.Fatalf("(c) expected 0 model_changes when adding project's first invariant, got %+v", resFirstInv.ModelChanges)
+		}
+	})
+
+	t.Run("scale_320kb_observation_linear_time_and_type_observation_decl", func(t *testing.T) {
+		t.Parallel()
+		// 320 KB repeated `observation a : ` inside `run` parses linearly well under 250ms,
+		// and `type observation = int; observation x : observation = 1` still extracts cleanly.
+		var obsStress strings.Builder
+		obsStress.WriteString("module Stress {\n  run r = ")
+		obsStress.WriteString(strings.Repeat("observation a : ", 20480))
+		obsStress.WriteString("true\n  val safetyInv = true\n}\n")
+		stressBytes := []byte(obsStress.String())
+		startObs := time.Now()
+		stressParsed, err := quintgate.ParseSpec("stress.qnt", stressBytes)
+		obsElapsed := time.Since(startObs)
+		t.Logf("320KB observation ParseSpec (%d bytes) elapsed: %s", len(stressBytes), obsElapsed)
+		if err != nil {
+			t.Fatalf("ParseSpec 320KB observation stress: %v", err)
+		}
+		if len(stressParsed.Declarations) != 1 || stressParsed.Declarations[0].Name != "safetyInv" {
+			t.Fatalf("expected safetyInv extracted after 320KB observation stress run, got %+v", stressParsed.Declarations)
+		}
+		if obsElapsed >= 250*time.Millisecond {
+			t.Fatalf("320KB observation ParseSpec took %s (want < 250ms)", obsElapsed)
+		}
+
+		obsTypeBase := `module Main {
+  type observation = int
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  observation x : observation = 1
+  val safetyInv = n >= 0
+}
+`
+		obsTypeHead := strings.Replace(obsTypeBase, "observation x : observation = 1", "observation x : observation = 2", 1)
+		obsTypeRes := runModelChangeCase(t,
+			map[string]string{"specs/Main.qnt": obsTypeBase},
+			map[string]string{"specs/Main.qnt": obsTypeHead},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		foundObs := false
+		for _, mc := range obsTypeRes.ModelChanges {
+			if mc.Kind == "modified" && mc.QualifiedName == "Main.x" && mc.DeclKind == quintgate.DeclarationKind("observation") {
+				foundObs = true
+				break
+			}
+		}
+		if !foundObs {
+			t.Fatalf("expected `observation x : observation = 1 -> 2` to extract cleanly as modified observation Main.x, got %+v", obsTypeRes.ModelChanges)
 		}
 	})
 }
