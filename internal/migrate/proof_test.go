@@ -2405,6 +2405,8 @@ func TestProofLean4ModelChangesDisclosureGatingAndCombinedMerge(t *testing.T) {
 	})
 	commitFile(t, dir, "weak-lean", "formal/Demo.lean", weakLean, "weaken Lean def IsSafe")
 	mustGit(t, dir, "checkout", "main")
+	commitFile(t, dir, "quint-only-mc", "specs/Fleet.qnt", guttedQnt, "gut Quint step only")
+	mustGit(t, dir, "checkout", "main")
 	commitFile(t, dir, "proof-only", "formal/Demo.lean", proofOnlyLean, "edit proof body only")
 	mustGit(t, dir, "checkout", "main")
 	commitFile(t, dir, "combined-mc", "formal/Demo.lean", weakLean, "weaken Lean def IsSafe")
@@ -2469,6 +2471,39 @@ func TestProofLean4ModelChangesDisclosureGatingAndCombinedMerge(t *testing.T) {
 	}
 	if approvedRep.Verdict != model.VerifyVerdictPassed {
 		t.Fatalf("expected passed verdict when ApproveModelChanges=true, got %q (checks=%+v)", approvedRep.Verdict, approvedRep.Checks)
+	}
+
+	// Active replay of an approved Lean-only receipt carrying model_changes reproduces
+	// the approved check (ReplayMatched), rejecting without caller approval and accepting with it.
+	verLeanReplayReject, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath: approvedPath,
+		RepoRoot:    dir,
+		Replay:      true,
+		AllowExec:   true,
+		LookPath:    lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt Lean-only active replay without approval: %v", err)
+	}
+	if verLeanReplayReject.Replay != receipt.ReplayMatched || verLeanReplayReject.ChangeAccepted ||
+		len(verLeanReplayReject.Obligations) != 1 || verLeanReplayReject.Obligations[0].Outcome != model.OutcomeUnknown {
+		t.Fatalf("expected ReplayMatched, ChangeAccepted=false, and unknown effective obligation on Lean-only active replay without approval, got %+v", verLeanReplayReject)
+	}
+
+	verLeanReplayAccept, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+		ReceiptPath:         approvedPath,
+		RepoRoot:            dir,
+		Replay:              true,
+		AllowExec:           true,
+		ApproveModelChanges: true,
+		LookPath:            lookPath,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipt Lean-only active replay with approval: %v", err)
+	}
+	if verLeanReplayAccept.Replay != receipt.ReplayMatched || !verLeanReplayAccept.ChangeAccepted ||
+		len(verLeanReplayAccept.Obligations) != 1 || verLeanReplayAccept.Obligations[0].Outcome != model.OutcomeProven {
+		t.Fatalf("expected ReplayMatched and ChangeAccepted=true on Lean-only active replay with approval, got %+v", verLeanReplayAccept)
 	}
 
 	privPEM, pubPEM, _, err := receipt.GenerateKeyPair()
@@ -2637,5 +2672,50 @@ func TestProofLean4ModelChangesDisclosureGatingAndCombinedMerge(t *testing.T) {
 	}
 	if !verCombinedAccept.ChangeAccepted || verCombinedAccept.Replay != receipt.ReplayMatched {
 		t.Fatalf("expected combined Quint+Lean receipt accepted on replay with approval, got %+v", verCombinedAccept)
+	}
+
+	// 6. Asymmetric mixed receipts where one gate has unapproved model changes and the other
+	// has none must NOT falsely infer replayApproveModelChanges=true during active replay.
+	for _, tc := range []struct {
+		name    string
+		headRef string
+	}{
+		{name: "quint_unapproved_lean_clean", headRef: "quint-only-mc"},
+		{name: "lean_unapproved_quint_clean", headRef: "weak-lean"},
+	} {
+		rcptPath := filepath.Join(t.TempDir(), tc.name+".receipt.json")
+		mixRep, mixErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot:        dir,
+			Policy:          pol,
+			BaseRef:         "main",
+			HeadRef:         tc.headRef,
+			ReceiptPath:     rcptPath,
+			LeanDir:         "formal",
+			QuintDir:        "specs",
+			QuintInvariants: []string{"safetyInv"},
+			LookPath:        lookPath,
+		})
+		if mixErr != nil {
+			t.Fatalf("RunVerifyStep %s: %v", tc.name, mixErr)
+		}
+		if mixRep.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("%s: expected review_required verdict, got %q (checks=%+v)", tc.name, mixRep.Verdict, mixRep.Checks)
+		}
+		for _, callerApprove := range []bool{false, true} {
+			verMix, verErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+				ReceiptPath:         rcptPath,
+				RepoRoot:            dir,
+				Replay:              true,
+				AllowExec:           true,
+				ApproveModelChanges: callerApprove,
+				LookPath:            lookPath,
+			})
+			if verErr != nil {
+				t.Fatalf("VerifyReceipt %s (callerApprove=%t): %v", tc.name, callerApprove, verErr)
+			}
+			if verMix.Replay != receipt.ReplayMatched || verMix.ChangeAccepted {
+				t.Fatalf("%s (callerApprove=%t): expected ReplayMatched and ChangeAccepted=false, got %+v", tc.name, callerApprove, verMix)
+			}
+		}
 	}
 }
