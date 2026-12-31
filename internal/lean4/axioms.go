@@ -339,7 +339,7 @@ func isSafeLeanQualifiedName(name string) bool {
 
 // isSafeLeanAuditDeclName validates a Lean 4 internal or user constant name reported by
 // Environment / CollectAxioms auditing, permitting numeric segments and macro-hygiene
-// markers (`_@`) such as `_private.Mod.0.thm` or `_private.Mod.0.beq._@.Mod._hyg.123`.
+// markers (`_@` / `«_@»`) such as `_private.Mod.0.thm` or `_private.Mod.0.beq.«_@».Mod._hyg.25`.
 func isSafeLeanAuditDeclName(name string) bool {
 	return isSafeLeanName(name, true)
 }
@@ -375,7 +375,7 @@ func isSafeLeanName(name string, allowNumericSegments bool) bool {
 	}
 	segs := strings.Split(name, ".")
 	for segIdx, seg := range segs {
-		if allowNumericSegments && segIdx > 0 && (isAllASCIIDigits(seg) || seg == "_@") {
+		if allowNumericSegments && segIdx > 0 && (isAllASCIIDigits(seg) || seg == "_@" || seg == "«_@»") {
 			continue
 		}
 		if !isSafeLeanIdentSegment(seg) {

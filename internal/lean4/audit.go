@@ -1036,10 +1036,14 @@ func inferUniqueGraphRoot(
 }
 
 // buildAllDeclAuditScript builds an ephemeral Lean 4 meta-audit script piped to
-// `lake env lean --stdin` (never written into the repository) that imports every
-// project module, sweeps `_root_.Lean.collectAxioms` across ALL declarations in
-// those modules (including private theorems/lemmas/defs and generated helpers,
+// `lake env lean --stdin` (never written into the repository) that emits
+// `import Lean` only and loads project `.olean` modules at runtime via
+// `_root_.Lean.importModules` + `_root_.Lean.setEnv` so project typeclass
+// instances, macros, or attributes cannot interfere with audit elaboration.
+// It sweeps `_root_.Lean.collectAxioms` across ALL declarations in those
+// modules (including private theorems/lemmas/defs and generated helpers,
 // skipping only range-less compiler-generated unsafe IR/specialization helpers
+// that are not user `_default`/`_inherited_default` structure defaults and
 // whose transitive dependencies are approved, internal erasure axioms, or
 // compiler-generated unsafe IR helpers), optionally validates elaborated
 // separating-pair witnesses in Lean's Environment, and emits a mandatory
@@ -1078,23 +1082,22 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 
 	var b strings.Builder
 	b.WriteString("import Lean\n")
-	for _, mod := range mods {
-		fmt.Fprintf(&b, "import %s\n", mod)
-	}
 	b.WriteString(leanAuditCommonHelpers)
 	if requireWitnesses {
 		b.WriteString(leanWitnessHelpers)
 	}
 
 	modLits := make([]string, len(mods))
+	importLits := make([]string, len(mods))
 	for i, mod := range mods {
 		modLits[i] = "`" + mod
+		importLits[i] = "{ module := `" + mod + " }"
 	}
 	axLits := make([]string, len(approvedAxioms))
 	for i, ax := range approvedAxioms {
 		axLits[i] = "`" + ax
 	}
-	fmt.Fprintf(&b, leanAuditEvalHeader, strings.Join(modLits, ", "), strings.Join(axLits, ", "))
+	fmt.Fprintf(&b, leanAuditEvalHeader, strings.Join(modLits, ", "), strings.Join(importLits, ", "), strings.Join(axLits, ", "))
 	if requireWitnesses {
 		b.WriteString("  let mut witnesses : _root_.List _root_.Lean.Name := []\n")
 	}
@@ -1114,7 +1117,10 @@ const (
 	leanAuditCommonHelpers = `
 namespace _LatisAudit
 private def isCompilerUnsafe (env : _root_.Lean.Environment) (n : _root_.Lean.Name) : _root_.Lean.Core.CoreM _root_.Bool := do
-  if n == ` + "`sorryAx" + ` || !n.isInternal || !n.isInternalDetail then
+  let isDefault := match n with
+    | .str _ s => s == "_default" || s == "_inherited_default"
+    | _ => false
+  if n == ` + "`sorryAx" + ` || isDefault || !n.isInternal || !n.isInternalDetail then
     _root_.Pure.pure false
   else
     match env.find? n with
@@ -1260,8 +1266,9 @@ end _LatisAudit
 `
 	leanAuditEvalHeader = `
 #eval show _root_.Lean.Core.CoreM _root_.Unit from do
-  let env ← _root_.Lean.MonadEnv.getEnv
   let targetMods : _root_.List _root_.Lean.Name := [%s]
+  let env ← _root_.Lean.importModules #[%s] {}
+  _root_.Lean.setEnv env
   let approved : _root_.List _root_.Lean.Name := [%s]
   let mut foundMods : _root_.List _root_.Lean.Name := []
   let mut checked : _root_.Nat := 0

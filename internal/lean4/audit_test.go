@@ -86,9 +86,22 @@ exit 2
 		if err != nil {
 			t.Fatalf("read captured audit script: %v", err)
 		}
-		for _, want := range []string{"import Lean", "import Leaf", "import Mid", "import Root", "_root_.Lean.Core.CoreM", "_root_.Lean.MonadEnv.getEnv", "_root_.ToString.toString", "_root_.Lean.collectAxioms", "env.header.moduleData"} {
+		for _, want := range []string{
+			"import Lean\n",
+			"_root_.Lean.Core.CoreM",
+			"_root_.Lean.importModules #[{ module := `Leaf }, { module := `Mid }, { module := `Root }] {}",
+			"_root_.Lean.setEnv env",
+			"_root_.ToString.toString",
+			"_root_.Lean.collectAxioms",
+			"env.header.moduleData",
+		} {
 			if !strings.Contains(string(auditScript), want) {
 				t.Errorf("audit script missing %q:\n%s", want, string(auditScript))
+			}
+		}
+		for _, forbid := range []string{"import Leaf", "import Mid", "import Root", "_root_.Lean.MonadEnv.getEnv"} {
+			if strings.Contains(string(auditScript), forbid) {
+				t.Errorf("audit script must not contain %q (must isolate from project instances):\n%s", forbid, string(auditScript))
 			}
 		}
 	})
@@ -1028,8 +1041,10 @@ echo "'witness_c' does not depend on any axioms"
 			t.Fatalf("read audit script: %v", err)
 		}
 		for _, want := range []string{
+			"import Lean\n",
 			"_root_.Lean.Core.CoreM",
-			"_root_.Lean.MonadEnv.getEnv",
+			"_root_.Lean.importModules #[{ module := `Demo }] {}",
+			"_root_.Lean.setEnv env",
 			"_root_.ToString.toString",
 			"_root_.Lean.Meta.MetaM.run'",
 			"_root_.Lean.Meta.whnf",
@@ -1044,6 +1059,7 @@ echo "'witness_c' does not depend on any axioms"
 			"!fp.isConst || !fn.isConst",
 			"isConn fpw || isConn fnw",
 			"_LatisAudit.isCompilerUnsafe",
+			`s == "_default" || s == "_inherited_default"`,
 			"_root_.Lean.findDeclarationRanges?",
 			"!n.isInternal || !n.isInternalDetail",
 			"!_root_.Lean.isPrivateName constName && !constName.isInternal",
@@ -1055,6 +1071,8 @@ echo "'witness_c' does not depend on any axioms"
 			}
 		}
 		for _, forbid := range []string{
+			"import Demo",
+			"_root_.Lean.MonadEnv.getEnv",
 			"latisMatchDirect (← _root_.Lean.Meta.whnf",
 			"else latisIsDirectPair lhs rhs",
 			`s.startsWith "_"`,
@@ -1068,7 +1086,7 @@ echo "'witness_c' does not depend on any axioms"
 		}
 	})
 
-	t.Run("forged compiler-suffix unsafe declarations fail closed while List.map/filterMap pass cleanly", func(t *testing.T) {
+	t.Run("forged compiler-suffix unsafe declarations and structure defaults fail closed while List.map/filterMap/hygiene pass cleanly", func(t *testing.T) {
 		t.Parallel()
 		forgedCases := []struct {
 			name     string
@@ -1105,6 +1123,24 @@ echo "'witness_c' does not depend on any axioms"
 				src:      "def okFn : Nat := 1\nunsafe axiom List.mapTR.loop._at.okFn._spec_1 : False\ntheorem good : True := trivial\n",
 				declName: "List.mapTR.loop._at.okFn._spec_1",
 				axName:   "List.mapTR.loop._at.okFn._spec_1",
+			},
+			{
+				name:     "unsafe structure default S.h._default",
+				src:      "unsafe structure S where h : PLift False := ⟨lcProof⟩\ntheorem good : True := trivial\n",
+				declName: "S.h._default",
+				axName:   "lcProof",
+			},
+			{
+				name:     "unsafe structure inherited default ChildS.h._inherited_default",
+				src:      "unsafe structure ChildS where h : PLift False := ⟨lcProof⟩\ntheorem good : True := trivial\n",
+				declName: "ChildS.h._inherited_default",
+				axName:   "lcProof",
+			},
+			{
+				name:     "escaped hygiene decl foo.«_@».bar with unapproved axiom fails closed",
+				src:      "theorem good : True := trivial\n",
+				declName: "foo.«_@».bar",
+				axName:   "Lean.ofReduceBool",
 			},
 		}
 		for _, tc := range forgedCases {
@@ -1147,8 +1183,9 @@ echo "'`+pubThm+`' does not depend on any axioms"
 			})
 		}
 
-		// Clean List.map / List.filterMap project where compiler-generated unsafe IR helpers
-		// are skipped by _LatisAudit.isCompilerUnsafe passes with OutcomeProven.
+		// Clean List.map / List.filterMap / recursive deriving project with both `_@` and `«_@»`
+		// macro-hygiene helper names passes with OutcomeProven, while caller-supplied ApprovedAxioms
+		// still strictly rejects `«_@»`.
 		cleanDir := writeLeanProjectFixture(t, map[string]string{
 			"Demo.lean": strings.Join([]string{
 				"def bump (xs : List Nat) : List Nat := xs.map Nat.succ",
@@ -1164,7 +1201,8 @@ echo "'empty_bump' does not depend on any axioms"
 echo "'empty_keep' does not depend on any axioms"
 if echo "$stdin_data" | grep -q "collectAxioms"; then
   echo "'_private.Demo.0.beqColor._@.Demo._hyg.123' does not depend on any axioms"
-  echo "latis-audit-complete: modules=1 declarations=5"
+  echo "'_private.Demo.0.beqT.«_@».Demo._hyg.25._sunfold' does not depend on any axioms"
+  echo "latis-audit-complete: modules=1 declarations=6"
 fi
 `)
 		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
@@ -1172,8 +1210,19 @@ fi
 			LookPath:   func(string) (string, error) { return cleanLake, nil },
 		})
 		if cleanRes.Outcome != model.OutcomeProven || cleanRes.TheoremsChecked != 2 {
-			t.Fatalf("clean List.map/filterMap: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
+			t.Fatalf("clean List.map/filterMap/hygiene: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
 				cleanRes.Outcome, cleanRes.ReasonCode, cleanRes.TheoremsChecked, cleanRes.Summary)
+		}
+
+		// Caller-supplied ApprovedAxioms MUST still reject `«_@»` segments (isSafeLeanQualifiedName).
+		rejectEscapedAx := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir:     cleanDir,
+			ApprovedAxioms: []string{"propext", "foo.«_@».bar"},
+			NoExec:         true,
+		})
+		if rejectEscapedAx.Outcome != model.OutcomeFailed || rejectEscapedAx.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("ApprovedAxioms with «_@»: got (%q, %q, %q), want (failed, certificate_invalid)",
+				rejectEscapedAx.Outcome, rejectEscapedAx.ReasonCode, rejectEscapedAx.Summary)
 		}
 	})
 
