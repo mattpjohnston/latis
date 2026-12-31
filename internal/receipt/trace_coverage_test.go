@@ -178,7 +178,7 @@ func TestTraceCoverageReceiptRoundTrip(t *testing.T) {
 				t.Errorf("RenderVerifyText missing subject %q:\n%s", tcCase.subject, rendered)
 			}
 			if tcCase.topLevel {
-				if !strings.Contains(rendered, "Trace coverage:     14/14 steps, 5/5 fields, 3/3 actions, 2 neg controls [.latis/mcp-manifest.json]\n") {
+				if !strings.Contains(rendered, "Trace coverage:     14/14 steps, 5/5 fields, 3/3 actions, 2 neg controls [.latis/mcp-manifest.json] (passed_test, informational)\n") {
 					t.Errorf("RenderVerifyText missing top-level Trace coverage line:\n%s", rendered)
 				}
 			} else if !strings.Contains(rendered, "    trace coverage: 604/604 steps, 12/12 fields, 8/8 actions, 1 neg control [formal/fleet_concurrency.qnt]\n") {
@@ -191,29 +191,41 @@ func TestTraceCoverageReceiptRoundTrip(t *testing.T) {
 func TestTraceCoverageTopLevelLegacyAndTypedValidation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("untyped legacy trace_coverage remains valid and renders cleanly", func(t *testing.T) {
+	t.Run("untyped legacy trace_coverage payloads remain valid and render cleanly", func(t *testing.T) {
 		t.Parallel()
-		in := makePassingAcceptanceInput(t)
-		in.Receipt.TraceCoverage = json.RawMessage(`{"covered":3}`)
-		if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
-			t.Fatalf("NormalizeAndSeal untyped trace_coverage: %v", err)
-		}
-		raw, err := json.Marshal(in.Receipt)
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		parsed, err := receipt.ParseReceipt(raw)
-		if err != nil {
-			t.Fatalf("ParseReceipt untyped trace_coverage: %v", err)
-		}
-		in.Receipt = parsed
-		res := receipt.EvaluateAcceptance(in)
-		if !res.ChangeAccepted {
-			t.Fatalf("EvaluateAcceptance failed on untyped trace_coverage: %+v", res)
-		}
-		rendered := receipt.RenderVerifyText(&res)
-		if strings.Contains(rendered, "Trace coverage:") {
-			t.Errorf("RenderVerifyText should not print typed Trace coverage header for untyped JSON:\n%s", rendered)
+		for _, payload := range []struct {
+			name string
+			raw  string
+		}{
+			{"untyped object", `{"covered":3}`},
+			{"json array", `[1,2,3]`},
+			{"json null", `null`},
+		} {
+			t.Run(payload.name, func(t *testing.T) {
+				t.Parallel()
+				in := makePassingAcceptanceInput(t)
+				in.Receipt.TraceCoverage = json.RawMessage(payload.raw)
+				if err := receipt.NormalizeAndSeal(in.Receipt); err != nil {
+					t.Fatalf("NormalizeAndSeal untyped trace_coverage (%s): %v", payload.name, err)
+				}
+				raw, err := json.Marshal(in.Receipt)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				parsed, err := receipt.ParseReceipt(raw)
+				if err != nil {
+					t.Fatalf("ParseReceipt untyped trace_coverage (%s): %v", payload.name, err)
+				}
+				in.Receipt = parsed
+				res := receipt.EvaluateAcceptance(in)
+				if !res.ChangeAccepted {
+					t.Fatalf("EvaluateAcceptance failed on untyped trace_coverage (%s): %+v", payload.name, res)
+				}
+				rendered := receipt.RenderVerifyText(&res)
+				if strings.Contains(rendered, "Trace coverage:") {
+					t.Errorf("RenderVerifyText should not print typed Trace coverage header for untyped JSON (%s):\n%s", payload.name, rendered)
+				}
+			})
 		}
 	})
 
@@ -239,6 +251,8 @@ func TestTraceCoverageTopLevelLegacyAndTypedValidation(t *testing.T) {
 
 		invalidTopLevel := map[string]string{
 			"wrong schema":                strings.Replace(string(validRaw), receipt.TraceCoverageSchemaVersion, "latis-trace-coverage/v2", 1),
+			"mis-cased Schema key":        strings.Replace(string(validRaw), `"schema"`, `"Schema"`, 1),
+			"uppercase SCHEMA key":        `{"SCHEMA":"latis-trace-coverage/v1","covered":3}`,
 			"null schema":                 `{"schema":null,"covered":3}`,
 			"unknown field":               string(validRaw[:len(validRaw)-1]) + `,"extra":1}`,
 			"implementation_linked_proof": strings.Replace(string(validRaw), `"passed_test"`, `"implementation_linked_proof"`, 1),
@@ -465,6 +479,186 @@ func TestTraceCoverageValidateInvariantsAndParsing(t *testing.T) {
 		}
 		if _, parseErr := receipt.ParseReceipt(mutated); parseErr == nil {
 			t.Fatal("ParseReceipt accepted unknown field inside obligation trace_coverage")
+		}
+	})
+
+	t.Run("missing required fields and explicit nulls rejected in both ParseTraceCoverage and ParseReceipt", func(t *testing.T) {
+		t.Parallel()
+		baseMap := map[string]any{
+			"schema":            receipt.TraceCoverageSchemaVersion,
+			"evidence_kind":     string(model.EvidencePassedTest),
+			"subject":           "formal/fleet_concurrency.qnt",
+			"trace_digest":      receipt.SHA256Digest([]byte("trace:strict")),
+			"matched_steps":     10,
+			"total_steps":       10,
+			"fields_checked":    4,
+			"fields_total":      4,
+			"actions_covered":   []string{"claim"},
+			"actions_total":     1,
+			"negative_controls": 1,
+		}
+		marshalMap := func(m map[string]any) []byte {
+			t.Helper()
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal map: %v", err)
+			}
+			return b
+		}
+		wrapInReceipt := func(rawTC []byte) []byte {
+			t.Helper()
+			r := makeValidSealedReceipt(t)
+			r.Obligations = []receipt.ObligationEntry{
+				{
+					ID:              "trace.strict.fields",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodWorkingDirCommand,
+					Outcome:         model.OutcomePassed,
+					Engine:          receipt.ObligationEngine{Name: "go-test"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidencePassedTest},
+				},
+			}
+			rawR, err := json.Marshal(r)
+			if err != nil {
+				t.Fatalf("marshal receipt: %v", err)
+			}
+			needle := []byte(`"evidence":{"kind":"passed_test"}`)
+			repl := append(bytes.Clone(needle), []byte(`,"trace_coverage":`)...)
+			repl = append(repl, rawTC...)
+			out := bytes.Replace(rawR, needle, repl, 1)
+			if bytes.Equal(out, rawR) {
+				t.Fatal("failed to splice trace_coverage into obligation JSON")
+			}
+			return out
+		}
+
+		// Valid when actions_covered is omitted and actions_total >= 0.
+		omittedActions := make(map[string]any, len(baseMap))
+		for k, v := range baseMap {
+			if k != "actions_covered" {
+				omittedActions[k] = v
+			}
+		}
+		omittedRaw := marshalMap(omittedActions)
+		parsedOmitted, err := receipt.ParseTraceCoverage(omittedRaw)
+		if err != nil {
+			t.Fatalf("ParseTraceCoverage rejected valid omitted actions_covered: %v", err)
+		}
+		if len(parsedOmitted.ActionsCovered) != 0 {
+			t.Fatalf("expected empty ActionsCovered when omitted, got %v", parsedOmitted.ActionsCovered)
+		}
+		if _, parseErr := receipt.ParseReceipt(wrapInReceipt(omittedRaw)); parseErr != nil {
+			t.Fatalf("ParseReceipt rejected valid obligation with omitted actions_covered: %v", parseErr)
+		}
+
+		requiredKeys := []string{
+			"schema",
+			"evidence_kind",
+			"subject",
+			"trace_digest",
+			"matched_steps",
+			"total_steps",
+			"fields_checked",
+			"fields_total",
+			"actions_total",
+			"negative_controls",
+		}
+		for _, key := range requiredKeys {
+			t.Run("missing_"+key, func(t *testing.T) {
+				t.Parallel()
+				m := make(map[string]any, len(baseMap))
+				for k, v := range baseMap {
+					if k != key {
+						m[k] = v
+					}
+				}
+				raw := marshalMap(m)
+				if _, parseErr := receipt.ParseTraceCoverage(raw); parseErr == nil {
+					t.Fatalf("ParseTraceCoverage accepted missing required field %q", key)
+				}
+				if _, parseErr := receipt.ParseReceipt(wrapInReceipt(raw)); parseErr == nil {
+					t.Fatalf("ParseReceipt accepted obligation trace_coverage missing required field %q", key)
+				}
+			})
+			t.Run("null_"+key, func(t *testing.T) {
+				t.Parallel()
+				m := make(map[string]any, len(baseMap))
+				for k, v := range baseMap {
+					m[k] = v
+				}
+				m[key] = nil
+				raw := marshalMap(m)
+				if _, parseErr := receipt.ParseTraceCoverage(raw); parseErr == nil {
+					t.Fatalf("ParseTraceCoverage accepted null required field %q", key)
+				}
+				if _, parseErr := receipt.ParseReceipt(wrapInReceipt(raw)); parseErr == nil {
+					t.Fatalf("ParseReceipt accepted obligation trace_coverage with null required field %q", key)
+				}
+			})
+		}
+
+		for name, mut := range map[string]func(map[string]any){
+			"null_actions_covered": func(m map[string]any) { m["actions_covered"] = nil },
+			"null_action_element":  func(m map[string]any) { m["actions_covered"] = []any{"claim", nil} },
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				m := make(map[string]any, len(baseMap))
+				for k, v := range baseMap {
+					m[k] = v
+				}
+				mut(m)
+				raw := marshalMap(m)
+				if _, parseErr := receipt.ParseTraceCoverage(raw); parseErr == nil {
+					t.Fatalf("ParseTraceCoverage accepted %s", name)
+				}
+				if _, parseErr := receipt.ParseReceipt(wrapInReceipt(raw)); parseErr == nil {
+					t.Fatalf("ParseReceipt accepted obligation trace_coverage with %s", name)
+				}
+			})
+		}
+	})
+
+	t.Run("contradictory incomplete trace_coverage rejected on satisfied or complete obligation", func(t *testing.T) {
+		t.Parallel()
+		for _, tcCase := range []struct {
+			name     string
+			outcome  model.CheckOutcome
+			complete bool
+			wantErr  bool
+		}{
+			{"passed and complete", model.OutcomePassed, true, true},
+			{"passed and incomplete scope", model.OutcomePassed, false, true},
+			{"proven and incomplete scope", model.OutcomeProven, false, true},
+			{"failed and complete scope", model.OutcomeFailed, true, true},
+			{"unknown and complete scope", model.OutcomeUnknown, true, true},
+			{"failed and incomplete scope allowed", model.OutcomeFailed, false, false},
+			{"unknown and incomplete scope allowed", model.OutcomeUnknown, false, false},
+		} {
+			t.Run(tcCase.name, func(t *testing.T) {
+				t.Parallel()
+				cov := makeValidTraceCoverage("formal/fleet_concurrency.qnt")
+				cov.MatchedSteps = cov.TotalSteps - 1
+				r := makeValidSealedReceipt(t)
+				r.Obligations = append(r.Obligations, receipt.ObligationEntry{
+					ID:              "trace.partial",
+					ProvenanceClass: model.ProvenanceIndependentlyVerified,
+					Method:          model.MethodWorkingDirCommand,
+					Outcome:         tcCase.outcome,
+					Engine:          receipt.ObligationEngine{Name: "go-test"},
+					Coverage:        receipt.ObligationCoverage{CompleteForScope: tcCase.complete},
+					Evidence:        receipt.ObligationEvidence{Kind: model.EvidencePassedTest},
+					TraceCoverage:   cov,
+				})
+				invErr := r.ValidateInvariants()
+				if tcCase.wantErr && invErr == nil {
+					t.Fatalf("Receipt.ValidateInvariants unexpectedly accepted incomplete trace_coverage for %s", tcCase.name)
+				}
+				if !tcCase.wantErr && invErr != nil {
+					t.Fatalf("Receipt.ValidateInvariants unexpectedly rejected incomplete trace_coverage for %s: %v", tcCase.name, invErr)
+				}
+			})
 		}
 	})
 }

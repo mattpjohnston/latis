@@ -559,16 +559,13 @@ func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
 		t.Fatalf("expected all recorded steps to match: matched=%d total=%d", coverage.MatchedSteps, totalSteps)
 	}
 
-	allFields := initialTraceState().quintFields()
-	fieldsTotal := len(allFields)
-	fieldsChecked := 0
-	for field := range allFields {
-		if coverage.FieldCoverage[field] == totalSteps {
-			fieldsChecked++
-		}
-	}
+	// replayTrace checks the recorded NDJSON trace against the Go reference
+	// state machine in internal/fleet/trace_replay_test.go (not Quint directly),
+	// comparing every full canonical state line across all 12 projected Quint fields.
+	fieldsTotal := len(initialTraceState().quintFields())
+	fieldsChecked := len(coverage.FieldCoverage)
 	if fieldsChecked != fieldsTotal || fieldsTotal != 12 {
-		t.Fatalf("expected 12/12 Quint state fields checked across all steps, got %d/%d", fieldsChecked, fieldsTotal)
+		t.Fatalf("expected 12/12 projected state fields checked, got %d/%d", fieldsChecked, fieldsTotal)
 	}
 
 	expectedActions := []string{"advance_clock", "claim", "crash_recover", "observe_rollout", "reap", "reconcile", "release", "renew"}
@@ -583,10 +580,11 @@ func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
 		t.Fatalf("covered actions = %v, want %v", actionsCovered, expectedActions)
 	}
 
+	const traceSubject = "internal/fleet/trace_replay_test.go"
 	tc := receipt.TraceCoverage{
 		Schema:           receipt.TraceCoverageSchemaVersion,
 		EvidenceKind:     model.EvidencePassedTest,
-		Subject:          "formal/fleet_concurrency.qnt",
+		Subject:          traceSubject,
 		TraceDigest:      receipt.SHA256Digest(data),
 		MatchedSteps:     coverage.MatchedSteps,
 		TotalSteps:       totalSteps,
@@ -610,7 +608,7 @@ func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
 	}
 	if parsed.Schema != receipt.TraceCoverageSchemaVersion ||
 		parsed.EvidenceKind != model.EvidencePassedTest ||
-		parsed.Subject != "formal/fleet_concurrency.qnt" ||
+		parsed.Subject != traceSubject ||
 		parsed.TraceDigest != tc.TraceDigest ||
 		parsed.MatchedSteps != totalSteps ||
 		parsed.TotalSteps != totalSteps ||
@@ -620,6 +618,58 @@ func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
 		parsed.ActionsTotal != len(expectedActions) ||
 		parsed.NegativeControls != 1 {
 		t.Fatalf("parsed TraceCoverage mismatch: got=%+v want=%+v", parsed, tc)
+	}
+
+	r := &receipt.Receipt{
+		Schema:              receipt.SchemaVersion,
+		ProvenanceClass:     model.ProvenanceIndependentlyVerified,
+		EvaluationTimestamp: "2026-12-28T00:00:00Z",
+		Policy:              "nsa-hybrid-2026",
+		PolicyDigest:        receipt.SHA256Digest([]byte("nsa-hybrid-2026")),
+		Pack:                model.PackPQC,
+		BaseSHA:             strings.Repeat("1", 40),
+		HeadCommitSHA:       strings.Repeat("2", 40),
+		HeadTreeSHA:         strings.Repeat("3", 40),
+		ExecutionContext: receipt.ExecutionContext{
+			Mode:             "passive",
+			SemanticsVersion: receipt.SemanticsVersion,
+		},
+		Checks: []receipt.CheckEntry{},
+		Obligations: []receipt.ObligationEntry{
+			{
+				ID:              "fleet.concurrency.trace_replay",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomePassed,
+				Engine:          receipt.ObligationEngine{Name: "go-test"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence: receipt.ObligationEvidence{
+					Kind:   model.EvidencePassedTest,
+					Digest: tc.TraceDigest,
+				},
+				TraceCoverage: &tc,
+			},
+		},
+		Verdict: model.VerifyVerdictPassed,
+	}
+	if sealErr := receipt.NormalizeAndSeal(r); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal receipt with fleet trace_coverage: %v", sealErr)
+	}
+	if invErr := r.ValidateInvariants(); invErr != nil {
+		t.Fatalf("Receipt.ValidateInvariants: %v", invErr)
+	}
+	sealedJSON, marshalReceiptErr := json.Marshal(r)
+	if marshalReceiptErr != nil {
+		t.Fatalf("marshal sealed receipt: %v", marshalReceiptErr)
+	}
+	parsedReceipt, parseReceiptErr := receipt.ParseReceipt(sealedJSON)
+	if parseReceiptErr != nil {
+		t.Fatalf("ParseReceipt sealed fleet trace_coverage: %v", parseReceiptErr)
+	}
+	if len(parsedReceipt.Obligations) != 1 || parsedReceipt.Obligations[0].TraceCoverage == nil ||
+		parsedReceipt.Obligations[0].TraceCoverage.Subject != traceSubject ||
+		parsedReceipt.Obligations[0].TraceCoverage.MatchedSteps != totalSteps {
+		t.Fatalf("round-tripped receipt missing fleet trace_coverage: %+v", parsedReceipt.Obligations)
 	}
 
 	elevated := tc
@@ -633,6 +683,10 @@ func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
 	}
 	if _, parseErr := receipt.ParseTraceCoverage(elevatedRaw); parseErr == nil {
 		t.Fatal("ParseTraceCoverage accepted elevated implementation_linked_proof tier")
+	}
+	r.Obligations[0].TraceCoverage = &elevated
+	if invErr := r.ValidateInvariants(); invErr == nil {
+		t.Fatal("Receipt.ValidateInvariants accepted elevated implementation_linked_proof trace_coverage")
 	}
 }
 

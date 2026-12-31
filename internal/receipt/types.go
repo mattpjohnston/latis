@@ -106,7 +106,11 @@ type ObligationEntry struct {
 	Assumptions          []string              `json:"assumptions,omitempty"`
 	Evidence             ObligationEvidence    `json:"evidence"`
 	CounterexampleDigest string                `json:"counterexample_digest,omitempty"`
-	TraceCoverage        *TraceCoverage        `json:"trace_coverage,omitempty"`
+	// TraceCoverage attaches supplementary informational trace-replay metadata.
+	// It cannot satisfy a check or obligation on its own; trace_digest digests
+	// the replayed trace and may differ from Evidence.Digest when the test
+	// artifact covers a broader run.
+	TraceCoverage *TraceCoverage `json:"trace_coverage,omitempty"`
 }
 
 // FindingRef binds a receipt to a specific finding identity and source location.
@@ -353,6 +357,10 @@ func (r *Receipt) ValidateInvariants() error {
 			if ob.Evidence.Kind != model.EvidencePassedTest {
 				return fmt.Errorf("receipt invariant violated: obligation %q with trace_coverage must have evidence.kind %q (got %q)", ob.ID, model.EvidencePassedTest, ob.Evidence.Kind)
 			}
+			if (ob.Outcome.IsSatisfied() || ob.Coverage.CompleteForScope) && ob.TraceCoverage.MatchedSteps < ob.TraceCoverage.TotalSteps {
+				return fmt.Errorf("receipt invariant violated: obligation %q with outcome %q and complete_for_scope=%t contradicts incomplete trace_coverage (%d/%d steps)",
+					ob.ID, ob.Outcome, ob.Coverage.CompleteForScope, ob.TraceCoverage.MatchedSteps, ob.TraceCoverage.TotalSteps)
+			}
 		}
 	}
 	for i, ref := range r.StepFindings {
@@ -431,9 +439,12 @@ func (r *Receipt) ValidateInvariants() error {
 		}
 		if field.name == "trace_coverage" {
 			if obj, ok := decoded.(map[string]any); ok {
-				if _, hasSchema := obj["schema"]; hasSchema {
-					if _, err := ParseTraceCoverage(field.raw); err != nil {
-						return fmt.Errorf("receipt invariant violated: trace_coverage: %w", err)
+				for k := range obj {
+					if strings.EqualFold(k, "schema") {
+						if _, err := ParseTraceCoverage(field.raw); err != nil {
+							return fmt.Errorf("receipt invariant violated: trace_coverage: %w", err)
+						}
+						break
 					}
 				}
 			}

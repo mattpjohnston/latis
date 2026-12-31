@@ -814,8 +814,9 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 
 // RenderVerifyText formats res leading with change acceptance and its limiting reason
 // when rejected, followed by continuity metadata, the five underlying verification axes,
-// obligations, skipped checks, optional freshness warning, spec drift violations,
-// deduplicated rejection reasons, and an actionable next-step hint.
+// obligations (with optional trace coverage summaries), optional top-level trace coverage,
+// skipped checks, optional freshness warning, spec drift violations, deduplicated
+// rejection reasons, and an actionable next-step hint.
 func RenderVerifyText(res *VerifyResult) string {
 	if res == nil {
 		res = &VerifyResult{}
@@ -912,7 +913,7 @@ func RenderVerifyText(res *VerifyResult) string {
 	}
 	if res.Receipt != nil && len(res.Receipt.TraceCoverage) > 0 {
 		if tc, err := ParseTraceCoverage(res.Receipt.TraceCoverage); err == nil {
-			fmt.Fprintf(&b, "Trace coverage:     %s\n", formatTraceCoverageSummary(tc))
+			fmt.Fprintf(&b, "Trace coverage:     %s (passed_test, informational)\n", formatTraceCoverageSummary(tc))
 		}
 	}
 	if len(res.SkippedChecks) > 0 {

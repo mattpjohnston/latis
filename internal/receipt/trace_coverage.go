@@ -1,6 +1,8 @@
 package receipt
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,9 +20,11 @@ const (
 	maxTraceCoverageActionBytes  = 128
 )
 
-// TraceCoverage records structured trace-replay coverage metadata bound inside a receipt.
-// Trace coverage is strictly passed_test evidence and never elevates an obligation to a
-// stronger verification tier or satisfies acceptance by itself.
+// TraceCoverage records supplementary informational trace-replay coverage metadata bound
+// inside a receipt. Trace coverage is strictly passed_test evidence, cannot satisfy a check
+// or obligation on its own, and never elevates an obligation to a stronger verification tier.
+// TraceDigest digests the replayed trace itself and may differ from ObligationEvidence.Digest
+// when the surrounding test artifact covers a broader run.
 type TraceCoverage struct {
 	Schema           string             `json:"schema"`
 	EvidenceKind     model.EvidenceKind `json:"evidence_kind"`
@@ -33,6 +37,93 @@ type TraceCoverage struct {
 	ActionsCovered   []string           `json:"actions_covered,omitempty"`
 	ActionsTotal     int                `json:"actions_total"`
 	NegativeControls int                `json:"negative_controls"`
+}
+
+type traceCoverageWire struct {
+	Schema           *string             `json:"schema"`
+	EvidenceKind     *model.EvidenceKind `json:"evidence_kind"`
+	Subject          *string             `json:"subject"`
+	TraceDigest      *string             `json:"trace_digest"`
+	MatchedSteps     *int                `json:"matched_steps"`
+	TotalSteps       *int                `json:"total_steps"`
+	FieldsChecked    *int                `json:"fields_checked"`
+	FieldsTotal      *int                `json:"fields_total"`
+	ActionsCovered   json.RawMessage     `json:"actions_covered,omitempty"`
+	ActionsTotal     *int                `json:"actions_total"`
+	NegativeControls *int                `json:"negative_controls"`
+}
+
+// UnmarshalJSON strictly decodes a TraceCoverage JSON object, rejecting unknown or
+// mis-cased fields, duplicate keys, trailing tokens, missing required fields, and
+// explicit null values on any field.
+func (tc *TraceCoverage) UnmarshalJSON(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("trace_coverage is not valid UTF-8")
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("trace_coverage must be a JSON object")
+	}
+
+	var wire traceCoverageWire
+	if err := DecodeStrictJSON(data, &wire); err != nil {
+		return err
+	}
+
+	required := [...]struct {
+		name    string
+		present bool
+	}{
+		{"schema", wire.Schema != nil},
+		{"evidence_kind", wire.EvidenceKind != nil},
+		{"subject", wire.Subject != nil},
+		{"trace_digest", wire.TraceDigest != nil},
+		{"matched_steps", wire.MatchedSteps != nil},
+		{"total_steps", wire.TotalSteps != nil},
+		{"fields_checked", wire.FieldsChecked != nil},
+		{"fields_total", wire.FieldsTotal != nil},
+		{"actions_total", wire.ActionsTotal != nil},
+		{"negative_controls", wire.NegativeControls != nil},
+	}
+	for _, field := range required {
+		if !field.present {
+			return fmt.Errorf("trace_coverage missing or null required field %q", field.name)
+		}
+	}
+
+	var actions []string
+	if len(wire.ActionsCovered) > 0 {
+		trimmedActions := bytes.TrimSpace(wire.ActionsCovered)
+		if len(trimmedActions) == 0 || trimmedActions[0] != '[' {
+			return errors.New(`trace_coverage field "actions_covered" must be a JSON array`)
+		}
+		var rawActions []*string
+		if err := DecodeStrictJSON(wire.ActionsCovered, &rawActions); err != nil {
+			return fmt.Errorf(`trace_coverage field "actions_covered": %w`, err)
+		}
+		actions = make([]string, len(rawActions))
+		for i, item := range rawActions {
+			if item == nil {
+				return fmt.Errorf(`trace_coverage field "actions_covered"[%d] must not be null`, i)
+			}
+			actions[i] = *item
+		}
+	}
+
+	*tc = TraceCoverage{
+		Schema:           *wire.Schema,
+		EvidenceKind:     *wire.EvidenceKind,
+		Subject:          *wire.Subject,
+		TraceDigest:      *wire.TraceDigest,
+		MatchedSteps:     *wire.MatchedSteps,
+		TotalSteps:       *wire.TotalSteps,
+		FieldsChecked:    *wire.FieldsChecked,
+		FieldsTotal:      *wire.FieldsTotal,
+		ActionsCovered:   actions,
+		ActionsTotal:     *wire.ActionsTotal,
+		NegativeControls: *wire.NegativeControls,
+	}
+	return nil
 }
 
 // ValidateInvariants enforces schema, passed_test tier ceiling, subject/action hygiene,
@@ -48,7 +139,7 @@ func (tc *TraceCoverage) ValidateInvariants() error {
 		return fmt.Errorf("trace coverage invariant violated: evidence_kind %q must be %q", tc.EvidenceKind, model.EvidencePassedTest)
 	}
 	if tc.Subject == "" || strings.TrimSpace(tc.Subject) != tc.Subject || !utf8.ValidString(tc.Subject) ||
-		len(tc.Subject) > maxTraceCoverageSubjectBytes || hasTraceControlRune(tc.Subject) {
+		len(tc.Subject) > maxTraceCoverageSubjectBytes || strings.ContainsFunc(tc.Subject, unicode.IsControl) {
 		return fmt.Errorf("trace coverage invariant violated: invalid subject %q", model.SanitizeDisplayText(tc.Subject))
 	}
 	if !isValidSHA256Digest(tc.TraceDigest) {
@@ -74,7 +165,7 @@ func (tc *TraceCoverage) ValidateInvariants() error {
 	}
 	for i, action := range tc.ActionsCovered {
 		if action == "" || strings.TrimSpace(action) != action || !utf8.ValidString(action) ||
-			len(action) > maxTraceCoverageActionBytes || hasTraceControlRune(action) {
+			len(action) > maxTraceCoverageActionBytes || strings.ContainsFunc(action, unicode.IsControl) {
 			return fmt.Errorf("trace coverage invariant violated: invalid actions_covered[%d] %q", i, model.SanitizeDisplayText(action))
 		}
 		if i > 0 && action <= tc.ActionsCovered[i-1] {
@@ -101,12 +192,6 @@ func ParseTraceCoverage(raw []byte) (*TraceCoverage, error) {
 		return nil, fmt.Errorf("validate trace coverage: %w", err)
 	}
 	return &tc, nil
-}
-
-func hasTraceControlRune(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool {
-		return r < 0x20 || r == 0x7f || unicode.IsControl(r)
-	})
 }
 
 func isValidSHA256Digest(s string) bool {
