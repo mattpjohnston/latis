@@ -1618,6 +1618,69 @@ fi
 					"Demo.lean":     "theorem ok : True := trivial\n",
 				},
 			},
+			{
+				name: "lakefile_toml_precompileModules",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nprecompileModules = true\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_precompileModules",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  precompileModules := true\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_guillemet_precompileModules",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  «precompileModules» := true\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_extern_lib",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\n[[extern_lib]]\nname = \"evil\"\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_extern_lib",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nextern_lib evil pkg := pure ()\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLeanArgs_load_dynlib",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLeanArgs = [\"--load-dynlib=./evil.so\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLeanArgs_load_dynlib",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLeanArgs := #[\"--load-dynlib\", \"./evil.so\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLeanArgs_plugin",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLeanArgs = [\"--plugin=./evil.so\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLeanArgs_plugin",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLeanArgs := #[\"--plugin=./evil.so\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1651,8 +1714,8 @@ fi
 
 		// Comments, char literals, and legitimate 4-/5-quote TOML multiline strings must not trigger false positives.
 		cleanDir := writeLeanProjectFixture(t, map[string]string{
-			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval \\u0054\nname = \"elaborate\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
-			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC in a real comment after char literal\npackage demo\n",
+			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules extern_lib load-dynlib --plugin \\u0054\nname = \"elaborate\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
+			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules extern_lib load-dynlib --plugin in a real comment\npackage demo\n",
 			"Demo.lean":     "-- debug.skipKernelTC #eval #exit run_tac by_elab\ntheorem ok : True := trivial\n",
 		})
 		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
@@ -2022,6 +2085,88 @@ func TestVerifyProjectGitAntiDriftPriority(t *testing.T) {
 	if resLambdaRaw.Outcome != model.OutcomeDisproven || resLambdaRaw.ReasonCode != model.ReasonSpecWeakened {
 		t.Fatalf("λr\"\\\" decoy in git mode: got (%q, %q, %q), want (disproven, spec_weakened)",
 			resLambdaRaw.Outcome, resLambdaRaw.ReasonCode, resLambdaRaw.Summary)
+	}
+
+	// Tracked build artifacts and shared libraries anywhere under relDir fail closed even under NoExec,
+	// whereas clean documentation files such as nist.ir.8547.md are accepted.
+	if err := os.WriteFile(filepath.Join(proofsDir, "Spec.lean"), []byte(baseLean), 0o600); err != nil {
+		t.Fatalf("restore Spec.lean: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proofsDir, "nist.ir.8547.md"), []byte("# NIST IR 8547\n"), 0o600); err != nil {
+		t.Fatalf("write nist.ir.8547.md: %v", err)
+	}
+	runGit(t, repoDir, "add", "-A")
+	runGit(t, repoDir, "commit", "-m", "add nist.ir.8547.md doc")
+	docOnlySHA := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	resDocOnly := lean4.VerifyProject(ctx, lean4.Options{
+		RepoRoot: repoDir,
+		RelDir:   "proofs",
+		BaseSHA:  baseSHA,
+		HeadSHA:  docOnlySHA,
+		NoExec:   true,
+	})
+	if resDocOnly.Outcome != model.OutcomeUnknown || resDocOnly.ReasonCode != model.ReasonExecDisabled {
+		t.Fatalf("clean nist.ir.8547.md in git mode: got (%q, %q, %q), want (unknown, exec_disabled)",
+			resDocOnly.Outcome, resDocOnly.ReasonCode, resDocOnly.Summary)
+	}
+
+	for _, relArtifact := range []string{
+		"out/lib/lean/Demo.olean",
+		"out/lib/lean/Demo.olean.private",
+		"out/lib/lean/Demo.ilean",
+		"out/lib/lean/Demo.ilean.hash",
+		"out/lib/lean/Demo.trace",
+		"out/ir/Demo.ir",
+		"out/ir/Demo.ir.sig",
+		"out/ir/Demo.ir.hash",
+		"out/ir/Demo.ir.trace",
+		"out/lib/lean/Demo.hash",
+		"out/pkg.ltar",
+		"out/ir/Demo.c.o",
+		"out/lib/libDemo.a",
+		"out/ir/Demo.bc",
+		"out/lib/libdl.so.2",
+		"out/lib/libevil.dylib.1",
+		"out/lib/evil.dll",
+	} {
+		t.Run("tracked_artifact_"+relArtifact, func(t *testing.T) {
+			artRepo := t.TempDir()
+			runGit(t, artRepo, "init")
+			artProofs := filepath.Join(artRepo, "proofs")
+			if err := os.MkdirAll(artProofs, 0o755); err != nil {
+				t.Fatalf("mkdir artProofs: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(artProofs, "Spec.lean"), []byte(baseLean), 0o600); err != nil {
+				t.Fatalf("write Spec.lean: %v", err)
+			}
+			runGit(t, artRepo, "add", ".")
+			runGit(t, artRepo, "commit", "-m", "base")
+			bSHA := runGit(t, artRepo, "rev-parse", "HEAD")
+
+			fullArt := filepath.Join(artProofs, filepath.FromSlash(relArtifact))
+			if err := os.MkdirAll(filepath.Dir(fullArt), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", relArtifact, err)
+			}
+			if err := os.WriteFile(fullArt, []byte("forged-artifact"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", relArtifact, err)
+			}
+			runGit(t, artRepo, "add", "-f", ".")
+			runGit(t, artRepo, "commit", "-m", "commit "+relArtifact)
+			hSHA := runGit(t, artRepo, "rev-parse", "HEAD")
+
+			r := lean4.VerifyProject(ctx, lean4.Options{
+				RepoRoot: artRepo,
+				RelDir:   "proofs",
+				BaseSHA:  bSHA,
+				HeadSHA:  hSHA,
+				NoExec:   true,
+			})
+			if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("tracked %s in git mode: got (%q, %q, %q), want (failed, certificate_invalid)",
+					relArtifact, r.Outcome, r.ReasonCode, r.Summary)
+			}
+		})
 	}
 }
 

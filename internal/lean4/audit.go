@@ -3,6 +3,7 @@ package lean4
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,6 +25,7 @@ type lakeProjectConfig struct {
 	packageName string
 	srcDir      string
 	targets     []lakeTarget
+	hasRequire  bool
 }
 
 type moduleAuditResult struct {
@@ -167,6 +169,12 @@ func parseLakefileLeanConfig(relPath string, data []byte) (lakeProjectConfig, er
 				return lakeProjectConfig{}, fmt.Errorf("parse %s attributes: %w", relPath, attrErr)
 			}
 			i = nextIdx
+			continue
+		}
+		if tok.kind == tokIdent && !tok.isGuillemet && tok.text == "require" &&
+			(i == 0 || tokens[i-1].kind != tokPunct || tokens[i-1].text != ".") {
+			cfg.hasRequire = true
+			i++
 			continue
 		}
 		if tok.kind == tokIdent && !tok.isGuillemet && (tok.text == "package" || tok.text == "lean_lib" || tok.text == "lean_exe") {
@@ -506,6 +514,10 @@ func parseLakefileTOMLConfigFromStripped(relPath, stripped string) (lakeProjectC
 				section = hdr
 				cfg.targets = append(cfg.targets, lakeTarget{kind: hdr})
 				curTargetIdx = len(cfg.targets) - 1
+			case "require":
+				cfg.hasRequire = true
+				section = "other"
+				curTargetIdx = -1
 			default:
 				section = "other"
 				curTargetIdx = -1
@@ -516,6 +528,9 @@ func parseLakefileTOMLConfigFromStripped(relPath, stripped string) (lakeProjectC
 			hdr, ok := unquoteTOMLKey(trimmed[1 : len(trimmed)-1])
 			if ok && (hdr == "lean_lib" || hdr == "lean_exe") {
 				return lakeProjectConfig{}, fmt.Errorf("unsupported non-array [%s] table in %s", hdr, relPath)
+			}
+			if ok && hdr == "require" {
+				cfg.hasRequire = true
 			}
 			section = "other"
 			curTargetIdx = -1
@@ -573,6 +588,12 @@ func parseLakefileTOMLConfigFromStripped(relPath, stripped string) (lakeProjectC
 					return lakeProjectConfig{}, fmt.Errorf("invalid srcDir in %s: %w", relPath, dirErr)
 				}
 				cfg.srcDir = normDir
+			case "require":
+				trimmedArr := strings.TrimSpace(val)
+				if strings.HasPrefix(trimmedArr, "[") && strings.HasSuffix(trimmedArr, "]") &&
+					strings.TrimSpace(trimmedArr[1:len(trimmedArr)-1]) != "" {
+					cfg.hasRequire = true
+				}
 			case "lean_lib", "lean_exe":
 				trimmedArr := strings.TrimSpace(val)
 				if !strings.HasPrefix(trimmedArr, "[") || !strings.HasSuffix(trimmedArr, "]") {
@@ -805,6 +826,200 @@ func resolveEvalOrAbs(baseDir, raw string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+func isSharedLibraryFile(name string) bool {
+	base := strings.ToLower(path.Base(filepath.ToSlash(name)))
+	if base == "" || base == "." || base == "/" || strings.HasSuffix(base, ".lean") {
+		return false
+	}
+	if strings.HasSuffix(base, ".so") || strings.HasSuffix(base, ".dylib") || strings.HasSuffix(base, ".dll") {
+		return true
+	}
+	if _, after, ok := strings.Cut(base, ".so."); ok && after != "" {
+		return true
+	}
+	if _, after, ok := strings.Cut(base, ".dylib."); ok && after != "" {
+		return true
+	}
+	return false
+}
+
+func isForbiddenLeanBuildArtifact(name string) bool {
+	if isSharedLibraryFile(name) {
+		return true
+	}
+	base := strings.ToLower(path.Base(filepath.ToSlash(name)))
+	if base == "" || base == "." || base == "/" || strings.HasSuffix(base, ".lean") {
+		return false
+	}
+	for _, suffix := range []string{
+		".olean", ".ilean",
+		".ir", ".ir.sig", ".ir.hash", ".ir.trace",
+		".trace", ".hash", ".ltar",
+		".o", ".a", ".bc",
+	} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	if _, after, ok := strings.Cut(base, ".olean."); ok && after != "" {
+		return true
+	}
+	if _, after, ok := strings.Cut(base, ".ilean."); ok && after != "" {
+		return true
+	}
+	return false
+}
+
+func hasLakeRequire(proj loadedProject) bool {
+	return proj.lakeConfig.hasRequire
+}
+
+func hasNonEmptyLakePackages(workDir string) (bool, error) {
+	root, err := openConfinedRoot(workDir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+
+	lakeInfo, err := root.Lstat(".lake")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat .lake in %q: %w", workDir, err)
+	}
+	if lakeInfo.Mode()&os.ModeSymlink != 0 {
+		return false, errors.New("symlink \".lake\" is rejected inside lean project root")
+	}
+	if !lakeInfo.IsDir() {
+		return false, nil
+	}
+
+	lakeRoot, err := openConfinedSubdir(root, ".lake", ".lake", lakeInfo)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = lakeRoot.Close() }()
+
+	pkgInfo, err := lakeRoot.Lstat("packages")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat .lake/packages in %q: %w", workDir, err)
+	}
+	if pkgInfo.Mode()&os.ModeSymlink != 0 {
+		return false, errors.New("symlink \".lake/packages\" is rejected inside lean project root")
+	}
+	if !pkgInfo.IsDir() {
+		return false, nil
+	}
+
+	pkgDir, err := lakeRoot.Open("packages")
+	if err != nil {
+		return false, fmt.Errorf("open .lake/packages in %q: %w", workDir, err)
+	}
+	entries, readErr := pkgDir.ReadDir(1)
+	closeErr := pkgDir.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false, fmt.Errorf("read .lake/packages in %q: %w", workDir, readErr)
+	}
+	if closeErr != nil {
+		return false, fmt.Errorf("close .lake/packages in %q: %w", workDir, closeErr)
+	}
+	return len(entries) > 0, nil
+}
+
+// checkWorkDirPreBuildClean walks workDir via a confined os.Root (skipping .git)
+// before running `lake build` in a workspace with external dependencies:
+//   - rejects any shared library anywhere inside workDir (including .lake/ and .lake/packages/)
+//   - rejects any forbidden Lean build artifact anywhere outside .lake/packages/
+//   - rejects symlinks outside .lake/packages/ so pre-planted outputs cannot be hidden behind a link.
+func checkWorkDirPreBuildClean(workDir string) error {
+	root, err := openConfinedRoot(workDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return walkPreBuildClean(root, "", false)
+}
+
+func walkPreBuildClean(cur *os.Root, relPrefix string, inLakePackages bool) error {
+	entries, err := readSortedRootDir(cur, relPrefix)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" {
+			continue
+		}
+		rel := name
+		if relPrefix != "" {
+			rel = relPrefix + "/" + name
+		}
+		info, statErr := cur.Lstat(name)
+		if statErr != nil {
+			return fmt.Errorf("stat %q: %w", rel, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if isSharedLibraryFile(name) {
+				return fmt.Errorf("pre-existing shared library %q is forbidden in lean workspace before build", rel)
+			}
+			if !inLakePackages {
+				return fmt.Errorf("symlink %q is forbidden in lean workspace before build", rel)
+			}
+			continue
+		}
+		if info.IsDir() {
+			sub, subErr := openConfinedSubdir(cur, name, rel, info)
+			if subErr != nil {
+				return subErr
+			}
+			nextInPackages := inLakePackages || rel == ".lake/packages"
+			walkErr := walkPreBuildClean(sub, rel, nextInPackages)
+			_ = sub.Close()
+			if walkErr != nil {
+				return walkErr
+			}
+			continue
+		}
+		if isSharedLibraryFile(name) {
+			return fmt.Errorf("pre-existing shared library %q is forbidden in lean workspace before build", rel)
+		}
+		if !inLakePackages && isForbiddenLeanBuildArtifact(name) {
+			return fmt.Errorf("pre-existing Lean build artifact %q is forbidden in lean workspace before build", rel)
+		}
+	}
+	return nil
+}
+
+func resolveDisallowedDirs(dirs ...string) ([]string, error) {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		resolved, err := resolveEvalOrAbs("", d)
+		if err != nil {
+			return nil, fmt.Errorf("resolve project directory %q: %w", d, err)
+		}
+		if !slices.Contains(out, resolved) {
+			out = append(out, resolved)
+		}
+	}
+	return out, nil
+}
+
+func isInsideAnyDir(target string, bases []string) bool {
+	for _, base := range bases {
+		if isPathInsideDir(base, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func isPathInsideDir(resolvedBase, resolvedTarget string) bool {
 	rel, err := filepath.Rel(resolvedBase, resolvedTarget)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
@@ -857,14 +1072,15 @@ func scrubbedLeanEnv(leanPath, sysroot string) []string {
 // executable: (1) sibling lean next to filepath.EvalSymlinks(lakePath),
 // (2) sibling lean next to lakePath, (3) fallback to lookPath("lean").
 // It returns unavailable=true when no lean executable can be found, and an
-// error with unavailable=false when the resolved path lies inside workDir.
+// error with unavailable=false when the resolved path lies inside execDir or
+// origWorkDir.
 func resolveTrustedLeanPath(
-	workDir, lakePath string,
+	execDir, origWorkDir, lakePath string,
 	lookPath func(string) (string, error),
 ) (leanPath string, unavailable bool, err error) {
-	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+	disallowedDirs, err := resolveDisallowedDirs(execDir, origWorkDir)
 	if err != nil {
-		return "", false, fmt.Errorf("resolve project directory %q: %w", workDir, err)
+		return "", false, err
 	}
 	leanExe := "lean"
 	if runtime.GOOS == "windows" {
@@ -907,8 +1123,8 @@ func resolveTrustedLeanPath(
 	if err != nil {
 		return "", false, fmt.Errorf("resolve lean executable symlinks %q: %w", absPath, err)
 	}
-	if isPathInsideDir(resolvedWorkDir, filepath.Clean(absPath)) || isPathInsideDir(resolvedWorkDir, resolvedTool) {
-		return "", false, fmt.Errorf("refusing to execute lean inside project directory %q (%q)", workDir, absPath)
+	if isInsideAnyDir(filepath.Clean(absPath), disallowedDirs) || isInsideAnyDir(resolvedTool, disallowedDirs) {
+		return "", false, fmt.Errorf("refusing to execute lean inside project directory (%q)", absPath)
 	}
 	return absPath, false, nil
 }
@@ -925,8 +1141,9 @@ func hasControlRune(s string) bool {
 // parseRawLakeEnvDump parses raw zero-arg `lake env` stdout without running
 // normalizeOutput. It strips at most one trailing '\n', fails closed on any
 // '\r', control character, blank line, malformed non-KEY=VALUE line, or
-// duplicate key, and verifies optional LEAN_SYSROOT resolves outside workDir.
-func parseRawLakeEnvDump(workDir, rawStdout string) (leanPath, leanSysroot string, err error) {
+// duplicate key, and verifies optional LEAN_SYSROOT resolves outside both
+// execDir and origWorkDir.
+func parseRawLakeEnvDump(execDir, origWorkDir, rawStdout string) (leanPath, leanSysroot string, err error) {
 	raw := strings.TrimSuffix(rawStdout, "\n")
 	if raw == "" {
 		return "", "", errors.New("lake env produced empty output")
@@ -957,16 +1174,20 @@ func parseRawLakeEnvDump(workDir, rawStdout string) (leanPath, leanSysroot strin
 		}
 	}
 	if leanSysroot != "" {
-		resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+		resolvedExecDir, err := resolveEvalOrAbs("", execDir)
 		if err != nil {
-			return "", "", fmt.Errorf("resolve project directory %q: %w", workDir, err)
+			return "", "", fmt.Errorf("resolve project directory %q: %w", execDir, err)
 		}
-		resolvedSysroot, err := resolveEvalOrAbs(resolvedWorkDir, leanSysroot)
+		disallowedDirs, err := resolveDisallowedDirs(execDir, origWorkDir)
+		if err != nil {
+			return "", "", err
+		}
+		resolvedSysroot, err := resolveEvalOrAbs(resolvedExecDir, leanSysroot)
 		if err != nil {
 			return "", "", fmt.Errorf("resolve LEAN_SYSROOT %q: %w", leanSysroot, err)
 		}
-		if isPathInsideDir(resolvedWorkDir, resolvedSysroot) {
-			return "", "", fmt.Errorf("lake env LEAN_SYSROOT %q resolves inside project directory %q", leanSysroot, workDir)
+		if isInsideAnyDir(resolvedSysroot, disallowedDirs) {
+			return "", "", fmt.Errorf("lake env LEAN_SYSROOT %q resolves inside project directory", leanSysroot)
 		}
 	}
 	return leanPath, leanSysroot, nil
@@ -974,11 +1195,11 @@ func parseRawLakeEnvDump(workDir, rawStdout string) (leanPath, leanSysroot strin
 
 // checkLakeRuntimeLeanPath audits raw LEAN_PATH from `lake env` against the
 // verified toolchain library directory from direct `<trusted-lean> --print-libdir`.
-// Relative LEAN_PATH entries are concatenated onto resolvedWorkDir without
+// Relative LEAN_PATH entries are concatenated onto resolvedExecDir without
 // filepath.Clean/Join so the OS kernel traverses symlink/.. segments identically
 // to Lean, and the final non-empty LEAN_PATH entry must os.SameFile-match the
 // toolchain libdir.
-func checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirStdout string) error {
+func checkLakeRuntimeLeanPath(execDir, origWorkDir, rawLeanPath, libdirStdout string) error {
 	var libdirLines []string
 	for _, line := range strings.Split(normalizeOutput(libdirStdout), "\n") {
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
@@ -988,11 +1209,15 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirStdout string) error {
 	if len(libdirLines) != 1 {
 		return fmt.Errorf("lean --print-libdir returned %d non-empty lines (want 1)", len(libdirLines))
 	}
-	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+	resolvedExecDir, err := resolveEvalOrAbs("", execDir)
 	if err != nil {
-		return fmt.Errorf("resolve project directory %q: %w", workDir, err)
+		return fmt.Errorf("resolve project directory %q: %w", execDir, err)
 	}
-	resolvedLibDir, err := resolveEvalOrAbs(resolvedWorkDir, libdirLines[0])
+	disallowedDirs, err := resolveDisallowedDirs(execDir, origWorkDir)
+	if err != nil {
+		return err
+	}
+	resolvedLibDir, err := resolveEvalOrAbs(resolvedExecDir, libdirLines[0])
 	if err != nil {
 		return fmt.Errorf("resolve lean --print-libdir %q: %w", libdirLines[0], err)
 	}
@@ -1000,8 +1225,8 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirStdout string) error {
 	if err != nil || !toolchainInfo.IsDir() {
 		return fmt.Errorf("lean --print-libdir %q is not an accessible directory", libdirLines[0])
 	}
-	if isPathInsideDir(resolvedWorkDir, resolvedLibDir) {
-		return fmt.Errorf("lean --print-libdir %q resolves inside project directory %q", libdirLines[0], workDir)
+	if isInsideAnyDir(resolvedLibDir, disallowedDirs) {
+		return fmt.Errorf("lean --print-libdir %q resolves inside project directory", libdirLines[0])
 	}
 
 	if rawLeanPath == "" {
@@ -1025,7 +1250,7 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirStdout string) error {
 	for idx, rawDir := range entries {
 		dir := rawDir
 		if !filepath.IsAbs(dir) {
-			dir = resolvedWorkDir + string(os.PathSeparator) + rawDir
+			dir = resolvedExecDir + string(os.PathSeparator) + rawDir
 		}
 		fi, statErr := os.Stat(dir)
 		if statErr != nil {

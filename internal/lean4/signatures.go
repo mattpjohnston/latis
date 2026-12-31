@@ -2411,9 +2411,14 @@ func scanLakefileLines(relPath, stripped string, origLines []string) []Forbidden
 		if containsHashEval(line) {
 			record("#eval")
 		}
-		for _, kw := range []string{"run_cmd", "elab", "macro"} {
+		for _, kw := range []string{"run_cmd", "elab", "macro", "precompileModules", "extern_lib"} {
 			if containsASCIIWord(line, kw) {
 				record(kw)
+			}
+		}
+		for _, flag := range []string{"load-dynlib", "--plugin"} {
+			if strings.Contains(line, flag) {
+				record(flag)
 			}
 		}
 	}
