@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -76,26 +75,23 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 	approvedAxioms, axiomCfgErr := resolveApprovedAxioms(opts.ApprovedAxioms)
 
+	var headProj loadedProject
 	var modAudit moduleAuditResult
-	var declsAudited int
+	var declsAudited, verifiedTheorems int
 	var witnessesVerified []string
 
 	finalize := func(
 		outcome model.CheckOutcome,
 		reason model.ReasonCode,
 		summary string,
-		toolchain string,
-		filesChecked int,
-		theoremsChecked int,
 		drift []DriftViolation,
 		axiomViolations []AxiomViolation,
 		ce *model.Counterexample,
 		buildOut string,
-		complete bool,
 		unsupported []string,
 		evidenceDigest string,
 	) Result {
-		assumptions := buildAssumptions(approvedAxioms, toolchain, opts.RootModules, opts.RequireWitnesses)
+		assumptions := buildAssumptions(approvedAxioms, headProj.toolchain, opts.RootModules, opts.RequireWitnesses)
 		ob := receipt.ObligationEntry{
 			ID:              obligationID,
 			ProvenanceClass: model.ProvenanceIndependentlyVerified,
@@ -105,10 +101,10 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			Scope:           "lean4-project/v1",
 			Engine: receipt.ObligationEngine{
 				Name:    "lean4",
-				Version: toolchain,
+				Version: headProj.toolchain,
 			},
 			Coverage: receipt.ObligationCoverage{
-				CompleteForScope: complete,
+				CompleteForScope: outcome == model.OutcomeProven,
 				Unsupported:      unsupported,
 			},
 			Assumptions: assumptions,
@@ -127,13 +123,13 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			Outcome:             outcome,
 			ReasonCode:          reason,
 			Summary:             summary,
-			Toolchain:           toolchain,
+			Toolchain:           headProj.toolchain,
 			ApprovedAxioms:      approvedAxioms,
 			RootModules:         slices.Clone(modAudit.rootModules),
 			UnimportedModules:   slices.Clone(modAudit.unimported),
-			TheoremsChecked:     theoremsChecked,
+			TheoremsChecked:     verifiedTheorems,
 			DeclarationsAudited: declsAudited,
-			FilesChecked:        filesChecked,
+			FilesChecked:        len(headProj.files),
 			WitnessesVerified:   slices.Clone(witnessesVerified),
 			DriftViolations:     drift,
 			AxiomViolations:     axiomViolations,
@@ -143,13 +139,12 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			Obligation:          ob,
 		}
 	}
+	failCert := func(msg, out, digest string) Result {
+		return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, msg, nil, nil, nil, out, nil, digest)
+	}
 
 	if axiomCfgErr != nil {
-		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid,
-			axiomCfgErr.Error(),
-			"", 0, 0, nil, nil, nil, "", false, nil, "",
-		)
+		return failCert(axiomCfgErr.Error(), "", "")
 	}
 
 	hasRepo := strings.TrimSpace(opts.RepoRoot) != ""
@@ -158,55 +153,31 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	gitMode := hasRepo && hasBase && hasHead
 
 	if (hasBase || hasHead) && !gitMode {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs,
-			"git anti-drift requires repo_root, base_sha, and head_sha together",
-			"", 0, 0, nil, nil, nil, "", false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, "git anti-drift requires repo_root, base_sha, and head_sha together", nil, nil, nil, "", nil, "")
 	}
 
-	var baseProj, headProj loadedProject
+	var baseProj loadedProject
 	var err error
 	if gitMode {
 		relDir, relErr := normalizeOptionalRelDir(opts.RelDir)
 		if relErr != nil {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				fmt.Sprintf("invalid lean project rel_dir: %v", relErr),
-				"", 0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("invalid lean project rel_dir: %v", relErr), nil, nil, nil, "", nil, "")
 		}
 		baseProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.BaseSHA, relDir, false)
 		if err != nil {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				fmt.Sprintf("load base lean project at %s: %v", gitutil.ShortSHA(opts.BaseSHA), err),
-				"", 0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("load base lean project at %s: %v", gitutil.ShortSHA(opts.BaseSHA), err), nil, nil, nil, "", nil, "")
 		}
 		headProj, err = loadProjectFromGitTree(ctx, opts.RepoRoot, opts.HeadSHA, relDir, true)
 		if err != nil {
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("load head lean project at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err),
-				"", 0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return failCert(fmt.Sprintf("load head lean project at %s: %v", gitutil.ShortSHA(opts.HeadSHA), err), "", "")
 		}
 	} else {
 		if strings.TrimSpace(opts.ProjectDir) == "" {
-			return finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				"lean4 project directory is empty",
-				"", 0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, "lean4 project directory is empty", nil, nil, nil, "", nil, "")
 		}
 		headProj, err = loadProjectFromDir(opts.ProjectDir)
 		if err != nil {
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid,
-				fmt.Sprintf("load lean project %q: %v", opts.ProjectDir, err),
-				"", 0, 0, nil, nil, nil, "", false, nil, "",
-			)
+			return failCert(fmt.Sprintf("load lean project %q: %v", opts.ProjectDir, err), "", "")
 		}
 	}
 
@@ -218,7 +189,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			return finalize(
 				model.OutcomeDisproven, model.ReasonSpecWeakened,
 				fmt.Sprintf("theorem-signature anti-drift failed (%d violation(s)): %s", len(drift), drift[0].Detail),
-				headProj.toolchain, len(headProj.files), 0, drift, nil, ce, "", false, nil,
+				drift, nil, ce, "", nil,
 				computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
 			)
 		}
@@ -235,15 +206,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		if len(headProj.sorries) > 1 {
 			summary = fmt.Sprintf("%s (+%d more)", summary, len(headProj.sorries)-1)
 		}
-		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid,
-			summary,
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, nil,
-			computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
-		)
-	}
-	failCert := func(msg, out, digest string) Result {
-		return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, msg, headProj.toolchain, len(headProj.files), 0, nil, nil, nil, out, false, nil, digest)
+		return failCert(summary, "", computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil))
 	}
 	var staticErr string
 	if len(headProj.forbiddenMeta) > 0 {
@@ -257,11 +220,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		}
 	}
 	if staticErr == "" && len(headProj.files) == 0 {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			"no .lean files found in project",
-			headProj.toolchain, 0, 0, nil, nil, nil, "", false, []string{"no_lean_files"}, "",
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, "no .lean files found in project", nil, nil, nil, "", []string{"no_lean_files"}, "")
 	}
 	// Step C2 & C3: Enforce full-tree module import completeness and preliminary witness check statically.
 	if staticErr == "" && modAudit.errDetail != "" {
@@ -287,7 +246,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return finalize(
 			model.OutcomeUnknown, model.ReasonExecDisabled,
 			"execution disabled; static anti-drift and sorry/admit checks passed, lake build and #print axioms not run",
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, []string{"exec_disabled"},
+			nil, nil, nil, "", []string{"exec_disabled"},
 			computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
 		)
 	}
@@ -298,7 +257,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return finalize(
 			model.OutcomeUnknown, model.ReasonCheckerUnavailable,
 			"lake executable not found in PATH",
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, []string{"lake_unavailable"},
+			nil, nil, nil, "", []string{"lake_unavailable"},
 			computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
 		)
 	}
@@ -310,11 +269,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 	info, statErr := os.Stat(workDir)
 	if statErr != nil || !info.IsDir() {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs,
-			fmt.Sprintf("lean project build directory %q is unavailable", workDir),
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, "", false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("lean project build directory %q is unavailable", workDir), nil, nil, nil, "", nil, "")
 	}
 
 	// Step F: Invoke `lake build <targets...>` with bounded timeout and explicit arg slice.
@@ -324,18 +279,10 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	buildArgs := append([]string{"build"}, modAudit.buildTargets...)
 	buildOut, buildTruncated, buildSawSorry, buildErr := runBoundedCombined(runCtx, workDir, lakePath, buildArgs...)
 	if errors.Is(ctx.Err(), context.Canceled) {
-		return finalize(
-			model.OutcomeError, model.ReasonIncompleteInputs,
-			"lean4 verification canceled",
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, nil, "",
-		)
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, "lean4 verification canceled", nil, nil, nil, buildOut, nil, "")
 	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
-			fmt.Sprintf("lake build timed out after %s", timeout),
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"lake_build_timeout"}, "",
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("lake build timed out after %s", timeout), nil, nil, nil, buildOut, []string{"lake_build_timeout"}, "")
 	}
 
 	if buildSawSorry || containsDeclarationUsesSorry(buildOut) {
@@ -346,11 +293,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return failCert(errorLineSummary("lake build", buildErr, errLine), buildOut, "")
 	}
 	if errors.Is(buildErr, exec.ErrWaitDelay) {
-		return finalize(
-			model.OutcomeUnknown, model.ReasonIncompleteInputs,
-			"lake build exited 0 but output pipes remained open past wait delay",
-			headProj.toolchain, len(headProj.files), 0, nil, nil, nil, buildOut, false, []string{"incomplete_checker_output"}, "",
-		)
+		return finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, "lake build exited 0 but output pipes remained open past wait delay", nil, nil, nil, buildOut, []string{"incomplete_checker_output"}, "")
 	}
 	if buildErr != nil {
 		return failCert(fmt.Sprintf("lake build failed: %v", buildErr), buildOut, "")
@@ -361,33 +304,33 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	if shadowErr := checkLakeToolchainShadowing(workDir); shadowErr != nil {
 		return failCert(shadowErr.Error(), buildOut, "")
 	}
-	leanExe := "lean"
-	if runtime.GOOS == "windows" {
-		leanExe = "lean.exe"
+	trustedLeanPath, leanUnavailable, leanResolveErr := resolveTrustedLeanPath(workDir, lakePath, lookPath)
+	if leanUnavailable {
+		return finalize(
+			model.OutcomeUnknown, model.ReasonCheckerUnavailable,
+			leanResolveErr.Error(),
+			nil, nil, nil, buildOut, []string{"lean_unavailable"},
+			computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
+		)
 	}
-	trustedLeanPath, leanResolveErr := resolveTrustedToolOutsideWorkDir(workDir, filepath.Join(filepath.Dir(lakePath), leanExe), "lean", lookPath)
 	if leanResolveErr != nil {
 		return failCert(fmt.Sprintf("resolve trusted lean executable: %v", leanResolveErr), buildOut, "")
 	}
 
-	// Unified Lake subprocess runner for env probes and stdin axiom audits.
-	runLakeSubcmd := func(label, stdinData, timeoutTag string, checkStdoutErr, isAxiomAudit, allowExit1Unset bool, args ...string) (stdout, combined string, early *Result) {
-		out, errOut, ioTruncated, sawSorry, cmdErr := runBoundedStdio(runCtx, workDir, stdinData, lakePath, args...)
+	// Unified subprocess runner for scrubbed lake env probes and direct lean invocations.
+	runToolSubcmd := func(label, stdinData, timeoutTag string, env []string, checkStdoutErr, isAxiomAudit bool, exe string, args ...string) (stdout, combined string, early *Result) {
+		out, errOut, ioTruncated, sawSorry, cmdErr := runBoundedStdio(runCtx, workDir, stdinData, env, exe, args...)
 		comb := joinNonEmpty(buildOut, out, errOut)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			cancelLabel := label
 			if isAxiomAudit {
 				cancelLabel = "axiom check"
 			}
-			r := finalize(model.OutcomeError, model.ReasonIncompleteInputs,
-				fmt.Sprintf("lean4 verification canceled during %s", cancelLabel),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, nil, "")
+			r := finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("lean4 verification canceled during %s", cancelLabel), nil, nil, nil, comb, nil, "")
 			return "", comb, &r
 		}
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			r := finalize(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
-				fmt.Sprintf("%s timed out after %s", label, timeout),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{timeoutTag}, "")
+			r := finalize(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted, fmt.Sprintf("%s timed out after %s", label, timeout), nil, nil, nil, comb, []string{timeoutTag}, "")
 			return "", comb, &r
 		}
 		if isAxiomAudit && (sawSorry || containsDeclarationUsesSorry(out) || containsDeclarationUsesSorry(errOut)) {
@@ -409,22 +352,12 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		if errors.Is(cmdErr, exec.ErrWaitDelay) {
 			if isAxiomAudit {
 				if captured := capturedAxiomViolations(out, approvedAxioms); len(captured) > 0 {
-					r := finalize(model.OutcomeFailed, model.ReasonCertificateInvalid,
-						fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(captured), captured[0].Detail),
-						headProj.toolchain, len(headProj.files), 0, nil, captured, nil, comb, false, nil, "")
+					r := finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(captured), captured[0].Detail), nil, captured, nil, comb, nil, "")
 					return "", comb, &r
 				}
 			}
-			r := finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs,
-				fmt.Sprintf("%s exited 0 but output pipes remained open past wait delay", label),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{"incomplete_checker_output"}, "")
+			r := finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs, fmt.Sprintf("%s exited 0 but output pipes remained open past wait delay", label), nil, nil, nil, comb, []string{"incomplete_checker_output"}, "")
 			return "", comb, &r
-		}
-		if allowExit1Unset && cmdErr != nil {
-			var exitErr *exec.ExitError
-			if errors.As(cmdErr, &exitErr) && exitErr.ExitCode() == 1 && out == "" {
-				return "", comb, nil
-			}
 		}
 		if cmdErr != nil {
 			r := failCert(fmt.Sprintf("%s failed: %v", label, cmdErr), comb, "")
@@ -441,41 +374,26 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return out, comb, nil
 	}
 
-	var rawLeanPath, rawLeanSysroot string
-	usedPrintenv := false
-	if printenvPath, peErr := resolveTrustedToolOutsideWorkDir(workDir, "", "printenv", exec.LookPath); peErr == nil {
-		usedPrintenv = true
-		var early *Result
-		rawLeanPath, _, early = runLakeSubcmd("lake env printenv LEAN_PATH", "", "lean_env_timeout", false, false, false, "env", printenvPath, "LEAN_PATH")
-		if early != nil {
-			return *early
-		}
-		rawLeanSysroot, _, early = runLakeSubcmd("lake env printenv LEAN_SYSROOT", "", "lean_env_timeout", false, false, true, "env", printenvPath, "LEAN_SYSROOT")
-		if early != nil {
-			return *early
-		}
-	} else {
-		envOut, _, envEarly := runLakeSubcmd("lake env", "", "lean_env_timeout", false, false, false, "env")
-		if envEarly != nil {
-			return *envEarly
-		}
-		var parseEnvErr error
-		rawLeanPath, rawLeanSysroot, parseEnvErr = parseRawLakeEnvDump(envOut)
-		if parseEnvErr != nil {
-			return failCert(parseEnvErr.Error(), buildOut, "")
-		}
+	envOut, _, envEarly := runToolSubcmd("lake env", "", "lean_env_timeout", scrubbedLeanEnv("", ""), false, false, lakePath, "env")
+	if envEarly != nil {
+		return *envEarly
 	}
-	libdirOut, _, libdirEarly := runLakeSubcmd("lake env lean --print-libdir", "", "lean_env_timeout", true, false, false, "env", trustedLeanPath, "--print-libdir")
+	rawLeanPath, rawLeanSysroot, parseEnvErr := parseRawLakeEnvDump(workDir, envOut)
+	if parseEnvErr != nil {
+		return failCert(parseEnvErr.Error(), buildOut, "")
+	}
+	libdirOut, _, libdirEarly := runToolSubcmd("lean --print-libdir", "", "lean_env_timeout", scrubbedLeanEnv("", rawLeanSysroot), true, false, trustedLeanPath, "--print-libdir")
 	if libdirEarly != nil {
 		return *libdirEarly
 	}
-	if leanPathErr := checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirOut, usedPrintenv); leanPathErr != nil {
+	if leanPathErr := checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirOut); leanPathErr != nil {
 		return failCert(leanPathErr.Error(), buildOut, "")
 	}
+	leanEnv := scrubbedLeanEnv(rawLeanPath, rawLeanSysroot)
 
-	// Step G1: Ephemeral all-declaration transitive axiom audit via `lake env <trustedLeanPath> --stdin`
-	// importing all verified project modules and sweeping Lean.collectAxioms across all
-	// declarations (including private theorems/lemmas/defs and generated helpers).
+	// Step G1: Ephemeral all-declaration transitive axiom audit via direct `<trustedLeanPath> --stdin`
+	// with a scrubbed environment (stripping LD_*/DYLD_* dynamic-linker vars) importing all
+	// verified project modules at runtime and sweeping Lean.collectAxioms across all declarations.
 	auditAxioms := map[string][]string{}
 	var auditMeta auditSummaryMeta
 	if len(modAudit.allModules) > 0 {
@@ -483,7 +401,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		if auditScriptErr != nil {
 			return failCert(fmt.Sprintf("build all-declaration axiom audit script: %v", auditScriptErr), buildOut, "")
 		}
-		auditStdout, combinedAuditOut, early := runLakeSubcmd("lake env lean axiom check", auditScript, "lean_axiom_timeout", true, true, false, "env", trustedLeanPath, "--stdin")
+		auditStdout, combinedAuditOut, early := runToolSubcmd("lean axiom check", auditScript, "lean_axiom_timeout", leanEnv, true, true, trustedLeanPath, "--stdin")
 		if early != nil {
 			return *early
 		}
@@ -498,7 +416,21 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		if auditMeta.modules != len(modAudit.allModules) {
 			return failCert(fmt.Sprintf("all-declaration axiom audit covered %d of %d project module(s)", auditMeta.modules, len(modAudit.allModules)), combinedAuditOut, "")
 		}
-		staticProjectDecls := countProjectDeclarations(headProj.decls, modAudit.fileModules)
+		seenDecls := make(map[string]bool, len(headProj.decls))
+		staticProjectDecls := 0
+		for _, d := range headProj.decls {
+			if _, ok := modAudit.fileModules[d.File]; !ok {
+				continue
+			}
+			key := d.File + "\x00" + string(d.Kind) + "\x00" + d.FullName
+			if d.Private {
+				key += "\x00priv"
+			}
+			if !seenDecls[key] {
+				seenDecls[key] = true
+				staticProjectDecls++
+			}
+		}
 		if auditMeta.declarations <= 0 {
 			return failCert(fmt.Sprintf("all-declaration axiom audit reported 0 declarations across %d project module(s)", len(modAudit.allModules)), combinedAuditOut, "")
 		}
@@ -509,7 +441,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		declsAudited = auditMeta.declarations
 	}
 
-	// Step G2: Verify `#print axioms` for every declared public theorem/lemma via `lake env lean --stdin`.
+	// Step G2: Verify `#print axioms` for every declared public theorem/lemma via direct `<trustedLeanPath> --stdin`.
 	script, publicTheorems, scriptErr := buildAxiomCheckScript(headProj.decls, modAudit.fileModules)
 	if scriptErr != nil {
 		return failCert(fmt.Sprintf("build #print axioms script: %v", scriptErr), buildOut, "")
@@ -522,7 +454,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	parsedAxioms := map[string][]string{}
 	if publicCount > 0 {
-		stdout, combinedAxiomOut, early := runLakeSubcmd("lake env lean axiom check", script, "lean_axiom_timeout", true, true, false, "env", trustedLeanPath, "--stdin")
+		stdout, combinedAxiomOut, early := runToolSubcmd("lean axiom check", script, "lean_axiom_timeout", leanEnv, true, true, trustedLeanPath, "--stdin")
 		if early != nil {
 			return *early
 		}
@@ -543,24 +475,33 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		}
 	}
 
-	evidenceAxioms := mergeAxiomMaps(parsedAxioms, auditAxioms)
-	axiomViolations, hasHardAxiomFailure, verifiedTheorems := validateAxioms(
+	var evidenceAxioms map[string][]string
+	if len(parsedAxioms) > 0 || len(auditAxioms) > 0 {
+		evidenceAxioms = make(map[string][]string, len(parsedAxioms)+len(auditAxioms))
+		for k, v := range auditAxioms {
+			evidenceAxioms[k] = slices.Clone(v)
+		}
+		for k, v := range parsedAxioms {
+			evidenceAxioms[k] = slices.Clone(v)
+		}
+	}
+	var axiomViolations []AxiomViolation
+	var hasHardAxiomFailure bool
+	axiomViolations, hasHardAxiomFailure, verifiedTheorems = validateAxioms(
 		headProj.decls, modAudit.fileModules, parsedAxioms, auditAxioms, approvedAxioms,
 	)
 	if hasHardAxiomFailure {
 		return finalize(
 			model.OutcomeFailed, model.ReasonCertificateInvalid,
 			fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(axiomViolations), axiomViolations[0].Detail),
-			headProj.toolchain, len(headProj.files), verifiedTheorems, nil, axiomViolations, nil, buildOut, false, nil,
+			nil, axiomViolations, nil, buildOut, nil,
 			computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
 		)
 	}
 	if !opts.RequireWitnesses && len(auditMeta.witnesses) > 0 {
-		return finalize(
-			model.OutcomeFailed, model.ReasonCertificateInvalid,
+		return failCert(
 			fmt.Sprintf("unexpected latis-audit-witness record(s) when --require-witnesses is disabled: %s", strings.Join(auditMeta.witnesses, ", ")),
-			headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, false, nil,
-			computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
+			buildOut, computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
 		)
 	}
 	// Restore the publicCount == 0 fail-closed guard after checking all private declarations for violations.
@@ -568,7 +509,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return finalize(
 			model.OutcomeUnknown, model.ReasonIncompleteInputs,
 			"no public theorems or lemmas found to verify via #print axioms",
-			headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, false, []string{"no_public_theorems"},
+			nil, nil, nil, buildOut, []string{"no_public_theorems"},
 			computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
 		)
 	}
@@ -597,11 +538,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			witnessErr = "--require-witnesses enabled: Lean audit confirmed zero valid unconditional separating-example witnesses"
 		}
 		if witnessErr != "" {
-			return finalize(
-				model.OutcomeFailed, model.ReasonCertificateInvalid, witnessErr,
-				headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, false, nil,
-				computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil),
-			)
+			return failCert(witnessErr, buildOut, computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, nil))
 		}
 	}
 
@@ -611,7 +548,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		fmt.Sprintf("lake build and #print axioms verified %s across %s",
 			model.FormatCount(verifiedTheorems, "theorem", "theorems"),
 			model.FormatCount(len(headProj.files), "file", "files")),
-		headProj.toolchain, len(headProj.files), verifiedTheorems, nil, nil, nil, buildOut, true, nil,
+		nil, nil, nil, buildOut, nil,
 		computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, witnessesVerified),
 	)
 }
@@ -641,40 +578,6 @@ func buildAssumptions(approvedAxioms []string, toolchain string, rootModules []s
 	}
 	sort.Strings(assumptions)
 	return assumptions
-}
-
-func countProjectDeclarations(decls []Declaration, fileModules map[string]string) int {
-	seen := make(map[string]bool, len(decls))
-	count := 0
-	for _, d := range decls {
-		if _, ok := fileModules[d.File]; !ok {
-			continue
-		}
-		key := d.File + "\x00" + string(d.Kind) + "\x00" + d.FullName
-		if d.Private {
-			key += "\x00priv"
-		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		count++
-	}
-	return count
-}
-
-func mergeAxiomMaps(publicAxioms, auditAxioms map[string][]string) map[string][]string {
-	if len(publicAxioms) == 0 && len(auditAxioms) == 0 {
-		return nil
-	}
-	out := make(map[string][]string, len(publicAxioms)+len(auditAxioms))
-	for k, v := range auditAxioms {
-		out[k] = slices.Clone(v)
-	}
-	for k, v := range publicAxioms {
-		out[k] = slices.Clone(v)
-	}
-	return out
 }
 
 func normalizeOptionalRelDir(relDir string) (string, error) {
@@ -709,15 +612,6 @@ func normalizeOptionalRelDir(relDir string) (string, error) {
 	return clean, nil
 }
 
-func hasPathSegment(relPath, target string) bool {
-	for _, seg := range strings.Split(relPath, "/") {
-		if seg == target {
-			return true
-		}
-	}
-	return false
-}
-
 func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir string, readToolchain bool) (loadedProject, error) {
 	tree := gitutil.NewSSHTree(ctx, repoRoot, treeRef)
 	paths, err := tree.ListPaths()
@@ -741,10 +635,16 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			continue
 		}
 		localRel := strings.TrimPrefix(p, prefix)
-		if hasPathSegment(localRel, ".lake") {
-			return loadedProject{}, fmt.Errorf("tracked .lake artifact %q is forbidden in git-verified lean project", localRel)
+		skipGit := false
+		for _, seg := range strings.Split(localRel, "/") {
+			if seg == ".lake" {
+				return loadedProject{}, fmt.Errorf("tracked .lake artifact %q is forbidden in git-verified lean project", localRel)
+			}
+			if seg == ".git" {
+				skipGit = true
+			}
 		}
-		if hasPathSegment(localRel, ".git") {
+		if skipGit {
 			continue
 		}
 		if readToolchain && p == toolchainPath {
@@ -1182,8 +1082,11 @@ func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string
 	return joinNonEmpty(outText, errText), trunc, outSorry || errSorry, runErr
 }
 
-func runBoundedStdio(ctx context.Context, workDir, stdin, exe string, args ...string) (stdout, stderr string, truncated, sawSorry bool, err error) {
+func runBoundedStdio(ctx context.Context, workDir, stdin string, env []string, exe string, args ...string) (stdout, stderr string, truncated, sawSorry bool, err error) {
 	cmd := newLakeCmd(ctx, workDir, exe, args...)
+	if env != nil {
+		cmd.Env = env
+	}
 	cmd.Stdin = strings.NewReader(stdin)
 	outBuf := &boundedBuffer{budget: &captureBudget{remaining: maxCapturedCmdBytes}}
 	errBuf := &boundedBuffer{budget: &captureBudget{remaining: maxCapturedCmdBytes}}

@@ -729,28 +729,21 @@ func writeFakeLake(t *testing.T, script string) string {
 	if err := os.MkdirAll(fakeLibDir, 0o755); err != nil {
 		t.Fatalf("mkdir fake toolchain-lib: %v", err)
 	}
-	// Provide a sibling lean executable in the same temp dir so resolveTrustedToolOutsideWorkDir
-	// resolves a trusted absolute lean path outside any test project directory.
-	if err := testutil.WriteExecutableFile(filepath.Join(dir, "lean"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	lakePath := filepath.Join(dir, "lake")
+	escapedLib := strings.ReplaceAll(fakeLibDir, "'", "'\\''")
+	escapedLake := strings.ReplaceAll(lakePath, "'", "'\\''")
+	// Sibling lean shim forwards direct lean invocations to fake lake as `env lean "$@"`.
+	if err := testutil.WriteExecutableFile(filepath.Join(dir, "lean"), []byte("#!/bin/sh\nexec '"+escapedLake+"' env lean \"$@\"\n"), 0o700); err != nil {
 		t.Fatalf("write fake sibling lean: %v", err)
 	}
-	escapedLib := strings.ReplaceAll(fakeLibDir, "'", "'\\''")
 	prelude := "if [ \"$#\" -eq 1 ] && [ \"$1\" = \"env\" ]; then\n" +
 		"  printf 'LEAN_PATH=%s\\n' '" + escapedLib + "'\n" +
 		"  exit 0\n" +
-		"fi\n" +
-		"if [ \"$#\" -eq 3 ] && [ \"$1\" = \"env\" ] && [ \"$(basename \"$2\")\" = \"printenv\" ] && [ \"$3\" = \"LEAN_PATH\" ]; then\n" +
-		"  printf '%s\\n' '" + escapedLib + "'\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"if [ \"$#\" -eq 3 ] && [ \"$1\" = \"env\" ] && [ \"$(basename \"$2\")\" = \"printenv\" ] && [ \"$3\" = \"LEAN_SYSROOT\" ]; then\n" +
-		"  exit 1\n" +
 		"fi\n" +
 		"if [ \"$#\" -eq 3 ] && [ \"$1\" = \"env\" ] && [ \"$(basename \"$2\")\" = \"lean\" ] && [ \"$3\" = \"--print-libdir\" ]; then\n" +
 		"  printf '%s\\n' '" + escapedLib + "'\n" +
 		"  exit 0\n" +
 		"fi\n"
-	lakePath := filepath.Join(dir, "lake")
 	if err := testutil.WriteExecutableFile(lakePath, []byte("#!/bin/sh\n"+prelude+script), 0o700); err != nil {
 		t.Fatalf("write fake lake: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -88,13 +89,6 @@ var lakeTopLevelKeywords = map[string]bool{
 	"namespace":     true,
 	"section":       true,
 	"end":           true,
-}
-
-func stripOuterGuillemets(name string) string {
-	if strings.HasPrefix(name, "«") && strings.HasSuffix(name, "»") {
-		return strings.TrimSuffix(strings.TrimPrefix(name, "«"), "»")
-	}
-	return name
 }
 
 func isSafeLakeTargetArg(name string) bool {
@@ -182,10 +176,29 @@ func parseLakefileLeanConfig(relPath string, data []byte) (lakeProjectConfig, er
 			if i >= len(tokens) || tokens[i].kind != tokIdent {
 				return lakeProjectConfig{}, fmt.Errorf("expected target name after %s in %s at line %d", kind, relPath, line)
 			}
-			targetName := stripOuterGuillemets(tokens[i].text)
+			targetName := tokens[i].text
+			if strings.HasPrefix(targetName, "«") && strings.HasSuffix(targetName, "»") {
+				targetName = strings.TrimSuffix(strings.TrimPrefix(targetName, "«"), "»")
+			}
 			i++
 
-			bodyEnd := scanLakeClauseEnd(tokens, i)
+			bodyEnd := len(tokens)
+			clauseDepth := 0
+			for j := i; j < len(tokens); j++ {
+				t := tokens[j]
+				if clauseDepth == 0 {
+					if (t.kind == tokPunct && t.text == "@" && j+1 < len(tokens) && tokens[j+1].kind == tokPunct && tokens[j+1].text == "[") ||
+						(t.kind == tokIdent && !t.isGuillemet && lakeTopLevelKeywords[t.text]) {
+						bodyEnd = j
+						break
+					}
+				}
+				if isOpenDelim(t) {
+					clauseDepth++
+				} else if isCloseDelim(t) && clauseDepth > 0 {
+					clauseDepth--
+				}
+			}
 			srcDir, roots, clauseErr := parseLakeLeanClauseFields(relPath, tokens[i:bodyEnd], kind)
 			if clauseErr != nil {
 				return lakeProjectConfig{}, clauseErr
@@ -218,27 +231,6 @@ func parseLakefileLeanConfig(relPath string, data []byte) (lakeProjectConfig, er
 		i++
 	}
 	return cfg, nil
-}
-
-func scanLakeClauseEnd(tokens []lexToken, start int) int {
-	depth := 0
-	for j := start; j < len(tokens); j++ {
-		t := tokens[j]
-		if depth == 0 {
-			if t.kind == tokPunct && t.text == "@" && j+1 < len(tokens) && tokens[j+1].kind == tokPunct && tokens[j+1].text == "[" {
-				return j
-			}
-			if t.kind == tokIdent && !t.isGuillemet && lakeTopLevelKeywords[t.text] {
-				return j
-			}
-		}
-		if isOpenDelim(t) {
-			depth++
-		} else if isCloseDelim(t) && depth > 0 {
-			depth--
-		}
-	}
-	return len(tokens)
 }
 
 func isLakeLeanFieldBoundary(clause []lexToken, nextIdx int) bool {
@@ -323,9 +315,35 @@ func parseLakeLeanClauseFields(relPath string, clause []lexToken, kind string) (
 			if arrStart >= len(clause) || clause[arrStart].kind != tokPunct || clause[arrStart].text != "[" {
 				return "", nil, fmt.Errorf("unsupported dynamic roots expression in %s at line %d", relPath, t.line)
 			}
-			extracted, nextIdx, arrErr := parseLakeLeanLiteralNameArray(relPath, clause, arrStart)
-			if arrErr != nil {
-				return "", nil, arrErr
+			var extracted []string
+			nextIdx := arrStart + 1
+			closed := false
+			expectItem := true
+			for nextIdx < len(clause) {
+				tok := clause[nextIdx]
+				if tok.kind == tokPunct && tok.text == "]" {
+					nextIdx++
+					closed = true
+					break
+				}
+				if !expectItem {
+					if tok.kind == tokPunct && tok.text == "," {
+						expectItem = true
+						nextIdx++
+						continue
+					}
+					return "", nil, fmt.Errorf("unsupported expression in roots array in %s at line %d", relPath, tok.line)
+				}
+				mod, afterMod, ok := parseLakeLeanLiteralName(clause, nextIdx)
+				if !ok {
+					return "", nil, fmt.Errorf("unsupported dynamic entry in roots array in %s at line %d", relPath, tok.line)
+				}
+				extracted = append(extracted, mod)
+				expectItem = false
+				nextIdx = afterMod
+			}
+			if !closed {
+				return "", nil, fmt.Errorf("unterminated roots array in %s starting at line %d", relPath, clause[arrStart].line)
 			}
 			if len(extracted) == 0 || !isLakeLeanFieldBoundary(clause, nextIdx) {
 				return "", nil, fmt.Errorf("unsupported dynamic or empty roots expression in %s at line %d", relPath, t.line)
@@ -359,35 +377,6 @@ func parseLakeLeanLiteralName(tokens []lexToken, idx int) (string, int, bool) {
 		}
 	}
 	return "", idx, false
-}
-
-func parseLakeLeanLiteralNameArray(relPath string, tokens []lexToken, openBracketIdx int) ([]string, int, error) {
-	startLine := tokens[openBracketIdx].line
-	var out []string
-	i := openBracketIdx + 1
-	expectItem := true
-	for i < len(tokens) {
-		tok := tokens[i]
-		if tok.kind == tokPunct && tok.text == "]" {
-			return out, i + 1, nil
-		}
-		if !expectItem {
-			if tok.kind == tokPunct && tok.text == "," {
-				expectItem = true
-				i++
-				continue
-			}
-			return nil, i, fmt.Errorf("unsupported expression in roots array in %s at line %d", relPath, tok.line)
-		}
-		mod, nextIdx, ok := parseLakeLeanLiteralName(tokens, i)
-		if !ok {
-			return nil, i, fmt.Errorf("unsupported dynamic entry in roots array in %s at line %d", relPath, tok.line)
-		}
-		out = append(out, mod)
-		expectItem = false
-		i = nextIdx
-	}
-	return nil, len(tokens), fmt.Errorf("unterminated roots array in %s starting at line %d", relPath, startLine)
 }
 
 // scanTOMLQuoteStep advances one step through a TOML string literal or returns
@@ -585,11 +574,47 @@ func parseLakefileTOMLConfigFromStripped(relPath, stripped string) (lakeProjectC
 				}
 				cfg.srcDir = normDir
 			case "lean_lib", "lean_exe":
-				inlineTargets, inlineErr := parseTOMLInlineTargetArray(relPath, key, val)
-				if inlineErr != nil {
-					return lakeProjectConfig{}, inlineErr
+				trimmedArr := strings.TrimSpace(val)
+				if !strings.HasPrefix(trimmedArr, "[") || !strings.HasSuffix(trimmedArr, "]") {
+					return lakeProjectConfig{}, fmt.Errorf("invalid inline %s declaration in %s", key, relPath)
 				}
-				cfg.targets = append(cfg.targets, inlineTargets...)
+				innerArr := strings.TrimSpace(trimmedArr[1 : len(trimmedArr)-1])
+				if innerArr == "" {
+					return lakeProjectConfig{}, fmt.Errorf("empty inline %s array in %s", key, relPath)
+				}
+				items, _, _, _, _ := scanTOMLBalanced(innerArr, ',', false)
+				for _, rawItem := range items {
+					item := strings.TrimSpace(rawItem)
+					if item == "" {
+						continue
+					}
+					if !strings.HasPrefix(item, "{") || !strings.HasSuffix(item, "}") {
+						return lakeProjectConfig{}, fmt.Errorf("unsupported non-table entry in inline %s array in %s", key, relPath)
+					}
+					_, closeIdx, _, _, _ := scanTOMLBalanced(item, 0, true)
+					if closeIdx != len(item)-1 {
+						return lakeProjectConfig{}, fmt.Errorf("malformed inline table in %s array in %s", key, relPath)
+					}
+					t := lakeTarget{kind: key}
+					pairs, _, _, _, _ := scanTOMLBalanced(item[1:closeIdx], ',', false)
+					for _, pair := range pairs {
+						rawK, rawV, hasPairEq := splitTOMLKeyValue(strings.TrimSpace(pair))
+						if !hasPairEq {
+							continue
+						}
+						k, kOK := unquoteTOMLKey(rawK)
+						if !kOK {
+							continue
+						}
+						if err := applyTOMLTargetField(relPath, &t, k, strings.TrimSpace(rawV)); err != nil {
+							return lakeProjectConfig{}, err
+						}
+					}
+					if t.name == "" && len(t.roots) == 0 {
+						return lakeProjectConfig{}, fmt.Errorf("inline %s table missing name/roots in %s", key, relPath)
+					}
+					cfg.targets = append(cfg.targets, t)
+				}
 			}
 		case "lean_lib", "lean_exe":
 			if curTargetIdx < 0 {
@@ -658,59 +683,32 @@ func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string) e
 		if target.kind != "lean_lib" {
 			return fmt.Errorf("unsupported roots field on %s in %s (use root on lean_exe)", target.kind, relPath)
 		}
-		arr, ok := parseTOMLStringArray(val)
-		if !ok || len(arr) == 0 {
+		s := strings.TrimSpace(val)
+		if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+			return fmt.Errorf("invalid or empty lean_lib roots array in %s", relPath)
+		}
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		var arr []string
+		if inner != "" {
+			parts, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
+			for _, item := range parts {
+				item = strings.TrimSpace(item)
+				if item == "" {
+					continue
+				}
+				v, ok := parseTOMLStringValue(item)
+				if !ok {
+					return fmt.Errorf("invalid or empty lean_lib roots array in %s", relPath)
+				}
+				arr = append(arr, v)
+			}
+		}
+		if len(arr) == 0 {
 			return fmt.Errorf("invalid or empty lean_lib roots array in %s", relPath)
 		}
 		target.roots = arr
 	}
 	return nil
-}
-
-func parseTOMLInlineTargetArray(relPath, kind, val string) ([]lakeTarget, error) {
-	trimmed := strings.TrimSpace(val)
-	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
-		return nil, fmt.Errorf("invalid inline %s declaration in %s", kind, relPath)
-	}
-	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-	if inner == "" {
-		return nil, fmt.Errorf("empty inline %s array in %s", kind, relPath)
-	}
-	var targets []lakeTarget
-	items, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
-	for _, rawItem := range items {
-		item := strings.TrimSpace(rawItem)
-		if item == "" {
-			continue
-		}
-		if !strings.HasPrefix(item, "{") || !strings.HasSuffix(item, "}") {
-			return nil, fmt.Errorf("unsupported non-table entry in inline %s array in %s", kind, relPath)
-		}
-		_, closeIdx, _, _, _ := scanTOMLBalanced(item, 0, true)
-		if closeIdx != len(item)-1 {
-			return nil, fmt.Errorf("malformed inline table in %s array in %s", kind, relPath)
-		}
-		t := lakeTarget{kind: kind}
-		pairs, _, _, _, _ := scanTOMLBalanced(item[1:closeIdx], ',', false)
-		for _, pair := range pairs {
-			rawK, rawV, hasEq := splitTOMLKeyValue(strings.TrimSpace(pair))
-			if !hasEq {
-				continue
-			}
-			k, keyOK := unquoteTOMLKey(rawK)
-			if !keyOK {
-				continue
-			}
-			if err := applyTOMLTargetField(relPath, &t, k, strings.TrimSpace(rawV)); err != nil {
-				return nil, err
-			}
-		}
-		if t.name == "" && len(t.roots) == 0 {
-			return nil, fmt.Errorf("inline %s table missing name/roots in %s", kind, relPath)
-		}
-		targets = append(targets, t)
-	}
-	return targets, nil
 }
 
 func parseTOMLStringValue(raw string) (string, bool) {
@@ -722,50 +720,6 @@ func parseTOMLStringValue(raw string) (string, bool) {
 		return unquoteLeanStringToken(s)
 	}
 	return "", false
-}
-
-func parseTOMLStringArray(raw string) ([]string, bool) {
-	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
-		return nil, false
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil, true
-	}
-	parts, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
-	var out []string
-	for _, item := range parts {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		v, ok := parseTOMLStringValue(item)
-		if !ok {
-			return nil, false
-		}
-		out = append(out, v)
-	}
-	return out, true
-}
-
-func joinSrcDir(pkgSrcDir, targetSrcDir string) (string, error) {
-	switch {
-	case pkgSrcDir == "":
-		return normalizeOptionalRelDir(targetSrcDir)
-	case targetSrcDir == "":
-		return normalizeOptionalRelDir(pkgSrcDir)
-	default:
-		return normalizeOptionalRelDir(path.Join(pkgSrcDir, targetSrcDir))
-	}
-}
-
-func matchSrcDir(relPath, srcDir string) (trimmed string, ok bool) {
-	slashed := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
-	if srcDir == "" {
-		return slashed, true
-	}
-	return strings.CutPrefix(slashed, srcDir+"/")
 }
 
 func isReservedToolchainRoot(seg string) bool {
@@ -856,49 +810,107 @@ func isPathInsideDir(resolvedBase, resolvedTarget string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-// resolveTrustedToolOutsideWorkDir resolves an absolute path to a trusted
-// executable (preferring a sibling binary next to lake when present, falling
-// back to lookPath) and rejects any path or symlink target inside workDir.
-func resolveTrustedToolOutsideWorkDir(
-	workDir, preferredSibling, fallbackName string,
+func isValidEnvKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+// scrubbedLeanEnv clones os.Environ() with all dynamic-linker (LD_*, DYLD_*)
+// and Lean search-path (LEAN_PATH, LEAN_SYSROOT, LEAN_SRC_PATH) variables
+// stripped (along with any inherited non-POSIX/control-char shell entries),
+// then appends LEAN_PATH and LEAN_SYSROOT only when non-empty.
+func scrubbedLeanEnv(leanPath, sysroot string) []string {
+	orig := os.Environ()
+	env := make([]string, 0, len(orig)+2)
+	for _, kv := range orig {
+		key, val, hasEq := strings.Cut(kv, "=")
+		if !hasEq || !isValidEnvKey(key) || hasControlRune(val) {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") ||
+			upper == "LEAN_PATH" || upper == "LEAN_SYSROOT" || upper == "LEAN_SRC_PATH" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if leanPath != "" {
+		env = append(env, "LEAN_PATH="+leanPath)
+	}
+	if sysroot != "" {
+		env = append(env, "LEAN_SYSROOT="+sysroot)
+	}
+	return env
+}
+
+// resolveTrustedLeanPath resolves an absolute path to the trusted lean
+// executable: (1) sibling lean next to filepath.EvalSymlinks(lakePath),
+// (2) sibling lean next to lakePath, (3) fallback to lookPath("lean").
+// It returns unavailable=true when no lean executable can be found, and an
+// error with unavailable=false when the resolved path lies inside workDir.
+func resolveTrustedLeanPath(
+	workDir, lakePath string,
 	lookPath func(string) (string, error),
-) (string, error) {
+) (leanPath string, unavailable bool, err error) {
 	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve project directory %q: %w", workDir, err)
+		return "", false, fmt.Errorf("resolve project directory %q: %w", workDir, err)
 	}
+	leanExe := "lean"
+	if runtime.GOOS == "windows" {
+		leanExe = "lean.exe"
+	}
+
+	var candidates []string
+	if evalLake, evalErr := filepath.EvalSymlinks(lakePath); evalErr == nil && evalLake != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(evalLake), leanExe))
+	}
+	candidates = append(candidates, filepath.Join(filepath.Dir(lakePath), leanExe))
+
 	candidate := ""
-	if preferredSibling != "" {
-		if fi, statErr := os.Stat(preferredSibling); statErr == nil && !fi.IsDir() {
-			candidate = preferredSibling
+	for _, c := range candidates {
+		if fi, statErr := os.Stat(c); statErr == nil && !fi.IsDir() {
+			candidate = c
+			break
 		}
 	}
 	if candidate == "" {
 		if lookPath == nil {
-			return "", fmt.Errorf("unable to locate trusted %q executable", fallbackName)
+			return "", true, errors.New("lean executable not found in PATH")
 		}
-		found, lookErr := lookPath(fallbackName)
+		found, lookErr := lookPath("lean")
 		if lookErr != nil || strings.TrimSpace(found) == "" {
-			return "", fmt.Errorf("locate trusted %q executable: %w", fallbackName, lookErr)
+			return "", true, errors.New("lean executable not found in PATH")
 		}
 		candidate = found
 	}
+
 	absPath, err := filepath.Abs(candidate)
 	if err != nil {
-		return "", fmt.Errorf("resolve %q executable path %q: %w", fallbackName, candidate, err)
+		return "", false, fmt.Errorf("resolve lean executable path %q: %w", candidate, err)
 	}
 	fi, err := os.Stat(absPath)
 	if err != nil || fi.IsDir() {
-		return "", fmt.Errorf("trusted %q executable %q is not an accessible file", fallbackName, absPath)
+		return "", true, fmt.Errorf("lean executable %q is not an accessible file", absPath)
 	}
 	resolvedTool, err := resolveEvalOrAbs("", absPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve %q executable symlinks %q: %w", fallbackName, absPath, err)
+		return "", false, fmt.Errorf("resolve lean executable symlinks %q: %w", absPath, err)
 	}
 	if isPathInsideDir(resolvedWorkDir, filepath.Clean(absPath)) || isPathInsideDir(resolvedWorkDir, resolvedTool) {
-		return "", fmt.Errorf("refusing to execute %q inside project directory %q (%q)", fallbackName, workDir, absPath)
+		return "", false, fmt.Errorf("refusing to execute lean inside project directory %q (%q)", workDir, absPath)
 	}
-	return absPath, nil
+	return absPath, false, nil
 }
 
 func hasControlRune(s string) bool {
@@ -910,61 +922,63 @@ func hasControlRune(s string) bool {
 	return false
 }
 
-// parseRawLakeEnvDump parses raw zero-arg `lake env` stdout without stripping
-// ANSI/control characters, failing closed on any control char or non-KEY=VALUE
-// line (such as a multiline env value).
-func parseRawLakeEnvDump(rawStdout string) (leanPath, leanSysroot string, err error) {
-	lines := strings.Split(rawStdout, "\n")
-	for i, rawLine := range lines {
-		line := strings.TrimSuffix(rawLine, "\r")
+// parseRawLakeEnvDump parses raw zero-arg `lake env` stdout without running
+// normalizeOutput. It strips at most one trailing '\n', fails closed on any
+// '\r', control character, blank line, malformed non-KEY=VALUE line, or
+// duplicate key, and verifies optional LEAN_SYSROOT resolves outside workDir.
+func parseRawLakeEnvDump(workDir, rawStdout string) (leanPath, leanSysroot string, err error) {
+	raw := strings.TrimSuffix(rawStdout, "\n")
+	if raw == "" {
+		return "", "", errors.New("lake env produced empty output")
+	}
+	lines := strings.Split(raw, "\n")
+	seen := make(map[string]bool, len(lines))
+	for _, line := range lines {
 		if line == "" {
-			if i == len(lines)-1 {
-				continue
-			}
 			return "", "", errors.New("lake env output contains empty line")
 		}
 		if hasControlRune(line) {
 			return "", "", errors.New("lake env output contains control characters")
 		}
 		eq := strings.IndexByte(line, '=')
-		validKey := eq > 0
-		for j := 0; validKey && j < eq; j++ {
-			c := line[j]
-			isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-			isDigit := c >= '0' && c <= '9'
-			validKey = isLetter || (j > 0 && isDigit)
-		}
-		if !validKey {
+		if eq <= 0 || !isValidEnvKey(line[:eq]) {
 			return "", "", fmt.Errorf("lake env output contains malformed or multiline entry %q", line)
 		}
-		switch line[:eq] {
+		key := line[:eq]
+		if seen[key] {
+			return "", "", fmt.Errorf("lake env output contains duplicate environment key %q", key)
+		}
+		seen[key] = true
+		switch key {
 		case "LEAN_PATH":
 			leanPath = line[eq+1:]
 		case "LEAN_SYSROOT":
 			leanSysroot = line[eq+1:]
 		}
 	}
+	if leanSysroot != "" {
+		resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve project directory %q: %w", workDir, err)
+		}
+		resolvedSysroot, err := resolveEvalOrAbs(resolvedWorkDir, leanSysroot)
+		if err != nil {
+			return "", "", fmt.Errorf("resolve LEAN_SYSROOT %q: %w", leanSysroot, err)
+		}
+		if isPathInsideDir(resolvedWorkDir, resolvedSysroot) {
+			return "", "", fmt.Errorf("lake env LEAN_SYSROOT %q resolves inside project directory %q", leanSysroot, workDir)
+		}
+	}
 	return leanPath, leanSysroot, nil
 }
 
-// checkLakeRuntimeLeanPath audits raw LEAN_PATH (and optional LEAN_SYSROOT)
-// from `lake env` against the verified toolchain library directory from
-// `lake env <trusted-lean> --print-libdir`. Relative LEAN_PATH entries are
-// concatenated onto resolvedWorkDir without filepath.Clean/Join so the OS
-// kernel traverses symlink/.. segments identically to Lean.
-func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout string, stripTrailingNL bool) error {
-	if stripTrailingNL {
-		if strings.HasSuffix(rawLeanPath, "\r\n") {
-			rawLeanPath = rawLeanPath[:len(rawLeanPath)-2]
-		} else {
-			rawLeanPath = strings.TrimSuffix(rawLeanPath, "\n")
-		}
-		if strings.HasSuffix(rawLeanSysroot, "\r\n") {
-			rawLeanSysroot = rawLeanSysroot[:len(rawLeanSysroot)-2]
-		} else {
-			rawLeanSysroot = strings.TrimSuffix(rawLeanSysroot, "\n")
-		}
-	}
+// checkLakeRuntimeLeanPath audits raw LEAN_PATH from `lake env` against the
+// verified toolchain library directory from direct `<trusted-lean> --print-libdir`.
+// Relative LEAN_PATH entries are concatenated onto resolvedWorkDir without
+// filepath.Clean/Join so the OS kernel traverses symlink/.. segments identically
+// to Lean, and the final non-empty LEAN_PATH entry must os.SameFile-match the
+// toolchain libdir.
+func checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirStdout string) error {
 	var libdirLines []string
 	for _, line := range strings.Split(normalizeOutput(libdirStdout), "\n") {
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
@@ -972,7 +986,7 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout
 		}
 	}
 	if len(libdirLines) != 1 {
-		return fmt.Errorf("lake env lean --print-libdir returned %d non-empty lines (want 1)", len(libdirLines))
+		return fmt.Errorf("lean --print-libdir returned %d non-empty lines (want 1)", len(libdirLines))
 	}
 	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
 	if err != nil {
@@ -988,19 +1002,6 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout
 	}
 	if isPathInsideDir(resolvedWorkDir, resolvedLibDir) {
 		return fmt.Errorf("lean --print-libdir %q resolves inside project directory %q", libdirLines[0], workDir)
-	}
-
-	if rawLeanSysroot != "" {
-		if hasControlRune(rawLeanSysroot) {
-			return errors.New("lake env LEAN_SYSROOT contains control characters")
-		}
-		resolvedSysroot, sysErr := resolveEvalOrAbs(resolvedWorkDir, rawLeanSysroot)
-		if sysErr != nil {
-			return fmt.Errorf("resolve LEAN_SYSROOT %q: %w", rawLeanSysroot, sysErr)
-		}
-		if isPathInsideDir(resolvedWorkDir, resolvedSysroot) {
-			return fmt.Errorf("lake env LEAN_SYSROOT %q resolves inside project directory %q", rawLeanSysroot, workDir)
-		}
 	}
 
 	if rawLeanPath == "" {
@@ -1020,7 +1021,8 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout
 		return errors.New("lake env reported no non-empty LEAN_PATH entries")
 	}
 
-	for _, rawDir := range entries {
+	lastMatchedToolchain := false
+	for idx, rawDir := range entries {
 		dir := rawDir
 		if !filepath.IsAbs(dir) {
 			dir = resolvedWorkDir + string(os.PathSeparator) + rawDir
@@ -1033,11 +1035,17 @@ func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout
 			return fmt.Errorf("inspect LEAN_PATH entry %q: %w", rawDir, statErr)
 		}
 		if os.SameFile(fi, toolchainInfo) {
+			if idx == len(entries)-1 {
+				lastMatchedToolchain = true
+			}
 			continue
 		}
 		if shadowErr := checkDirForReservedToolchainShadow(dir, false); shadowErr != nil {
 			return shadowErr
 		}
+	}
+	if !lastMatchedToolchain {
+		return fmt.Errorf("lake env LEAN_PATH final entry %q does not match lean --print-libdir %q", entries[len(entries)-1], libdirLines[0])
 	}
 	return nil
 }
@@ -1058,7 +1066,13 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 	allowedSrcDirsSet := make(map[string]bool)
 	if len(cfg.targets) > 0 {
 		for _, t := range cfg.targets {
-			eff, err := joinSrcDir(cfg.srcDir, t.srcDir)
+			joined := t.srcDir
+			if cfg.srcDir != "" && t.srcDir != "" {
+				joined = path.Join(cfg.srcDir, t.srcDir)
+			} else if cfg.srcDir != "" {
+				joined = cfg.srcDir
+			}
+			eff, err := normalizeOptionalRelDir(joined)
 			if err != nil {
 				res.errDetail = fmt.Sprintf("invalid composed srcDir for %s %q: %v", t.kind, t.name, err)
 				return res
@@ -1093,7 +1107,11 @@ func checkModuleImportCompleteness(proj loadedProject, explicitRoots []string) m
 		var matchedMod string
 		matchCount := 0
 		for _, dir := range allowedSrcDirs {
-			trimmed, ok := matchSrcDir(cleanRel, dir)
+			slashed := strings.TrimPrefix(cleanRel, "./")
+			trimmed, ok := slashed, true
+			if dir != "" {
+				trimmed, ok = strings.CutPrefix(slashed, dir+"/")
+			}
 			if !ok {
 				continue
 			}
@@ -1629,33 +1647,25 @@ func hasStaticWitnessCandidate(decls []Declaration) bool {
 		if strings.HasPrefix(body, "∀") || strings.HasPrefix(body, "forall ") || strings.HasPrefix(body, "Π") {
 			continue
 		}
-		if hasTopLevelImplicationText(body) {
+		depth, hasImp := 0, false
+		for i := 0; i < len(body) && !hasImp; i++ {
+			switch body[i] {
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				if depth > 0 {
+					depth--
+				}
+			case '-':
+				hasImp = depth == 0 && i+1 < len(body) && body[i+1] == '>'
+			default:
+				hasImp = depth == 0 && strings.HasPrefix(body[i:], "→")
+			}
+		}
+		if hasImp {
 			continue
 		}
 		return true
-	}
-	return false
-}
-
-func hasTopLevelImplicationText(sigBody string) bool {
-	depth := 0
-	for i := 0; i < len(sigBody); i++ {
-		switch sigBody[i] {
-		case '(', '[', '{':
-			depth++
-		case ')', ']', '}':
-			if depth > 0 {
-				depth--
-			}
-		case '-':
-			if depth == 0 && i+1 < len(sigBody) && sigBody[i+1] == '>' {
-				return true
-			}
-		default:
-			if depth == 0 && strings.HasPrefix(sigBody[i:], "→") {
-				return true
-			}
-		}
 	}
 	return false
 }
