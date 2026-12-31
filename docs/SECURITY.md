@@ -34,6 +34,7 @@ Latis scans repositories (`--pack pqc|hardening|agent-sec|supply-chain|all`), ev
 - Compromised local OS user account or malicious binaries installed on the host `PATH` (including user-specified `--agent-cmd` / `--challenger-cmd` templates, or runtime OS sandboxing of external coding-agent CLIs outside Latis's post-hoc git diff verification).
 - Producer identity provisioning, hardware attestation, key custody, automated revocation, and legal certification.
 - Executing untrusted third-party repository build/test scripts once the caller explicitly opts into `--allow-exec=true` or omits `--no-exec`.
+- Executable `lakefile.lean` evaluation by `lake` when execution is enabled (prefer declarative `lakefile.toml` for untrusted repositories) and prebuilt artifacts inside external `require` / `.lake/packages` dependencies, which lie outside Latis's root verification boundary.
 - Guaranteeing availability or security of external target endpoints probed via `latis probe` or `latis verify --tls`.
 
 ## Reporting

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/model"
@@ -610,7 +611,11 @@ fi
 			"Demo/Lean.lean": "theorem sub_ok : True := trivial\n",
 		})
 		nestedCleanLake := writeFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  mkdir -p "$PWD/.lake/build/lib/lean/Demo"
+  printf 'fake' > "$PWD/.lake/build/lib/lean/Demo/Lean.olean"
+  exit 0
+fi
 stdin_data=$(cat)
 echo "'demo_ok' does not depend on any axioms"
 echo "'sub_ok' does not depend on any axioms"
@@ -618,7 +623,7 @@ if echo "$stdin_data" | grep -q "collectAxioms"; then
   echo "latis-audit-complete: modules=2 declarations=2"
 fi
 `)
-		// Pre-planting .lake/build/lib/lean/Demo/Lean.olean must NOT trigger a false positive.
+		// Pre-planting .lake/build/lib/lean/Demo/Lean.olean on disk AND emitting it during build must NOT trigger a false positive.
 		if err := os.MkdirAll(filepath.Join(nestedCleanDir, ".lake", "build", "lib", "lean", "Demo"), 0o755); err != nil {
 			t.Fatalf("mkdir Demo olean dir: %v", err)
 		}
@@ -634,7 +639,7 @@ fi
 				nestedRes.Outcome, nestedRes.ReasonCode, nestedRes.TheoremsChecked, nestedRes.Summary)
 		}
 
-		// Layer 2: Pre-planted .lake/build/lib/lean/Lean.olean and .lake/packages/evil/.lake/build/lib/lean/Lean.olean fail closed.
+		// Layer 2: Build-emitted .lake/build/lib/lean/Lean.olean and .lake/packages/evil/.lake/build/lib/lean/Lean.olean fail closed.
 		for _, artifactRel := range []string{
 			".lake/build/lib/lean/Lean.olean",
 			".lake/build/lib/lean/Lean.olean.private",
@@ -645,15 +650,12 @@ fi
 				dir := writeLeanProjectFixture(t, map[string]string{
 					"Demo.lean": "theorem ok : True := trivial\n",
 				})
-				fullArtifact := filepath.Join(dir, filepath.FromSlash(artifactRel))
-				if err := os.MkdirAll(filepath.Dir(fullArtifact), 0o755); err != nil {
-					t.Fatalf("mkdir artifact dir: %v", err)
-				}
-				if err := os.WriteFile(fullArtifact, []byte("fake-olean"), 0o600); err != nil {
-					t.Fatalf("write planted artifact: %v", err)
-				}
 				lakeBin := writeFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  mkdir -p "$PWD/`+filepath.Dir(artifactRel)+`"
+  printf 'fake-olean' > "$PWD/`+artifactRel+`"
+  exit 0
+fi
 echo "SHOULD_NOT_RUN" >&2
 exit 1
 `)
@@ -699,21 +701,15 @@ exit 1
 						"lakefile.toml": "name = \"demo\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Demo\"\n",
 						"Demo.lean":     "theorem ok : True := trivial\n",
 					})
-					fullArt := filepath.Join(dir, filepath.FromSlash(tc.artifactRel))
+					createCmd := `mkdir -p "$PWD/` + filepath.Dir(tc.artifactRel) + `" && printf 'fake' > "$PWD/` + tc.artifactRel + `"`
 					if tc.isDir {
-						if err := os.MkdirAll(fullArt, 0o755); err != nil {
-							t.Fatalf("mkdir %s: %v", tc.artifactRel, err)
-						}
-					} else {
-						if err := os.MkdirAll(filepath.Dir(fullArt), 0o755); err != nil {
-							t.Fatalf("mkdir parent: %v", err)
-						}
-						if err := os.WriteFile(fullArt, []byte("fake"), 0o600); err != nil {
-							t.Fatalf("write %s: %v", tc.artifactRel, err)
-						}
+						createCmd = `mkdir -p "$PWD/` + tc.artifactRel + `"`
 					}
 					lakeBin := writeRawFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  `+createCmd+`
+  exit 0
+fi
 if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=%s:%s\n' '`+tc.leanPathRel+`' '`+fakeToolchainLib+`'
   exit 0
@@ -796,17 +792,13 @@ exit 1
 				"Demo.lean":      "import Demo.Lean\ntheorem demo_ok : True := sub_ok\n",
 				"Demo/Lean.lean": "theorem sub_ok : True := trivial\n",
 			})
-			if err := os.MkdirAll(filepath.Join(cleanOutDir, "out", "lib", "Demo"), 0o755); err != nil {
-				t.Fatalf("mkdir clean out/lib/Demo: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(cleanOutDir, "out", "lib", "Demo.olean"), []byte("ok"), 0o600); err != nil {
-				t.Fatalf("write Demo.olean: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(cleanOutDir, "out", "lib", "Demo", "Lean.olean"), []byte("ok"), 0o600); err != nil {
-				t.Fatalf("write Demo/Lean.olean: %v", err)
-			}
 			cleanOutLake := writeRawFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  mkdir -p "$PWD/out/lib/Demo"
+  printf 'ok' > "$PWD/out/lib/Demo.olean"
+  printf 'ok' > "$PWD/out/lib/Demo/Lean.olean"
+  exit 0
+fi
 if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=././out/lib:%s\n' '`+fakeToolchainLib+`'
   exit 0
@@ -906,20 +898,13 @@ exit 1
 			symDir := writeLeanProjectFixture(t, map[string]string{
 				"Demo.lean": "theorem ok : True := trivial\n",
 			})
-			if err := os.MkdirAll(filepath.Join(symDir, ".lake", "deep", "dir"), 0o755); err != nil {
-				t.Fatalf("mkdir deep/dir: %v", err)
-			}
-			if err := os.MkdirAll(filepath.Join(symDir, ".lake", "deep", "out", "lib"), 0o755); err != nil {
-				t.Fatalf("mkdir deep/out/lib: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(symDir, ".lake", "deep", "out", "lib", "Lean.olean"), []byte("fake"), 0o600); err != nil {
-				t.Fatalf("write deep Lean.olean: %v", err)
-			}
-			if err := os.Symlink(filepath.Join("deep", "dir"), filepath.Join(symDir, ".lake", "link")); err != nil {
-				t.Fatalf("symlink .lake/link: %v", err)
-			}
 			symLake := writeRawFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  mkdir -p "$PWD/.lake/deep/dir" "$PWD/.lake/deep/out/lib"
+  printf 'fake' > "$PWD/.lake/deep/out/lib/Lean.olean"
+  ln -s deep/dir "$PWD/.lake/link"
+  exit 0
+fi
 if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=./.lake/link/../out/lib:%s\n' '`+fakeToolchainLib+`'
   exit 0
@@ -2110,7 +2095,10 @@ func TestVerifyProjectScrubsInheritedLinkerAndLeanEnv(t *testing.T) {
 	})
 	envLog := filepath.Join(t.TempDir(), "scrubbed-env.log")
 	lakeBin := writeRawFakeLake(t, `
-if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "build" ]; then
+  printf 'lake-build|LD=%s|DYLD=%s|LP=%s|LS=%s|LSP=%s\n' "$LD_LIBRARY_PATH$LD_TEST_POISON" "$DYLD_LIBRARY_PATH$DYLD_INSERT_LIBRARIES" "$LEAN_PATH" "$LEAN_SYSROOT" "$LEAN_SRC_PATH" >> '`+envLog+`'
+  exit 0
+fi
 if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'lake-env|LD=%s|DYLD=%s|LP=%s|LS=%s|LSP=%s\n' "$LD_LIBRARY_PATH$LD_TEST_POISON" "$DYLD_LIBRARY_PATH$DYLD_INSERT_LIBRARIES" "$LEAN_PATH" "$LEAN_SYSROOT" "$LEAN_SRC_PATH" >> '`+envLog+`'
   printf 'LEAN_PATH=%s\nLEAN_SYSROOT=%s\nLD_LIBRARY_PATH=%s/out/lib\n' '`+fakeToolchainLib+`' '`+fakeSysroot+`' '`+projDir+`'
@@ -2141,6 +2129,7 @@ fi
 	}
 	text := string(logged)
 	for _, want := range []string{
+		"lake-build|LD=|DYLD=|LP=|LS=|LSP=",
 		"lake-env|LD=|DYLD=|LP=|LS=|LSP=",
 		"libdir|LD=|DYLD=|LP=|LS=" + fakeSysroot + "|LSP=",
 		"stdin|LD=|DYLD=|LP=" + fakeToolchainLib + "|LS=" + fakeSysroot + "|LSP=",
@@ -2152,4 +2141,1043 @@ fi
 	if strings.Contains(text, "poison") || strings.Contains(text, "/out/lib") {
 		t.Errorf("scrubbed env log leaked poisoned or lake-emitted LD/LEAN var:\n%s", text)
 	}
+}
+
+func TestBuildSnapshotIsolationAndPreBuildWorkspaceHygiene(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("non-git mode rejects shared libraries even under NoExec while allowing benign names", func(t *testing.T) {
+		t.Parallel()
+		for _, relPath := range []string{
+			"out/lib/libdl.so.2",
+			"out/lib/plugin.so",
+			"out/lib/PLUGIN.SO",
+			"out/lib/libevil.dylib",
+			"out/lib/libevil.dylib.1",
+			"out/lib/evil.dll",
+			"out/lib/EVIL.DLL",
+			".lake/build/lib/libdl.so.2",
+		} {
+			t.Run(relPath, func(t *testing.T) {
+				t.Parallel()
+				projDir := writeLeanProjectFixture(t, map[string]string{
+					"lakefile.toml": "name = \"demo\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+					relPath:         "ELF-stub",
+				})
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: projDir,
+					NoExec:     true,
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s under NoExec: got (%q, %q, %q), want (failed, certificate_invalid)", relPath, res.Outcome, res.ReasonCode, res.Summary)
+				}
+			})
+		}
+
+		// Clean docs like nist.ir.8547.md and empty-suffix lib.so. must not be falsely rejected.
+		cleanDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml":   "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			"Demo.lean":       "theorem ok : True := trivial\n",
+			"nist.ir.8547.md": "# NIST IR 8547\n",
+			"docs/lib.so.":    "not a versioned shared library\n",
+			"docs/lib.dylib.": "not a versioned shared library\n",
+		})
+		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: cleanDir,
+			NoExec:     true,
+		})
+		if cleanRes.Outcome != model.OutcomeUnknown || cleanRes.ReasonCode != model.ReasonExecDisabled {
+			t.Fatalf("clean docs with nist.ir.8547.md: got (%q, %q, %q), want (unknown, exec_disabled)", cleanRes.Outcome, cleanRes.ReasonCode, cleanRes.Summary)
+		}
+	})
+
+	t.Run("comments and strings mentioning require still execute in isolated clean snapshot", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name     string
+			lakefile string
+			content  string
+		}{
+			{
+				name:     "lakefile.toml comment and multiline string require",
+				lakefile: "lakefile.toml",
+				content: strings.Join([]string{
+					`# [[require]]`,
+					`# name = "dep"`,
+					`name = "demo"`,
+					`buildDir = "out"`,
+					`description = """`,
+					`[[require]]`,
+					`[require]`,
+					`name = "fake"`,
+					`"""`,
+					`note = "require dep"`,
+					`[[lean_lib]]`,
+					`name = "Demo"`,
+				}, "\n") + "\n",
+			},
+			{
+				name:     "lakefile.lean comment and string require",
+				lakefile: "lakefile.lean",
+				content: strings.Join([]string{
+					`import Lake`,
+					`open Lake DSL`,
+					`-- require dep from "../dep"`,
+					`/-`,
+					`require nested from "../nested"`,
+					`-/`,
+					`def note : String := "require dep from ../dep"`,
+					`package demo`,
+					`lean_lib Demo`,
+				}, "\n") + "\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				projDir := writeLeanProjectFixture(t, map[string]string{
+					tc.lakefile:               tc.content,
+					"Demo.lean":               "theorem ok : True := trivial\n",
+					"data/spec.txt":           "spec-v1\n",
+					"out/lib/lean/Demo.olean": "stale-planted-artifact",
+				})
+				pwdLog := filepath.Join(t.TempDir(), "build.pwd")
+				lakeBin := writeFakeLake(t, `
+if [ "$1" = "build" ]; then
+  printf '%s' "$PWD" > '`+pwdLog+`'
+  if [ -e "$PWD/out/lib/lean/Demo.olean" ]; then
+    echo "STALE_ARTIFACT_LEAKED_INTO_SNAPSHOT" >&2
+    exit 99
+  fi
+  if [ ! -f "$PWD/data/spec.txt" ]; then
+    echo "EXTRA_DATA_FILE_MISSING_FROM_SNAPSHOT" >&2
+    exit 98
+  fi
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
+`)
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: projDir,
+					LookPath:   func(string) (string, error) { return lakeBin, nil },
+				})
+				if res.Outcome != model.OutcomeProven {
+					t.Fatalf("%s: got (%q, %q, %q, buildOut=%q), want proven", tc.name, res.Outcome, res.ReasonCode, res.Summary, res.BuildOutput)
+				}
+				gotPWDBytes, err := os.ReadFile(pwdLog)
+				if err != nil {
+					t.Fatalf("read build.pwd: %v", err)
+				}
+				gotPWD := strings.TrimSpace(string(gotPWDBytes))
+				if gotPWD == "" || gotPWD == projDir {
+					t.Errorf("%s: expected isolated snapDir != %q, got %q", tc.name, projDir, gotPWD)
+				}
+				// Verify original pre-existing out/lib/lean/Demo.olean on disk was untouched.
+				origBytes, err := os.ReadFile(filepath.Join(projDir, "out", "lib", "lean", "Demo.olean"))
+				if err != nil || string(origBytes) != "stale-planted-artifact" {
+					t.Errorf("%s: original out/ artifact was modified: %q, err=%v", tc.name, string(origBytes), err)
+				}
+			})
+		}
+	})
+
+	t.Run("require workspace rejects pre-existing build artifacts and package shared libs while allowing clean workspace", func(t *testing.T) {
+		t.Parallel()
+		badCases := []struct {
+			name        string
+			lakefile    string
+			lakeContent string
+			plantedRel  string
+		}{
+			{
+				name:        "toml require rejects out/lib/lean/Demo.olean",
+				lakefile:    "lakefile.toml",
+				lakeContent: "name = \"demo\"\nbuildDir = \"out\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+				plantedRel:  "out/lib/lean/Demo.olean",
+			},
+			{
+				name:        "toml single-bracket require rejects .lake/build/lib/lean/Demo.olean",
+				lakefile:    "lakefile.toml",
+				lakeContent: "name = \"demo\"\n[require]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+				plantedRel:  ".lake/build/lib/lean/Demo.olean",
+			},
+			{
+				name:        "lean require rejects .lake/build/lib/lean/Demo.olean",
+				lakefile:    "lakefile.lean",
+				lakeContent: "import Lake\nopen Lake DSL\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
+				plantedRel:  ".lake/build/lib/lean/Demo.olean",
+			},
+			{
+				name:        "require workspace rejects .lake/packages/dep/foo.so",
+				lakefile:    "lakefile.toml",
+				lakeContent: "name = \"demo\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+				plantedRel:  ".lake/packages/dep/foo.so",
+			},
+			{
+				name:        "non-empty .lake/packages without require still runs pre-build clean check",
+				lakefile:    "lakefile.toml",
+				lakeContent: "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+				plantedRel:  "out/lib/lean/Demo.olean",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				files := map[string]string{
+					tc.lakefile:   tc.lakeContent,
+					"Demo.lean":   "theorem ok : True := trivial\n",
+					tc.plantedRel: "planted-artifact",
+				}
+				if strings.Contains(tc.name, "non-empty .lake/packages") {
+					files[".lake/packages/dep/Dep.lean"] = "theorem dep_ok : True := trivial\n"
+				}
+				projDir := writeLeanProjectFixture(t, files)
+				lakeBin := writeFakeLake(t, `
+echo "LAKE_SHOULD_NOT_RUN" >&2
+exit 99
+`)
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: projDir,
+					LookPath:   func(string) (string, error) { return lakeBin, nil },
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+				}
+				if strings.Contains(res.BuildOutput, "LAKE_SHOULD_NOT_RUN") {
+					t.Errorf("%s: lake should not run when pre-build check fails", tc.name)
+				}
+			})
+		}
+
+		// Clean require workspace with nist.ir.8547.md, pre-built .olean INSIDE .lake/packages/,
+		// and Lake config caches (.lake/lakefile.olean, .lake/config/0/lakefile.olean, and
+		// named-package .lake/config/mypkg/lakefile.olean) passes, runs in workDir, and passes -R
+		// to both lake build and lake env.
+		cleanDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.lean":                            "import Lake\nopen Lake DSL\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
+			"Demo.lean":                                "theorem ok : True := trivial\n",
+			"nist.ir.8547.md":                          "# NIST IR 8547\n",
+			".lake/lakefile.olean":                     "stale-414-config-cache",
+			".lake/lakefile.olean.trace":               "stale-414-config-trace",
+			".lake/lakefile.olean.lock":                "",
+			".lake/config/0/lakefile.olean":            "stale-437-config-cache-0",
+			".lake/config/0/lakefile.olean.trace":      "stale-437-config-trace-0",
+			".lake/config/0/lakefile.olean.lock":       "",
+			".lake/config/1/lakefile.olean":            "stale-437-config-cache-1",
+			".lake/config/mypkg/lakefile.olean":        "stale-428-config-cache-pkg",
+			".lake/config/mypkg/lakefile.olean.trace":  "stale-428-config-trace-pkg",
+			".lake/packages/dep/.lake/build/Dep.olean": "dep-olean",
+		})
+		pwdLog := filepath.Join(t.TempDir(), "ws.pwd")
+		argsLog := filepath.Join(t.TempDir(), "ws.args")
+		fakeToolchainLib := filepath.Join(t.TempDir(), "ws-tc-lib")
+		if err := os.MkdirAll(fakeToolchainLib, 0o755); err != nil {
+			t.Fatalf("mkdir fakeToolchainLib: %v", err)
+		}
+		cleanLake := writeRawFakeLake(t, `
+printf '%s\n' "$*" >> '`+argsLog+`'
+if [ "$1" = "-R" ] && [ "$2" = "build" ]; then
+  printf '%s' "$PWD" > '`+pwdLog+`'
+  exit 0
+fi
+if [ "$1" = "-R" ] && [ "$2" = "env" ] && [ "$#" -eq 2 ]; then
+  printf 'LEAN_PATH=%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
+`)
+		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: cleanDir,
+			LookPath:   func(string) (string, error) { return cleanLake, nil },
+		})
+		if cleanRes.Outcome != model.OutcomeProven {
+			t.Fatalf("clean require workspace: got (%q, %q, %q), want proven", cleanRes.Outcome, cleanRes.ReasonCode, cleanRes.Summary)
+		}
+		gotPWD, err := os.ReadFile(pwdLog)
+		if err != nil {
+			t.Fatalf("read ws.pwd: %v", err)
+		}
+		if strings.TrimSpace(string(gotPWD)) != cleanDir {
+			t.Errorf("require workspace ran in %q, want %q", strings.TrimSpace(string(gotPWD)), cleanDir)
+		}
+		gotArgs, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read ws.args: %v", err)
+		}
+		for _, wantCmd := range []string{"-R build Demo", "-R env"} {
+			if !strings.Contains(string(gotArgs), wantCmd) {
+				t.Errorf("workspace lake invocations missing %q:\n%s", wantCmd, string(gotArgs))
+			}
+		}
+
+		// Non-config .olean inside .lake/config/ and nested vendor/.git/ artifacts must still fail closed.
+		for _, badCacheRel := range []string{
+			".lake/config/0/Demo.olean",
+			".lake/config/mypkg/Demo.olean",
+			".lake/config/0/sub/lakefile.olean",
+			".lake/config/mypkg/sub/lakefile.olean",
+			"vendor/.git/out/Demo.olean",
+		} {
+			badCacheDir := writeLeanProjectFixture(t, map[string]string{
+				"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
+				"Demo.lean":     "theorem ok : True := trivial\n",
+				badCacheRel:     "planted-olean",
+			})
+			badCacheRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: badCacheDir,
+				LookPath:   func(string) (string, error) { return cleanLake, nil },
+			})
+			if badCacheRes.Outcome != model.OutcomeFailed || badCacheRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", badCacheRel, badCacheRes.Outcome, badCacheRes.ReasonCode, badCacheRes.Summary)
+			}
+			if !strings.Contains(badCacheRes.Summary, badCacheRel) || !strings.Contains(badCacheRes.Summary, "remove stale build artifacts") {
+				t.Errorf("%s: summary = %q, want offending path and remediation hint", badCacheRel, badCacheRes.Summary)
+			}
+		}
+	})
+
+	t.Run("lakefile directory keys confine buildDir and sibling paths in TOML and Lean", func(t *testing.T) {
+		t.Parallel()
+		badDirCases := []struct {
+			name     string
+			lakefile string
+			content  string
+		}{
+			{
+				name:     "toml_absolute_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"/tmp/prebuilt\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_traversal_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"../prebuilt\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_target_traversal_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\nbuildDir = \"../prebuilt\"\n",
+			},
+			{
+				name:     "toml_inline_target_traversal_leanLibDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nlean_lib = [{ name = \"Demo\", leanLibDir = \"../lib\" }]\n",
+			},
+			{
+				name:     "toml_absolute_leanLibDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nleanLibDir = \"/abs/lib\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_traversal_nativeLibDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nnativeLibDir = \"../nlib\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_traversal_irDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nirDir = \"../ir\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_traversal_binDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbinDir = \"../bin\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_traversal_packagesDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\npackagesDir = \"../pkgs\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_nonstring_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = 123\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_multiline_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"\"\"\n../prebuilt\n\"\"\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "lean_absolute_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  buildDir := \"/tmp/prebuilt\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  buildDir := \"../prebuilt\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_guillemet_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  «buildDir» := \"../prebuilt\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dynamic_filepath_mk_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  buildDir := System.FilePath.mk \"out\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dynamic_ident_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef dirVar := \"../prebuilt\"\npackage demo where\n  buildDir := dirVar\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_helper_struct_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { buildDir := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_leanLibDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  leanLibDir := \"../lib\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_nativeLibDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  nativeLibDir := \"../nlib\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_irDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  irDir := \"../ir\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_binDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  binDir := \"../bin\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_traversal_packagesDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  packagesDir := \"../pkgs\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "toml_buildDir_into_lake_packages",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \".lake/packages/x\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_buildDir_into_nested_dotgit",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"vendor/.git/out\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_packagesDir_into_nested_dotgit",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\npackagesDir = \"vendor/.git/pkgs\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "lean_buildDir_into_lake_packages",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  buildDir := \".lake/packages/x\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_buildDir_into_nested_dotgit",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  buildDir := \"vendor/.git/out\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_attr_package_def_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\n@[«package»] def demoPkg : PackageConfig where\n  buildDir := \"../prebuilt\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_let_buildDir_and_shorthand",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg : PackageConfig :=\n  let buildDir := (\"../prebuilt\" : System.FilePath)\n  { name := `demo, buildDir }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_shorthand_buildDir_safe_rhs",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg (buildDir : System.FilePath) : PackageConfig :=\n  { name := `demo, buildDir }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_typed_buildDir_field",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { buildDir : System.FilePath := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_script_followed_by_abbrev_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\nscript s do\n  return 0\nabbrev cfg : PackageConfig := { name := `demo, buildDir := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "toml_multiline_inline_table_traversal_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nlean_lib = [{ name = \"Demo\", note = \"\"\"\n\"\"\", buildDir = \"../prebuilt\" }]\n",
+			},
+			{
+				name:     "toml_triple_double_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"\"\"../prebuilt\"\"\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_triple_single_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = '''../prebuilt'''\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_concatenated_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"a\" .. \"b\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_triple_double_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"\"\"../prebuilt\"\"\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_triple_single_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = '''../prebuilt'''\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_concatenated_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"a\" .. \"b\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "lean_newline_separated_fun_buildDir_shorthand",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg : System.FilePath → PackageConfig :=\n  fun buildDir => {\n    name := `demo\n    buildDir\n  }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_workspace_require_newline_separated_fun_buildDir_shorthand",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg : System.FilePath → PackageConfig :=\n  fun buildDir => {\n    name := `demo\n    buildDir\n  }\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dotted_assignment_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { toPackageConfig.buildDir := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dotted_typed_brace_field_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef cfg : PackageConfig := { toPackageConfig.buildDir : System.FilePath := \"../prebuilt\" }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_dotted_def_typed_and_brace_shorthand_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef toPackageConfig.buildDir : System.FilePath := \"../prebuilt\"\ndef cfg : PackageConfig := { name := `demo, toPackageConfig.buildDir }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_space_before_dot_assignment_traversal_buildDir",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\npackage demo where\n  toPackageConfig .buildDir := \"../prebuilt\"\nlean_lib Demo\n",
+			},
+		}
+		for _, tc := range badDirCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir := writeLeanProjectFixture(t, map[string]string{
+					tc.lakefile: tc.content,
+					"Demo.lean": "theorem ok : True := trivial\n",
+				})
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: dir,
+					NoExec:     true,
+				})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+				}
+			})
+		}
+
+		// Valid confined relative directory keys pass in both TOML and Lean.
+		for _, tc := range []struct {
+			name     string
+			lakefile string
+			content  string
+		}{
+			{
+				name:     "valid_toml_confined_dirs",
+				lakefile: "lakefile.toml",
+				content: strings.Join([]string{
+					`name = "demo"`,
+					`description = "Verified core for editor plugins"`,
+					`buildDir = "out"`,
+					`leanLibDir = "lib"`,
+					`nativeLibDir = "nlib"`,
+					`irDir = "ir"`,
+					`binDir = "bin"`,
+					`packagesDir = ".lake/packages"`,
+					`[[lean_lib]]`,
+					`name = "Demo"`,
+				}, "\n") + "\n",
+			},
+			{
+				name:     "valid_lean_confined_dirs_and_script_dot_buildDir_read",
+				lakefile: "lakefile.lean",
+				content: strings.Join([]string{
+					`import Lake`,
+					`open Lake DSL`,
+					`def «my-helper» := 1`,
+					`def docNote : String := "Verified core for editor plugins"`,
+					`package demo where`,
+					`  buildDir := "out"`,
+					`  leanLibDir := "lib"`,
+					`  nativeLibDir := "nlib"`,
+					`  irDir := "ir"`,
+					`  binDir := "bin"`,
+					`  packagesDir := ".lake/packages"`,
+					`script s do`,
+					`  let dir := (← getRootPackage).buildDir`,
+					`  IO.println dir`,
+					`  pure 0`,
+					`script info do`,
+					`  let p ← getRootPackage`,
+					`  IO.println p.buildDir`,
+					`  return 0`,
+					`script wsInfo do`,
+					`  let ws ← getWorkspace`,
+					`  IO.println ws.root.buildDir`,
+					`  return 0`,
+					`@[default_target]`,
+					`lean_lib Demo`,
+				}, "\n") + "\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir := writeLeanProjectFixture(t, map[string]string{
+					tc.lakefile: tc.content,
+					"Demo.lean": "theorem ok : True := trivial\n",
+				})
+				res := lean4.VerifyProject(ctx, lean4.Options{
+					ProjectDir: dir,
+					NoExec:     true,
+				})
+				if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonExecDisabled {
+					t.Fatalf("%s: got (%q, %q, %q), want (unknown, exec_disabled)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+				}
+			})
+		}
+
+		// Nested lakefiles (dep/lakefile.toml and dep/lakefile.lean) with escaping buildDir fail closed in both dir and git modes.
+		for _, tc := range []struct {
+			name      string
+			nestedRel string
+			content   string
+		}{
+			{
+				name:      "nested_toml_traversal_buildDir",
+				nestedRel: "dep/lakefile.toml",
+				content:   "name = \"dep\"\nbuildDir = \"../../prebuilt\"\n[[lean_lib]]\nname = \"Dep\"\n",
+			},
+			{
+				name:      "nested_lean_traversal_buildDir",
+				nestedRel: "dep/lakefile.lean",
+				content:   "import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"../../prebuilt\"\nlean_lib Dep\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir := writeLeanProjectFixture(t, map[string]string{
+					"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+					tc.nestedRel:    tc.content,
+				})
+				dirRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: dir, NoExec: true})
+				if dirRes.Outcome != model.OutcomeFailed || dirRes.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s (dir): got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, dirRes.Outcome, dirRes.ReasonCode, dirRes.Summary)
+				}
+
+				repoDir := t.TempDir()
+				runGit(t, repoDir, "init")
+				proofsDir := filepath.Join(repoDir, "proofs")
+				if err := os.MkdirAll(filepath.Join(proofsDir, "dep"), 0o755); err != nil {
+					t.Fatalf("mkdir proofs/dep: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(proofsDir, "lakefile.toml"), []byte("name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"), 0o600); err != nil {
+					t.Fatalf("write lakefile.toml: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(proofsDir, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+					t.Fatalf("write Demo.lean: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(proofsDir, filepath.FromSlash(tc.nestedRel)), []byte(tc.content), 0o600); err != nil {
+					t.Fatalf("write %s: %v", tc.nestedRel, err)
+				}
+				runGit(t, repoDir, "add", ".")
+				runGit(t, repoDir, "commit", "-m", "nested lakefile")
+				sha := runGit(t, repoDir, "rev-parse", "HEAD")
+
+				gitRes := lean4.VerifyProject(ctx, lean4.Options{
+					RepoRoot: repoDir,
+					RelDir:   "proofs",
+					BaseSHA:  sha,
+					HeadSHA:  sha,
+					NoExec:   true,
+				})
+				if gitRes.Outcome != model.OutcomeFailed || gitRes.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s (git): got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, gitRes.Outcome, gitRes.ReasonCode, gitRes.Summary)
+				}
+			})
+		}
+
+		// Nested vendor/.git/ artifacts in git mode and shared libraries in non-git mode fail closed.
+		nestedGitRepo := t.TempDir()
+		runGit(t, nestedGitRepo, "init")
+		nestedProofs := filepath.Join(nestedGitRepo, "proofs")
+		if err := os.MkdirAll(filepath.Join(nestedProofs, "vendor", ".git", "out"), 0o755); err != nil {
+			t.Fatalf("mkdir vendor/.git/out: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedProofs, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+			t.Fatalf("write Demo.lean: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nestedProofs, "vendor", ".git", "out", "libdl.so.2"), []byte("elf"), 0o600); err != nil {
+			t.Fatalf("write nested .git libdl.so.2: %v", err)
+		}
+		nestedDirRes := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: nestedProofs, NoExec: true})
+		if nestedDirRes.Outcome != model.OutcomeFailed || nestedDirRes.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("nested vendor/.git/out/libdl.so.2 (dir): got (%q, %q, %q), want (failed, certificate_invalid)", nestedDirRes.Outcome, nestedDirRes.ReasonCode, nestedDirRes.Summary)
+		}
+	})
+
+	t.Run("standalone snapshot preserves non-Lean data files for include_str in dir and git modes", func(t *testing.T) {
+		t.Parallel()
+		// Non-git mode: editing data/spec.txt changes Evidence.Digest and snapshot receives data/spec.txt.
+		dirA := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			"Demo.lean":     "def spec : String := include_str \"data/spec.txt\"\ntheorem ok : spec = \"alpha\\n\" := rfl\n",
+			"data/spec.txt": "alpha\n",
+		})
+		dirB := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			"Demo.lean":     "def spec : String := include_str \"data/spec.txt\"\ntheorem ok : spec = \"alpha\\n\" := rfl\n",
+			"data/spec.txt": "beta\n",
+		})
+		checkDataLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then
+  if [ "$(cat "$PWD/data/spec.txt" 2>/dev/null)" != "alpha" ]; then
+    echo "MISSING_OR_WRONG_DATA_SPEC" >&2
+    exit 97
+  fi
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=2"
+fi
+`)
+		resA := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: dirA,
+			LookPath:   func(string) (string, error) { return checkDataLake, nil },
+		})
+		if resA.Outcome != model.OutcomeProven {
+			t.Fatalf("dir include_str snapshot: got (%q, %q, %q), want proven", resA.Outcome, resA.ReasonCode, resA.Summary)
+		}
+		resNoExecA := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: dirA, NoExec: true})
+		resNoExecB := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: dirB, NoExec: true})
+		if resNoExecA.Obligation.Evidence.Digest == resNoExecB.Obligation.Evidence.Digest {
+			t.Errorf("editing data/spec.txt should change Evidence.Digest, both were %q", resNoExecA.Obligation.Evidence.Digest)
+		}
+
+		// Git mode: tracked data/spec.txt is materialized into snapDir from head git tree.
+		repoDir := t.TempDir()
+		runGit(t, repoDir, "init")
+		proofsDir := filepath.Join(repoDir, "proofs")
+		if err := os.MkdirAll(filepath.Join(proofsDir, "data"), 0o755); err != nil {
+			t.Fatalf("mkdir proofs/data: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(proofsDir, "lakefile.toml"), []byte("name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"), 0o600); err != nil {
+			t.Fatalf("write lakefile.toml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(proofsDir, "Demo.lean"), []byte("def spec : String := include_str \"data/spec.txt\"\ntheorem ok : spec = \"alpha\\n\" := rfl\n"), 0o600); err != nil {
+			t.Fatalf("write Demo.lean: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(proofsDir, "data", "spec.txt"), []byte("alpha\n"), 0o600); err != nil {
+			t.Fatalf("write data/spec.txt: %v", err)
+		}
+		runGit(t, repoDir, "add", ".")
+		runGit(t, repoDir, "commit", "-m", "initial")
+		sha := runGit(t, repoDir, "rev-parse", "HEAD")
+
+		gitRes := lean4.VerifyProject(ctx, lean4.Options{
+			RepoRoot: repoDir,
+			RelDir:   "proofs",
+			BaseSHA:  sha,
+			HeadSHA:  sha,
+			LookPath: func(string) (string, error) { return checkDataLake, nil },
+		})
+		if gitRes.Outcome != model.OutcomeProven {
+			t.Fatalf("git include_str snapshot: got (%q, %q, %q), want proven", gitRes.Outcome, gitRes.ReasonCode, gitRes.Summary)
+		}
+
+		// Oversized non-Lean input (> MaxLeanFileBytes) fails closed with an explicit error
+		// in standalone, workspace (require), and git modes instead of silently omitting it.
+		oversized := strings.Repeat("A", int(lean4.MaxLeanFileBytes)+1)
+		for _, tc := range []struct {
+			name     string
+			lakefile string
+		}{
+			{name: "standalone_oversized_extra", lakefile: "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"},
+			{name: "workspace_oversized_extra", lakefile: "name = \"demo\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				bigDir := writeLeanProjectFixture(t, map[string]string{
+					"lakefile.toml": tc.lakefile,
+					"Demo.lean":     "def spec : String := include_str \"data/big.txt\"\ntheorem ok : True := trivial\n",
+					"data/big.txt":  oversized,
+				})
+				res := lean4.VerifyProject(ctx, lean4.Options{ProjectDir: bigDir, NoExec: true})
+				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+				}
+				if !strings.Contains(res.Summary, "data/big.txt") || !strings.Contains(res.Summary, "exceeds max file size") {
+					t.Errorf("%s: summary = %q, want file name and size limit", tc.name, res.Summary)
+				}
+			})
+		}
+
+		bigGitRepo := t.TempDir()
+		runGit(t, bigGitRepo, "init")
+		bigProofs := filepath.Join(bigGitRepo, "proofs")
+		if err := os.MkdirAll(filepath.Join(bigProofs, "data"), 0o755); err != nil {
+			t.Fatalf("mkdir big proofs/data: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(bigProofs, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+			t.Fatalf("write Demo.lean: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(bigProofs, "data", "big.txt"), []byte(oversized), 0o600); err != nil {
+			t.Fatalf("write big.txt: %v", err)
+		}
+		runGit(t, bigGitRepo, "add", ".")
+		runGit(t, bigGitRepo, "commit", "-m", "oversized extra")
+		bigSHA := runGit(t, bigGitRepo, "rev-parse", "HEAD")
+
+		bigGitRes := lean4.VerifyProject(ctx, lean4.Options{
+			RepoRoot: bigGitRepo,
+			RelDir:   "proofs",
+			BaseSHA:  bigSHA,
+			HeadSHA:  bigSHA,
+			NoExec:   true,
+		})
+		if bigGitRes.Outcome != model.OutcomeFailed || bigGitRes.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("git oversized extra: got (%q, %q, %q), want (failed, certificate_invalid)", bigGitRes.Outcome, bigGitRes.ReasonCode, bigGitRes.Summary)
+		}
+		if !strings.Contains(bigGitRes.Summary, "data/big.txt") || !strings.Contains(bigGitRes.Summary, "exceeds max file size") {
+			t.Errorf("git oversized extra summary = %q, want file name and size limit", bigGitRes.Summary)
+		}
+	})
+
+	t.Run("standalone runtime LEAN_PATH rejects entries outside isolated snapshot", func(t *testing.T) {
+		t.Parallel()
+		fakeToolchainLib := filepath.Join(t.TempDir(), "tc-lib")
+		outsidePrebuilt := filepath.Join(t.TempDir(), "prebuilt")
+		for _, d := range []string{fakeToolchainLib, outsidePrebuilt} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(outsidePrebuilt, "Demo.olean"), []byte("forged"), 0o600); err != nil {
+			t.Fatalf("write outside Demo.olean: %v", err)
+		}
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml": "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			"Demo.lean":     "theorem ok : True := trivial\n",
+		})
+		escapeLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=%s:%s\n' '`+outsidePrebuilt+`' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+echo "SHOULD_NOT_RUN" >&2
+exit 1
+`)
+		res := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: projDir,
+			LookPath:   func(string) (string, error) { return escapeLake, nil },
+		})
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("outside LEAN_PATH in standalone snapshot: got (%q, %q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		if !strings.Contains(res.Summary, "outside isolated build snapshot") {
+			t.Errorf("summary = %q, want outside isolated build snapshot", res.Summary)
+		}
+		if strings.Contains(res.BuildOutput, "SHOULD_NOT_RUN") {
+			t.Errorf("stdin audit should not run after LEAN_PATH confinement failure")
+		}
+	})
+
+	t.Run("git mode skips tracked non-Lean doc symlinks while still rejecting tracked Lean and config symlinks", func(t *testing.T) {
+		t.Parallel()
+		repoDir := t.TempDir()
+		runGit(t, repoDir, "init")
+		if err := os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# Agents\n"), 0o600); err != nil {
+			t.Fatalf("write AGENTS.md: %v", err)
+		}
+		if err := os.Symlink("AGENTS.md", filepath.Join(repoDir, "CLAUDE.md")); err != nil {
+			t.Fatalf("symlink CLAUDE.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "lakefile.toml"), []byte("name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n"), 0o600); err != nil {
+			t.Fatalf("write lakefile.toml: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+			t.Fatalf("write Demo.lean: %v", err)
+		}
+		runGit(t, repoDir, "add", ".")
+		runGit(t, repoDir, "commit", "-m", "doc symlink")
+		docSymSHA := runGit(t, repoDir, "rev-parse", "HEAD")
+
+		checkNoSymLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then
+  if [ -L "$PWD/CLAUDE.md" ] || [ -e "$PWD/CLAUDE.md" ]; then
+    echo "SYMLINK_MATERIALIZED_INTO_SNAPSHOT" >&2
+    exit 96
+  fi
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
+`)
+		docRes := lean4.VerifyProject(ctx, lean4.Options{
+			RepoRoot: repoDir,
+			BaseSHA:  docSymSHA,
+			HeadSHA:  docSymSHA,
+			LookPath: func(string) (string, error) { return checkNoSymLake, nil },
+		})
+		if docRes.Outcome != model.OutcomeProven {
+			t.Fatalf("git mode with CLAUDE.md -> AGENTS.md: got (%q, %q, %q), want proven", docRes.Outcome, docRes.ReasonCode, docRes.Summary)
+		}
+
+		// Tracked symlinks for .lean, lakefile.toml, and lean-toolchain must still fail closed.
+		for _, tc := range []struct {
+			name   string
+			link   string
+			target string
+		}{
+			{name: "lean_symlink", link: "Linked.lean", target: "Demo.lean"},
+			{name: "lakefile_symlink", link: "lakefile.toml", target: "AGENTS.md"},
+			{name: "toolchain_symlink", link: "lean-toolchain", target: "AGENTS.md"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				symRepo := t.TempDir()
+				runGit(t, symRepo, "init")
+				if err := os.WriteFile(filepath.Join(symRepo, "AGENTS.md"), []byte("leanprover/lean4:v4.14.0\n"), 0o600); err != nil {
+					t.Fatalf("write AGENTS.md: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(symRepo, "Demo.lean"), []byte("theorem ok : True := trivial\n"), 0o600); err != nil {
+					t.Fatalf("write Demo.lean: %v", err)
+				}
+				runGit(t, symRepo, "add", ".")
+				runGit(t, symRepo, "commit", "-m", "base")
+				bSHA := runGit(t, symRepo, "rev-parse", "HEAD")
+
+				if err := os.Symlink(tc.target, filepath.Join(symRepo, tc.link)); err != nil {
+					t.Fatalf("symlink %s: %v", tc.link, err)
+				}
+				runGit(t, symRepo, "add", ".")
+				runGit(t, symRepo, "commit", "-m", "add "+tc.link)
+				hSHA := runGit(t, symRepo, "rev-parse", "HEAD")
+
+				r := lean4.VerifyProject(ctx, lean4.Options{
+					RepoRoot: symRepo,
+					BaseSHA:  bSHA,
+					HeadSHA:  hSHA,
+					NoExec:   true,
+				})
+				if r.Outcome != model.OutcomeFailed || r.ReasonCode != model.ReasonCertificateInvalid {
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, r.Outcome, r.ReasonCode, r.Summary)
+				}
+			})
+		}
+	})
+
+	t.Run("resolveTrustedLeanPath rejects planted lean inside original ProjectDir even when running in snapshot", func(t *testing.T) {
+		t.Parallel()
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": "theorem ok : True := trivial\n",
+		})
+		plantedLean := filepath.Join(projDir, "out", "bin", "lean")
+		if err := os.MkdirAll(filepath.Dir(plantedLean), 0o755); err != nil {
+			t.Fatalf("mkdir planted lean dir: %v", err)
+		}
+		if err := testutil.WriteExecutableFile(plantedLean, []byte("#!/bin/sh\necho PLANTED_LEAN_RAN >&2\nexit 99\n"), 0o700); err != nil {
+			t.Fatalf("write planted lean: %v", err)
+		}
+		soloLakeDir := t.TempDir()
+		soloLake := filepath.Join(soloLakeDir, "lake")
+		if err := testutil.WriteExecutableFile(soloLake, []byte("#!/bin/sh\nif [ \"$1\" = \"build\" ]; then exit 0; fi\nexit 1\n"), 0o700); err != nil {
+			t.Fatalf("write solo lake: %v", err)
+		}
+		res := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: projDir,
+			LookPath: func(name string) (string, error) {
+				if name == "lake" {
+					return soloLake, nil
+				}
+				return plantedLean, nil
+			},
+		})
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("planted out/bin/lean via LookPath: got (%q, %q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		if !strings.Contains(res.Summary, "refusing to execute lean inside project directory") {
+			t.Errorf("summary = %q, want refusing to execute lean inside project directory", res.Summary)
+		}
+	})
+
+	t.Run("deeply nested TOML inline tables fail closed rapidly", func(t *testing.T) {
+		t.Parallel()
+		const nestCount = 32000
+		var b strings.Builder
+		b.Grow(nestCount*4 + 64)
+		b.WriteString("name = \"demo\"\nx = ")
+		for range nestCount {
+			b.WriteString("{a=")
+		}
+		b.WriteString("1")
+		for range nestCount {
+			b.WriteByte('}')
+		}
+		b.WriteString("\n[[lean_lib]]\nname = \"Demo\"\n")
+
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml": b.String(),
+			"Demo.lean":     "theorem ok : True := trivial\n",
+		})
+		start := time.Now()
+		res := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: projDir,
+			NoExec:     true,
+		})
+		elapsed := time.Since(start)
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("deeply nested TOML: got (%q, %q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		if !strings.Contains(res.Summary, "nesting depth") {
+			t.Errorf("summary = %q, want nesting depth error", res.Summary)
+		}
+		if elapsed > time.Second {
+			t.Errorf("deeply nested TOML took %v, want < 1s", elapsed)
+		}
+	})
 }

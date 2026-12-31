@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	maxCapturedCmdBytes = 4 * 1024 * 1024
-	cmdWaitDelay        = 5 * time.Second
-	maxErrorLineBytes   = 512
+	maxCapturedCmdBytes         = 4 * 1024 * 1024
+	cmdWaitDelay                = 5 * time.Second
+	maxErrorLineBytes           = 512
+	maxExtraSnapshotBytes int64 = 64 * 1024 * 1024
 )
 
 var newlineNormalizer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
@@ -33,6 +34,7 @@ var newlineNormalizer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 type loadedLeanFile struct {
 	relPath string
 	digest  string
+	raw     []byte
 	parsed  ParsedFile
 }
 
@@ -41,13 +43,26 @@ type loadedFileDigest struct {
 	digest  string
 }
 
+type loadedExtraFile struct {
+	relPath string
+	digest  string
+	raw     []byte
+}
+
 type loadedProject struct {
 	files                []loadedLeanFile
 	lakefiles            []loadedFileDigest
+	extraFiles           []loadedExtraFile
+	extraBytes           int64
 	hasLakefileLean      bool
 	rootLakeLeanBytes    []byte
 	hasLakefileTOML      bool
 	rootLakeTOMLStripped string
+	rootLakeTOMLBytes    []byte
+	hasToolchain         bool
+	toolchainRaw         []byte
+	hasLakeManifest      bool
+	lakeManifestBytes    []byte
 	lakeConfig           lakeProjectConfig
 	decls                []Declaration
 	sorries              []SorryMatch
@@ -262,22 +277,45 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		)
 	}
 
-	workDir := strings.TrimSpace(opts.ProjectDir)
-	if workDir == "" && gitMode {
+	origWorkDir := strings.TrimSpace(opts.ProjectDir)
+	if origWorkDir == "" && gitMode {
 		relDir, _ := normalizeOptionalRelDir(opts.RelDir)
-		workDir = filepath.Join(opts.RepoRoot, filepath.FromSlash(relDir))
+		origWorkDir = filepath.Join(opts.RepoRoot, filepath.FromSlash(relDir))
 	}
-	info, statErr := os.Stat(workDir)
+	info, statErr := os.Stat(origWorkDir)
 	if statErr != nil || !info.IsDir() {
-		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("lean project build directory %q is unavailable", workDir), nil, nil, nil, "", nil, "")
+		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("lean project build directory %q is unavailable", origWorkDir), nil, nil, nil, "", nil, "")
 	}
 
-	// Step F: Invoke `lake build <targets...>` with bounded timeout and explicit arg slice.
+	hasPkgs, pkgsErr := hasNonEmptyLakePackages(origWorkDir)
+	if pkgsErr != nil {
+		return failCert(pkgsErr.Error(), "", computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil))
+	}
+
+	execDir := origWorkDir
+	workspaceMode := headProj.lakeConfig.hasRequire || hasPkgs
+	if !workspaceMode {
+		snapDir, snapErr := materializeLeanSnapshot(headProj)
+		if snapErr != nil {
+			return finalize(model.OutcomeError, model.ReasonIncompleteInputs, fmt.Sprintf("materialize isolated lean snapshot: %v", snapErr), nil, nil, nil, "", nil, "")
+		}
+		defer func() { _ = os.RemoveAll(snapDir) }()
+		execDir = snapDir
+	} else if preErr := checkWorkDirPreBuildClean(origWorkDir); preErr != nil {
+		return failCert(preErr.Error(), "", computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil))
+	}
+
+	// Step F: Invoke `lake [-R] build <targets...>` with bounded timeout, explicit arg slice, and scrubbed env.
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	buildArgs := append([]string{"build"}, modAudit.buildTargets...)
-	buildOut, buildTruncated, buildSawSorry, buildErr := runBoundedCombined(runCtx, workDir, lakePath, buildArgs...)
+	buildArgs := make([]string, 0, len(modAudit.buildTargets)+2)
+	if workspaceMode {
+		buildArgs = append(buildArgs, "-R")
+	}
+	buildArgs = append(buildArgs, "build")
+	buildArgs = append(buildArgs, modAudit.buildTargets...)
+	buildOut, buildTruncated, buildSawSorry, buildErr := runBoundedCombined(runCtx, execDir, scrubbedLeanEnv("", ""), lakePath, buildArgs...)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return finalize(model.OutcomeError, model.ReasonIncompleteInputs, "lean4 verification canceled", nil, nil, nil, buildOut, nil, "")
 	}
@@ -301,10 +339,10 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	if buildTruncated {
 		return failCert(fmt.Sprintf("lake build output exceeded max capture size of %d bytes", maxCapturedCmdBytes), buildOut, "")
 	}
-	if shadowErr := checkLakeToolchainShadowing(workDir); shadowErr != nil {
+	if shadowErr := checkLakeToolchainShadowing(execDir); shadowErr != nil {
 		return failCert(shadowErr.Error(), buildOut, "")
 	}
-	trustedLeanPath, leanUnavailable, leanResolveErr := resolveTrustedLeanPath(workDir, lakePath, lookPath)
+	trustedLeanPath, leanUnavailable, leanResolveErr := resolveTrustedLeanPath(execDir, origWorkDir, lakePath, lookPath)
 	if leanUnavailable {
 		return finalize(
 			model.OutcomeUnknown, model.ReasonCheckerUnavailable,
@@ -319,7 +357,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	// Unified subprocess runner for scrubbed lake env probes and direct lean invocations.
 	runToolSubcmd := func(label, stdinData, timeoutTag string, env []string, checkStdoutErr, isAxiomAudit bool, exe string, args ...string) (stdout, combined string, early *Result) {
-		out, errOut, ioTruncated, sawSorry, cmdErr := runBoundedStdio(runCtx, workDir, stdinData, env, exe, args...)
+		out, errOut, ioTruncated, sawSorry, cmdErr := runBoundedStdio(runCtx, execDir, stdinData, env, exe, args...)
 		comb := joinNonEmpty(buildOut, out, errOut)
 		if errors.Is(ctx.Err(), context.Canceled) {
 			cancelLabel := label
@@ -374,11 +412,15 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		return out, comb, nil
 	}
 
-	envOut, _, envEarly := runToolSubcmd("lake env", "", "lean_env_timeout", scrubbedLeanEnv("", ""), false, false, lakePath, "env")
+	envArgs := []string{"env"}
+	if workspaceMode {
+		envArgs = []string{"-R", "env"}
+	}
+	envOut, _, envEarly := runToolSubcmd("lake env", "", "lean_env_timeout", scrubbedLeanEnv("", ""), false, false, lakePath, envArgs...)
 	if envEarly != nil {
 		return *envEarly
 	}
-	rawLeanPath, rawLeanSysroot, parseEnvErr := parseRawLakeEnvDump(workDir, envOut)
+	rawLeanPath, rawLeanSysroot, parseEnvErr := parseRawLakeEnvDump(execDir, origWorkDir, envOut)
 	if parseEnvErr != nil {
 		return failCert(parseEnvErr.Error(), buildOut, "")
 	}
@@ -386,7 +428,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	if libdirEarly != nil {
 		return *libdirEarly
 	}
-	if leanPathErr := checkLakeRuntimeLeanPath(workDir, rawLeanPath, libdirOut); leanPathErr != nil {
+	if leanPathErr := checkLakeRuntimeLeanPath(execDir, origWorkDir, rawLeanPath, libdirOut, !workspaceMode); leanPathErr != nil {
 		return failCert(leanPathErr.Error(), buildOut, "")
 	}
 	leanEnv := scrubbedLeanEnv(rawLeanPath, rawLeanSysroot)
@@ -635,17 +677,17 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			continue
 		}
 		localRel := strings.TrimPrefix(p, prefix)
-		skipGit := false
-		for _, seg := range strings.Split(localRel, "/") {
+		segs := strings.Split(localRel, "/")
+		for _, seg := range segs {
 			if seg == ".lake" {
 				return loadedProject{}, fmt.Errorf("tracked .lake artifact %q is forbidden in git-verified lean project", localRel)
 			}
-			if seg == ".git" {
-				skipGit = true
-			}
 		}
-		if skipGit {
+		if len(segs) > 0 && segs[0] == ".git" {
 			continue
+		}
+		if readToolchain && isForbiddenLeanBuildArtifact(path.Base(localRel)) {
+			return loadedProject{}, fmt.Errorf("tracked Lean build artifact %q is forbidden in git-verified lean project", localRel)
 		}
 		if readToolchain && p == toolchainPath {
 			data, isSym, _, readErr := tree.ReadEntry(p)
@@ -660,6 +702,20 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 				return loadedProject{}, fmt.Errorf("invalid %s: %w", p, tcErr)
 			}
 			proj.toolchain = tc
+			proj.hasToolchain = true
+			proj.toolchainRaw = data
+			continue
+		}
+		if readToolchain && path.Clean(localRel) == "lake-manifest.json" {
+			data, isSym, _, readErr := tree.ReadEntryBounded(p, MaxLeanFileBytes)
+			if readErr != nil {
+				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+			}
+			if isSym {
+				return loadedProject{}, fmt.Errorf("%s must not be a symlink", p)
+			}
+			proj.hasLakeManifest = true
+			proj.lakeManifestBytes = data
 			continue
 		}
 		if readToolchain && path.Base(localRel) == "lakefile.toml" {
@@ -670,22 +726,35 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			if isSym {
 				return loadedProject{}, fmt.Errorf("lakefile %q must not be a symlink", localRel)
 			}
-			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(localRel, data)
-			if lakeErr != nil {
+			if lakeErr := proj.recordLakefileTOML(localRel, data); lakeErr != nil {
 				return loadedProject{}, lakeErr
-			}
-			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
-				relPath: localRel,
-				digest:  receipt.SHA256Digest(data),
-			})
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(localRel) == "lakefile.toml" {
-				proj.hasLakefileTOML = true
-				proj.rootLakeTOMLStripped = strippedTOML
 			}
 			continue
 		}
 		if !strings.HasSuffix(localRel, ".lean") {
+			if !readToolchain {
+				continue
+			}
+			cleanRel, relErr := receipt.ValidateConfinedRelPath(localRel)
+			if relErr != nil {
+				return loadedProject{}, fmt.Errorf("invalid project file path %q: %w", localRel, relErr)
+			}
+			if len(proj.extraFiles) >= MaxLeanFiles {
+				return loadedProject{}, fmt.Errorf("project extra file %q exceeds max extra file count of %d", cleanRel, MaxLeanFiles)
+			}
+			data, isSym, _, readErr := tree.ReadEntryBounded(p, MaxLeanFileBytes)
+			if readErr != nil {
+				if errors.Is(readErr, gitutil.ErrTooLarge) {
+					return loadedProject{}, fmt.Errorf("project file %q exceeds max file size of %d bytes", cleanRel, MaxLeanFileBytes)
+				}
+				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+			}
+			if isSym {
+				continue
+			}
+			if extraErr := proj.recordExtraFile(cleanRel, data); extraErr != nil {
+				return loadedProject{}, extraErr
+			}
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -698,28 +767,8 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 		if isSym {
 			return loadedProject{}, fmt.Errorf("lean file %q must not be a symlink", localRel)
 		}
-		parsed, parseErr := ExtractDeclarations(localRel, data)
-		if parseErr != nil {
-			return loadedProject{}, parseErr
-		}
-		proj.files = append(proj.files, loadedLeanFile{
-			relPath: localRel,
-			digest:  receipt.SHA256Digest(data),
-			parsed:  parsed,
-		})
-		proj.decls = append(proj.decls, parsed.Declarations...)
-		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
-		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
-		if readToolchain && path.Base(localRel) == "lakefile.lean" {
-			lakeForbidden, lakeErr := scanLakefileLean(localRel, data)
-			if lakeErr != nil {
-				return loadedProject{}, lakeErr
-			}
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(localRel) == "lakefile.lean" {
-				proj.hasLakefileLean = true
-				proj.rootLakeLeanBytes = data
-			}
+		if leanErr := proj.recordLeanFile(localRel, data, readToolchain); leanErr != nil {
+			return loadedProject{}, leanErr
 		}
 	}
 
@@ -731,32 +780,144 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 	return proj, nil
 }
 
-func loadProjectFromDir(projectDir string) (loadedProject, error) {
+func (p *loadedProject) recordLakefileTOML(relPath string, data []byte) error {
+	lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(relPath, data)
+	if lakeErr != nil {
+		return lakeErr
+	}
+	p.lakefiles = append(p.lakefiles, loadedFileDigest{
+		relPath: relPath,
+		digest:  receipt.SHA256Digest(data),
+	})
+	p.forbiddenMeta = append(p.forbiddenMeta, lakeForbidden...)
+	if path.Clean(relPath) == "lakefile.toml" {
+		p.hasLakefileTOML = true
+		p.rootLakeTOMLStripped = strippedTOML
+		p.rootLakeTOMLBytes = data
+	} else if _, dirErr := parseLakefileTOMLConfigFromStripped(relPath, strippedTOML, true); dirErr != nil {
+		return dirErr
+	}
+	return nil
+}
+
+func (p *loadedProject) recordExtraFile(cleanRel string, data []byte) error {
+	if p.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
+		return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+	}
+	p.extraFiles = append(p.extraFiles, loadedExtraFile{
+		relPath: cleanRel,
+		digest:  receipt.SHA256Digest(data),
+		raw:     data,
+	})
+	p.extraBytes += int64(len(data))
+	return nil
+}
+
+func (p *loadedProject) recordLeanFile(relPath string, data []byte, headMode bool) error {
+	parsed, parseErr := ExtractDeclarations(relPath, data)
+	if parseErr != nil {
+		return parseErr
+	}
+	var rawBytes []byte
+	if headMode {
+		rawBytes = data
+	}
+	p.files = append(p.files, loadedLeanFile{
+		relPath: relPath,
+		digest:  receipt.SHA256Digest(data),
+		raw:     rawBytes,
+		parsed:  parsed,
+	})
+	p.decls = append(p.decls, parsed.Declarations...)
+	p.sorries = append(p.sorries, parsed.SorryMatches...)
+	p.forbiddenMeta = append(p.forbiddenMeta, parsed.ForbiddenConstructs...)
+	if headMode && path.Base(relPath) == "lakefile.lean" {
+		lakeForbidden, lakeErr := scanLakefileLean(relPath, data)
+		if lakeErr != nil {
+			return lakeErr
+		}
+		p.forbiddenMeta = append(p.forbiddenMeta, lakeForbidden...)
+		if path.Clean(relPath) == "lakefile.lean" {
+			p.hasLakefileLean = true
+			p.rootLakeLeanBytes = data
+		} else if _, dirErr := parseLakefileLeanConfig(relPath, data, true); dirErr != nil {
+			return dirErr
+		}
+	}
+	return nil
+}
+
+func openConfinedRoot(projectDir string) (*os.Root, error) {
 	if strings.ContainsRune(projectDir, 0) {
-		return loadedProject{}, errors.New("project directory contains NUL byte")
+		return nil, errors.New("project directory contains NUL byte")
 	}
 	cleanRoot := filepath.Clean(projectDir)
 	rootInfo, err := os.Lstat(cleanRoot)
 	if err != nil {
-		return loadedProject{}, fmt.Errorf("stat project directory %q: %w", projectDir, err)
+		return nil, fmt.Errorf("stat project directory %q: %w", projectDir, err)
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		return loadedProject{}, fmt.Errorf("project directory %q must be a real directory", projectDir)
+		return nil, fmt.Errorf("project directory %q must be a real directory", projectDir)
 	}
 
 	root, err := os.OpenRoot(cleanRoot)
 	if err != nil {
-		return loadedProject{}, fmt.Errorf("open project root %q: %w", projectDir, err)
+		return nil, fmt.Errorf("open project root %q: %w", projectDir, err)
 	}
-	defer func() { _ = root.Close() }()
-
 	openedInfo, err := root.Stat(".")
 	if err != nil {
-		return loadedProject{}, fmt.Errorf("stat opened project root %q: %w", projectDir, err)
+		_ = root.Close()
+		return nil, fmt.Errorf("stat opened project root %q: %w", projectDir, err)
 	}
 	if !openedInfo.IsDir() || !os.SameFile(rootInfo, openedInfo) {
-		return loadedProject{}, fmt.Errorf("project directory %q changed during open", projectDir)
+		_ = root.Close()
+		return nil, fmt.Errorf("project directory %q changed during open", projectDir)
 	}
+	return root, nil
+}
+
+func openConfinedSubdir(parent *os.Root, name, rel string, expectedInfo os.FileInfo) (*os.Root, error) {
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, fmt.Errorf("open subdirectory %q: %w", rel, err)
+	}
+	subInfo, err := sub.Stat(".")
+	if err != nil {
+		_ = sub.Close()
+		return nil, fmt.Errorf("stat opened subdirectory %q: %w", rel, err)
+	}
+	if !subInfo.IsDir() || !os.SameFile(expectedInfo, subInfo) {
+		_ = sub.Close()
+		return nil, fmt.Errorf("subdirectory %q changed during open", rel)
+	}
+	return sub, nil
+}
+
+func readSortedRootDir(cur *os.Root, relPrefix string) ([]os.DirEntry, error) {
+	dirFile, err := cur.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("open directory %q: %w", relPrefix, err)
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	closeErr := dirFile.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read directory %q: %w", relPrefix, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close directory %q: %w", relPrefix, closeErr)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	return entries, nil
+}
+
+func loadProjectFromDir(projectDir string) (loadedProject, error) {
+	root, err := openConfinedRoot(projectDir)
+	if err != nil {
+		return loadedProject{}, err
+	}
+	defer func() { _ = root.Close() }()
 
 	var proj loadedProject
 	// Optional lean-toolchain at root (reject symlinks and oversize files).
@@ -773,8 +934,25 @@ func loadProjectFromDir(projectDir string) (loadedProject, error) {
 			return loadedProject{}, fmt.Errorf("invalid lean-toolchain: %w", tcErr)
 		}
 		proj.toolchain = tc
+		proj.hasToolchain = true
+		proj.toolchainRaw = data
 	} else if !errors.Is(tcStatErr, os.ErrNotExist) {
 		return loadedProject{}, fmt.Errorf("stat lean-toolchain: %w", tcStatErr)
+	}
+
+	// Optional lake-manifest.json at root (regular, non-symlink, <= MaxLeanFileBytes).
+	if mfInfo, mfStatErr := root.Lstat("lake-manifest.json"); mfStatErr == nil {
+		if mfInfo.Mode()&os.ModeSymlink != 0 || !mfInfo.Mode().IsRegular() {
+			return loadedProject{}, errors.New("lake-manifest.json must be a regular file (symlinks rejected)")
+		}
+		data, readErr := readRegularFileFromRoot(root, "lake-manifest.json", mfInfo, MaxLeanFileBytes)
+		if readErr != nil {
+			return loadedProject{}, fmt.Errorf("read lake-manifest.json: %w", readErr)
+		}
+		proj.hasLakeManifest = true
+		proj.lakeManifestBytes = data
+	} else if !errors.Is(mfStatErr, os.ErrNotExist) {
+		return loadedProject{}, fmt.Errorf("stat lake-manifest.json: %w", mfStatErr)
 	}
 
 	if walkErr := walkConfinedLeanRoot(root, "", &proj); walkErr != nil {
@@ -787,26 +965,14 @@ func loadProjectFromDir(projectDir string) (loadedProject, error) {
 }
 
 func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) error {
-	dirFile, err := cur.Open(".")
+	entries, err := readSortedRootDir(cur, relPrefix)
 	if err != nil {
-		return fmt.Errorf("open directory %q: %w", relPrefix, err)
+		return err
 	}
-	entries, readDirErr := dirFile.ReadDir(-1)
-	closeErr := dirFile.Close()
-	if readDirErr != nil {
-		return fmt.Errorf("read directory %q: %w", relPrefix, readDirErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close directory %q: %w", relPrefix, closeErr)
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == ".lake" || name == ".git" {
+		if relPrefix == "" && name == ".git" {
 			continue
 		}
 		rel := name
@@ -821,11 +987,34 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("symlink %q is rejected inside confined lean project root", rel)
 		}
-		if info.IsDir() {
-			if subErr := walkSubdir(cur, name, rel, info, proj); subErr != nil {
-				return subErr
+		if name == ".lake" {
+			if info.IsDir() {
+				sub, subErr := openConfinedSubdir(cur, name, rel, info)
+				if subErr != nil {
+					return subErr
+				}
+				scanErr := walkConfinedArtifacts(sub, rel, false, false)
+				_ = sub.Close()
+				if scanErr != nil {
+					return scanErr
+				}
 			}
 			continue
+		}
+		if info.IsDir() {
+			sub, subErr := openConfinedSubdir(cur, name, rel, info)
+			if subErr != nil {
+				return subErr
+			}
+			walkErr := walkConfinedLeanRoot(sub, rel, proj)
+			_ = sub.Close()
+			if walkErr != nil {
+				return walkErr
+			}
+			continue
+		}
+		if isSharedLibraryFile(name) {
+			return fmt.Errorf("shared library %q is forbidden inside lean project", rel)
 		}
 		if !info.Mode().IsRegular() {
 			continue
@@ -835,22 +1024,35 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			if readErr != nil {
 				return fmt.Errorf("read %q: %w", rel, readErr)
 			}
-			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(rel, data)
-			if lakeErr != nil {
+			if lakeErr := proj.recordLakefileTOML(rel, data); lakeErr != nil {
 				return lakeErr
-			}
-			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
-				relPath: rel,
-				digest:  receipt.SHA256Digest(data),
-			})
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(rel) == "lakefile.toml" {
-				proj.hasLakefileTOML = true
-				proj.rootLakeTOMLStripped = strippedTOML
 			}
 			continue
 		}
 		if !strings.HasSuffix(name, ".lean") {
+			if rel == "lean-toolchain" || rel == "lake-manifest.json" || isForbiddenLeanBuildArtifact(name) {
+				continue
+			}
+			cleanRel, relErr := receipt.ValidateConfinedRelPath(rel)
+			if relErr != nil {
+				return fmt.Errorf("invalid project file path %q: %w", rel, relErr)
+			}
+			if len(proj.extraFiles) >= MaxLeanFiles {
+				return fmt.Errorf("project extra file %q exceeds max extra file count of %d", cleanRel, MaxLeanFiles)
+			}
+			if info.Size() > MaxLeanFileBytes {
+				return fmt.Errorf("project file %q exceeds max file size of %d bytes", cleanRel, MaxLeanFileBytes)
+			}
+			if proj.extraBytes+info.Size() > maxExtraSnapshotBytes {
+				return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			}
+			data, readErr := readRegularFileFromRoot(cur, name, info, MaxLeanFileBytes)
+			if readErr != nil {
+				return fmt.Errorf("read %q: %w", cleanRel, readErr)
+			}
+			if extraErr := proj.recordExtraFile(cleanRel, data); extraErr != nil {
+				return extraErr
+			}
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -860,48 +1062,62 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 		if readErr != nil {
 			return fmt.Errorf("read %q: %w", rel, readErr)
 		}
-		parsed, parseErr := ExtractDeclarations(rel, data)
-		if parseErr != nil {
-			return parseErr
-		}
-		proj.files = append(proj.files, loadedLeanFile{
-			relPath: rel,
-			digest:  receipt.SHA256Digest(data),
-			parsed:  parsed,
-		})
-		proj.decls = append(proj.decls, parsed.Declarations...)
-		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
-		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
-		if name == "lakefile.lean" {
-			lakeForbidden, lakeErr := scanLakefileLean(rel, data)
-			if lakeErr != nil {
-				return lakeErr
-			}
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(rel) == "lakefile.lean" {
-				proj.hasLakefileLean = true
-				proj.rootLakeLeanBytes = data
-			}
+		if leanErr := proj.recordLeanFile(rel, data, true); leanErr != nil {
+			return leanErr
 		}
 	}
 	return nil
 }
 
-func walkSubdir(parent *os.Root, name, rel string, expectedInfo os.FileInfo, proj *loadedProject) error {
-	sub, err := parent.OpenRoot(name)
+func materializeLeanSnapshot(proj loadedProject) (string, error) {
+	snapDir, err := os.MkdirTemp("", "latis-lean-snap-*")
 	if err != nil {
-		return fmt.Errorf("open subdirectory %q: %w", rel, err)
+		return "", err
 	}
-	defer func() { _ = sub.Close() }()
-
-	subInfo, err := sub.Stat(".")
-	if err != nil {
-		return fmt.Errorf("stat opened subdirectory %q: %w", rel, err)
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.RemoveAll(snapDir)
+		}
+	}()
+	writeOne := func(rel string, data []byte) error {
+		clean, vErr := receipt.ValidateConfinedRelPath(rel)
+		if vErr != nil {
+			return fmt.Errorf("invalid snapshot path %q: %w", rel, vErr)
+		}
+		dest := filepath.Join(snapDir, filepath.FromSlash(clean))
+		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o700); mkErr != nil {
+			return mkErr
+		}
+		return os.WriteFile(dest, data, 0o600)
 	}
-	if !subInfo.IsDir() || !os.SameFile(expectedInfo, subInfo) {
-		return fmt.Errorf("subdirectory %q changed during open", rel)
+	for _, f := range proj.files {
+		if err := writeOne(f.relPath, f.raw); err != nil {
+			return "", err
+		}
 	}
-	return walkConfinedLeanRoot(sub, rel, proj)
+	for _, ef := range proj.extraFiles {
+		if err := writeOne(ef.relPath, ef.raw); err != nil {
+			return "", err
+		}
+	}
+	if proj.hasToolchain {
+		if err := writeOne("lean-toolchain", proj.toolchainRaw); err != nil {
+			return "", err
+		}
+	}
+	if proj.hasLakefileTOML {
+		if err := writeOne("lakefile.toml", proj.rootLakeTOMLBytes); err != nil {
+			return "", err
+		}
+	}
+	if proj.hasLakeManifest {
+		if err := writeOne("lake-manifest.json", proj.lakeManifestBytes); err != nil {
+			return "", err
+		}
+	}
+	ok = true
+	return snapDir, nil
 }
 
 func readRegularFileFromRoot(root *os.Root, name string, expectedInfo os.FileInfo, maxBytes int64) ([]byte, error) {
@@ -1072,8 +1288,11 @@ func newLakeCmd(ctx context.Context, workDir, exe string, args ...string) *exec.
 
 // runBoundedCombined joins stdout and stderr on separate lines, so unterminated
 // stdout cannot hide a line-anchored diagnostic on stderr.
-func runBoundedCombined(ctx context.Context, workDir, exe string, args ...string) (outStr string, truncated, sawSorry bool, err error) {
+func runBoundedCombined(ctx context.Context, workDir string, env []string, exe string, args ...string) (outStr string, truncated, sawSorry bool, err error) {
 	cmd := newLakeCmd(ctx, workDir, exe, args...)
+	if env != nil {
+		cmd.Env = env
+	}
 	budget := &captureBudget{remaining: maxCapturedCmdBytes}
 	outBuf, errBuf := &boundedBuffer{budget: budget}, &boundedBuffer{budget: budget}
 	runErr := supervisedRunner{}.run(ctx, cmd, outBuf, errBuf)
@@ -1134,8 +1353,8 @@ func computeEvidenceDigest(
 		Path   string `json:"path"`
 		Digest string `json:"digest"`
 	}
-	files := make([]fileDigest, 0, len(proj.files)+len(proj.lakefiles))
-	seen := make(map[string]bool, len(proj.files)+len(proj.lakefiles))
+	files := make([]fileDigest, 0, len(proj.files)+len(proj.lakefiles)+len(proj.extraFiles))
+	seen := make(map[string]bool, len(proj.files)+len(proj.lakefiles)+len(proj.extraFiles))
 	for _, f := range proj.files {
 		if seen[f.relPath] {
 			continue
@@ -1149,6 +1368,13 @@ func computeEvidenceDigest(
 		}
 		seen[lf.relPath] = true
 		files = append(files, fileDigest{Path: lf.relPath, Digest: lf.digest})
+	}
+	for _, ef := range proj.extraFiles {
+		if seen[ef.relPath] {
+			continue
+		}
+		seen[ef.relPath] = true
+		files = append(files, fileDigest{Path: ef.relPath, Digest: ef.digest})
 	}
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].Path < files[j].Path
