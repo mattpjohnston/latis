@@ -438,7 +438,7 @@ func runProofChecksAtCommit(
 	}
 
 	if cfg.LeanDir != "" {
-		checks = append(checks, checkLean4GateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec))
+		checks = append(checks, checkLean4GateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, cfg, vopts.latisVersion, vopts.noExec, vopts.approveModelChanges, vopts.lookPath))
 	}
 
 	if cfg.QuintDir != "" {
@@ -720,6 +720,8 @@ func checkLean4GateAtCommit(
 	cfg *receipt.ProofConfig,
 	latisVersion string,
 	noExec bool,
+	approveModelChanges bool,
+	lookPath func(string) (string, error),
 ) CheckResult {
 	leanRelDir := cfg.LeanDir
 	if leanRelDir == "." {
@@ -738,8 +740,29 @@ func checkLean4GateAtCommit(
 		ApprovedAxioms: slices.Clone(cfg.LeanApprovedAxioms),
 		NoExec:         noExec,
 		LatisVersion:   latisVersion,
+		LookPath:       lookPath,
 	})
 	ob := res.Obligation
+	var modelChangesRaw []byte
+	if len(res.ModelChanges) > 0 {
+		if raw, err := receipt.CanonicalJSON(res.ModelChanges); err == nil {
+			modelChangesRaw = raw
+		}
+		if !approveModelChanges && (res.Outcome == model.OutcomeProven || res.Outcome == model.OutcomeUnknown) {
+			ob.Coverage.CompleteForScope = false
+			ob.Coverage.Unsupported = sortedUniqueStrings(append(slices.Clone(ob.Coverage.Unsupported), receipt.ModelChangedAssumption))
+			countLabel := model.FormatCount(len(res.ModelChanges), "model change", "model changes")
+			if res.Outcome == model.OutcomeProven {
+				res.Outcome = model.OutcomeUnknown
+				res.ReasonCode = model.ReasonIncompleteInputs
+				res.Summary = "lean4 model changed since base (" + countLabel + "); head model verified, but owner review and explicit --approve-model-changes are required"
+				ob.Outcome = model.OutcomeUnknown
+				ob.ReasonCode = model.ReasonIncompleteInputs
+			} else {
+				res.Summary += " (" + countLabel + " since base require owner review)"
+			}
+		}
+	}
 	chk := CheckResult{
 		Name:           "lean4-gate",
 		Passed:         res.Outcome == model.OutcomeProven,
@@ -748,6 +771,7 @@ func checkLean4GateAtCommit(
 		EvidenceMethod: model.MethodWorkingDirCommand,
 		Counterexample: res.Counterexample,
 		obligation:     &ob,
+		modelChanges:   modelChangesRaw,
 	}
 	if res.Outcome == model.OutcomeDisproven && res.ReasonCode == model.ReasonSpecWeakened {
 		chk.FailureCode = model.FailureSpecDrift

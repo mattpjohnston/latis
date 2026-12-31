@@ -212,6 +212,9 @@ func obligationMatchesBuiltinBinding(ob ObligationEntry, r *Receipt, approveMode
 			ob.ObligationDigest != "" &&
 			ob.Evidence.Digest != ""
 	case ob.ID == "lean4.lake_build" || ob.ID == "lean4.theorem_signature.anti_drift":
+		if !approveModelChanges && (HasModelChanges(r) || slices.Contains(ob.Assumptions, ModelChangedAssumption)) {
+			return false
+		}
 		return ob.Engine.Name == "lean4" &&
 			ob.Scope == "lean4-project/v1"
 	case ob.ID == "quint.spec.verify" || ob.ID == "quint.spec.anti_drift":
@@ -660,6 +663,7 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 			outcome := ob.Outcome
 			if unapprovedModelChanges && outcome.IsSatisfied() && (slices.Contains(ob.Assumptions, ModelChangedAssumption) ||
 				strings.HasPrefix(ob.ID, "quint.") ||
+				strings.HasPrefix(ob.ID, "lean4.") ||
 				(!obligationSatisfied(ob, in.Receipt, false) && obligationSatisfied(ob, in.Receipt, true))) {
 				outcome = model.OutcomeUnknown
 			}

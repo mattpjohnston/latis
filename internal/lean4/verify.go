@@ -94,6 +94,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	var modAudit moduleAuditResult
 	var declsAudited, verifiedTheorems int
 	var witnessesVerified []string
+	var modelChanges []ModelChange
 
 	finalize := func(
 		outcome model.CheckOutcome,
@@ -107,6 +108,11 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		evidenceDigest string,
 	) Result {
 		assumptions := buildAssumptions(approvedAxioms, headProj.toolchain, opts.RootModules, opts.RequireWitnesses)
+		if len(modelChanges) > 0 {
+			assumptions = append(assumptions, receipt.ModelChangedAssumption)
+			sort.Strings(assumptions)
+			assumptions = slices.Compact(assumptions)
+		}
 		ob := receipt.ObligationEntry{
 			ID:              obligationID,
 			ProvenanceClass: model.ProvenanceIndependentlyVerified,
@@ -148,6 +154,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			WitnessesVerified:   slices.Clone(witnessesVerified),
 			DriftViolations:     drift,
 			AxiomViolations:     axiomViolations,
+			ModelChanges:        modelChanges,
 			Counterexample:      ce,
 			BuildOutput:         model.TruncateUTF8(buildOut, MaxBuildOutputBytes, "\n... (output truncated)"),
 			ElapsedMS:           float64(time.Since(start).Microseconds()) / 1000.0,
@@ -208,6 +215,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil),
 			)
 		}
+		modelChanges = detectModelChanges(&baseProj, &headProj)
 	}
 
 	modAudit = checkModuleImportCompleteness(headProj, opts.RootModules)
@@ -585,11 +593,16 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 
 	// Step H: All checks passed.
+	summary := fmt.Sprintf("lake build and #print axioms verified %s across %s",
+		model.FormatCount(verifiedTheorems, "theorem", "theorems"),
+		model.FormatCount(len(headProj.files), "file", "files"))
+	if len(modelChanges) > 0 {
+		summary += fmt.Sprintf(" (WARNING: %s since base; owner review required)",
+			model.FormatCount(len(modelChanges), "model change", "model changes"))
+	}
 	return finalize(
 		model.OutcomeProven, model.ReasonNone,
-		fmt.Sprintf("lake build and #print axioms verified %s across %s",
-			model.FormatCount(verifiedTheorems, "theorem", "theorems"),
-			model.FormatCount(len(headProj.files), "file", "files")),
+		summary,
 		nil, nil, nil, buildOut, nil,
 		computeEvidenceDigest(headProj, approvedAxioms, evidenceAxioms, modAudit, witnessesVerified),
 	)

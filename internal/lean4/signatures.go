@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 type tokenKind int
@@ -48,56 +50,72 @@ var leanModifiers = map[string]bool{
 }
 
 var leanCommandStarters = map[string]bool{
-	"axiom":                 true,
-	"theorem":               true,
-	"lemma":                 true,
-	"def":                   true,
-	"abbrev":                true,
-	"opaque":                true,
-	"constant":              true,
-	"inductive":             true,
-	"coinductive":           true,
-	"structure":             true,
-	"class":                 true,
-	"instance":              true,
-	"example":               true,
-	"mutual":                true,
-	"namespace":             true,
-	"section":               true,
-	"end":                   true,
-	"open":                  true,
-	"export":                true,
-	"import":                true,
-	"prelude":               true,
-	"universe":              true,
-	"universes":             true,
-	"variable":              true,
-	"variables":             true,
-	"set_option":            true,
-	"attribute":             true,
-	"deriving":              true,
-	"initialize":            true,
-	"builtin_initialize":    true,
-	"syntax":                true,
-	"macro":                 true,
-	"macro_rules":           true,
-	"elab":                  true,
-	"elab_rules":            true,
-	"notation":              true,
-	"infix":                 true,
-	"infixl":                true,
-	"infixr":                true,
-	"prefix":                true,
-	"postfix":               true,
-	"declare_syntax_cat":    true,
-	"simproc":               true,
-	"simproc_decl":          true,
-	"builtin_simproc":       true,
-	"builtin_simproc_decl":  true,
-	"dsimproc":              true,
-	"dsimproc_decl":         true,
-	"builtin_dsimproc":      true,
-	"builtin_dsimproc_decl": true,
+	"axiom":                    true,
+	"theorem":                  true,
+	"lemma":                    true,
+	"def":                      true,
+	"abbrev":                   true,
+	"irreducible_def":          true,
+	"opaque":                   true,
+	"inductive":                true,
+	"coinductive":              true,
+	"structure":                true,
+	"class":                    true,
+	"instance":                 true,
+	"example":                  true,
+	"mutual":                   true,
+	"namespace":                true,
+	"section":                  true,
+	"end":                      true,
+	"open":                     true,
+	"export":                   true,
+	"import":                   true,
+	"prelude":                  true,
+	"universe":                 true,
+	"universes":                true,
+	"variable":                 true,
+	"variables":                true,
+	"include":                  true,
+	"omit":                     true,
+	"set_option":               true,
+	"register_option":          true,
+	"register_builtin_option":  true,
+	"register_simp_attr":       true,
+	"register_label_attr":      true,
+	"declare_config_elab":      true,
+	"declare_simp_like_tactic": true,
+	"gen_injective_theorems":   true,
+	"attribute":                true,
+	"deriving":                 true,
+	"unseal":                   true,
+	"seal":                     true,
+	"unif_hint":                true,
+	"binder_predicate":         true,
+	"alias":                    true,
+	"notation3":                true,
+	"run_cmd":                  true,
+	"initialize":               true,
+	"builtin_initialize":       true,
+	"syntax":                   true,
+	"macro":                    true,
+	"macro_rules":              true,
+	"elab":                     true,
+	"elab_rules":               true,
+	"notation":                 true,
+	"infix":                    true,
+	"infixl":                   true,
+	"infixr":                   true,
+	"prefix":                   true,
+	"postfix":                  true,
+	"declare_syntax_cat":       true,
+	"simproc":                  true,
+	"simproc_decl":             true,
+	"builtin_simproc":          true,
+	"builtin_simproc_decl":     true,
+	"dsimproc":                 true,
+	"dsimproc_decl":            true,
+	"builtin_dsimproc":         true,
+	"builtin_dsimproc_decl":    true,
 }
 
 var forbiddenTopLevelMetaCommands = map[string]bool{
@@ -225,12 +243,16 @@ func ExtractDeclarations(relPath string, src []byte) (ParsedFile, error) {
 	}
 	forbiddenMeta = append(forbiddenMeta, scanForbiddenTokens(relPath, tokens, lines)...)
 
-	decls, imports, topLevelForbidden, declErr := parseDeclarations(relPath, tokens, lines)
+	decls, imports, topLevelForbidden, modelInfo, declErr := parseDeclarations(relPath, tokens, lines)
 	if declErr != nil {
 		return parsed, fmt.Errorf("parse lean declarations in %q: %w", relPath, declErr)
 	}
 	parsed.Imports = imports
 	parsed.Declarations = decls
+	parsed.modelDecls = modelInfo.modelDecls
+	parsed.importSpecs = modelInfo.importSpecs
+	parsed.nonProofSeq = modelInfo.nonProofSeq
+	parsed.theoremContexts = modelInfo.theoremContexts
 	forbiddenMeta = append(forbiddenMeta, topLevelForbidden...)
 	parsed.ForbiddenConstructs = forbiddenMeta
 	return parsed, nil
@@ -920,7 +942,7 @@ func isHeaderImportModifier(tokens []lexToken, idx int) bool {
 		if t.kind != tokIdent || t.isGuillemet {
 			return false
 		}
-		if t.text == "public" || t.text == "meta" {
+		if t.text == "public" || t.text == "meta" || t.text == "all" {
 			continue
 		}
 		return t.text == "import"
@@ -928,16 +950,462 @@ func isHeaderImportModifier(tokens []lexToken, idx int) bool {
 	return false
 }
 
-func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, error) {
+func isAdjacentDotPreceded(tokens []lexToken, idx int) bool {
+	return idx > 0 && tokens[idx-1].kind == tokPunct && tokens[idx-1].text == "." && tokens[idx-1].end == tokens[idx].start
+}
+
+// startsTopLevelCommand reports whether tokens[idx] begins a top-level Lean 4
+// command (possibly preceded by attributes `@[...]` and/or declaration modifiers
+// such as `private`, `protected`, `noncomputable`, `partial`, `unsafe`, `local`,
+// `scoped`), distinguishing them from modifiers/attributes on structure fields
+// (e.g. `private y : Nat`), `open scoped Classical`, or dot projections (`.end`).
+// memo, when non-nil (length len(tokens)), caches dot-independent suffix results
+// (1 = starts command, -1 = does not) across modifier/attribute runs so long
+// runs stay O(n).
+func startsTopLevelCommand(tokens []lexToken, idx int, memo []int8) bool {
+	if idx < 0 || idx >= len(tokens) {
+		return false
+	}
+	if isAdjacentDotPreceded(tokens, idx) {
+		return false
+	}
+	if memo != nil && memo[idx] != 0 {
+		return memo[idx] == 1
+	}
+	tok := tokens[idx]
+	if tok.kind == tokPunct && tok.text == "#" {
+		return isTopLevelCommandStart(tokens, idx)
+	}
+	if tok.kind == tokIdent && !tok.isGuillemet && leanCommandStarters[tok.text] {
+		return true
+	}
+	j := idx
+	sawPrefix := false
+	var visited []int
+	mark := func(res bool) bool {
+		if memo != nil {
+			val := int8(-1)
+			if res {
+				val = 1
+			}
+			for _, v := range visited {
+				memo[v] = val
+			}
+		}
+		return res
+	}
+	for j < len(tokens) {
+		if memo != nil && !isAdjacentDotPreceded(tokens, j) && memo[j] != 0 {
+			return mark(memo[j] == 1)
+		}
+		t := tokens[j]
+		if t.kind == tokPunct && t.text == "@" && j+1 < len(tokens) && tokens[j+1].kind == tokPunct && tokens[j+1].text == "[" {
+			nextIdx, _, err := scanBalancedAttribute(tokens, j+1)
+			if err != nil {
+				return mark(true)
+			}
+			if memo != nil && !isAdjacentDotPreceded(tokens, j) {
+				visited = append(visited, j)
+			}
+			sawPrefix = true
+			j = nextIdx
+			continue
+		}
+		if t.kind == tokIdent && !t.isGuillemet && leanModifiers[t.text] {
+			if memo != nil && !isAdjacentDotPreceded(tokens, j) {
+				visited = append(visited, j)
+			}
+			sawPrefix = true
+			j++
+			continue
+		}
+		break
+	}
+	if !sawPrefix || j >= len(tokens) {
+		return mark(false)
+	}
+	return mark(tokens[j].kind == tokIdent && !tokens[j].isGuillemet && leanCommandStarters[tokens[j].text])
+}
+
+func isModelDeclNameToken(tok lexToken) bool {
+	if tok.kind != tokIdent {
+		return false
+	}
+	if tok.isGuillemet {
+		return true
+	}
+	return !leanCommandStarters[tok.text] && !leanModifiers[tok.text] && tok.text != "where"
+}
+
+func extractInstanceName(tokens []lexToken, kwIdx int) (string, bool) {
+	j := kwIdx + 1
+	// Skip optional `(priority := ...)` or `(attr := ...)` parenthesized options.
+	for j+2 < len(tokens) &&
+		tokens[j].kind == tokPunct && tokens[j].text == "(" &&
+		tokens[j+1].kind == tokIdent && !tokens[j+1].isGuillemet &&
+		(tokens[j+1].text == "priority" || tokens[j+1].text == "attr") &&
+		tokens[j+2].kind == tokPunct && tokens[j+2].text == ":=" {
+		d := 0
+		for j < len(tokens) {
+			if isOpenDelim(tokens[j]) {
+				d++
+			} else if isCloseDelim(tokens[j]) {
+				d--
+				if d == 0 {
+					j++
+					break
+				}
+			}
+			j++
+		}
+	}
+	if j < len(tokens) && isModelDeclNameToken(tokens[j]) {
+		return tokens[j].text, true
+	}
+	return "", false
+}
+
+func qualifyScopePrefix(scopes []scopeFrame) string {
+	var parts []string
+	for _, sc := range scopes {
+		if (sc.kind == "namespace" || sc.kind == "section") && len(sc.segments) > 0 {
+			parts = append(parts, sc.segments...)
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+func nextAnonModelKey(scopes []scopeFrame, kind string, ordinals map[string]int) string {
+	prefix := qualifyScopePrefix(scopes)
+	ordKey := prefix + "\x00" + kind
+	ordinals[ordKey]++
+	label := kind + "#" + strconv.Itoa(ordinals[ordKey])
+	if prefix == "" {
+		return label
+	}
+	return prefix + "." + label
+}
+
+var theoremElabAttributes = map[string]bool{
+	"instance":         true,
+	"default_instance": true,
+	"coe":              true,
+	"reducible":        true,
+	"semireducible":    true,
+	"irreducible":      true,
+	"match_pattern":    true,
+	"class":            true,
+}
+
+func hasTheoremElabAttribute(pending []lexToken) bool {
+	inAttr := false
+	depth := 0
+	for i := 0; i < len(pending); i++ {
+		tok := pending[i]
+		if !inAttr {
+			if tok.kind == tokPunct && tok.text == "@" && i+1 < len(pending) && pending[i+1].kind == tokPunct && pending[i+1].text == "[" {
+				inAttr = true
+				depth = 0
+				continue
+			}
+			continue
+		}
+		switch {
+		case isOpenDelim(tok):
+			depth++
+		case isCloseDelim(tok):
+			depth--
+			if depth <= 0 {
+				inAttr = false
+			}
+		case depth == 1 && tok.kind == tokIdent:
+			segs := splitCleanLeanSegments(tok.text)
+			if len(segs) > 0 && theoremElabAttributes[segs[len(segs)-1]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var scopedInPrefixKinds = map[string]bool{
+	"open":       true,
+	"export":     true,
+	"variable":   true,
+	"variables":  true,
+	"universe":   true,
+	"universes":  true,
+	"include":    true,
+	"omit":       true,
+	"set_option": true,
+	"attribute":  true,
+	"unseal":     true,
+	"seal":       true,
+}
+
+func activeNamespacePath(scopes []scopeFrame) string {
+	var parts []string
+	for _, sc := range scopes {
+		if sc.kind == "namespace" && len(sc.segments) > 0 {
+			parts = append(parts, sc.segments...)
+		}
+	}
+	return strings.Join(parts, ".")
+}
+
+func encodeCanonicalToken(raw string) string {
+	if strings.Contains(raw, "\r\n") {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	}
+	return strconv.Itoa(len(raw)) + ":" + raw
+}
+
+func signedDelta(d int) string {
+	if d >= 0 {
+		return "+" + strconv.Itoa(d)
+	}
+	return strconv.Itoa(d)
+}
+
+func isLineStartToken(tok lexToken, lines []string) bool {
+	if tok.line < 1 || tok.line > len(lines) {
+		return false
+	}
+	line := lines[tok.line-1]
+	col := 0
+	commentDepth := 0
+	for i := 0; i < len(line) && col < tok.col; {
+		if commentDepth > 0 {
+			if line[i] == '/' && i+1 < len(line) && line[i+1] == '-' && col+1 < tok.col {
+				commentDepth++
+				i += 2
+				col += 2
+				continue
+			}
+			if line[i] == '-' && i+1 < len(line) && line[i+1] == '/' && col+1 < tok.col {
+				commentDepth--
+				i += 2
+				col += 2
+				continue
+			}
+			_, size := utf8.DecodeRuneInString(line[i:])
+			i += size
+			col++
+			continue
+		}
+		if line[i] == ' ' || line[i] == '\t' {
+			i++
+			col++
+			continue
+		}
+		if line[i] == '/' && i+1 < len(line) && line[i+1] == '-' && col+1 < tok.col {
+			commentDepth = 1
+			i += 2
+			col += 2
+			if i < len(line) && col < tok.col && (line[i] == '-' || line[i] == '!') {
+				i++
+				col++
+			}
+			continue
+		}
+		return false
+	}
+	return col >= tok.col && commentDepth == 0
+}
+
+func isSameLineLayoutKeyword(tok lexToken) bool {
+	if tok.kind == tokPunct && tok.text == "=>" {
+		return true
+	}
+	if tok.kind == tokIdent && !tok.isGuillemet {
+		switch tok.text {
+		case "do", "then", "else", "by", "try", "repeat", "finally", "catch":
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalizeModelTokens(toks []lexToken, kwIdx int, lines []string) (canonical, display string) {
+	if len(toks) == 0 {
+		return "", ""
+	}
+	if kwIdx < 0 || kwIdx >= len(toks) {
+		kwIdx = 0
+	}
+	baseCol := toks[kwIdx].col
+
+	// Determine whether the declaration body from kwIdx onward spans multiple lines
+	// via real line-start tokens (ignoring line breaks buried inside midline block comments).
+	hasBodyLineStart := false
+	for j := kwIdx + 1; j < len(toks); j++ {
+		if toks[j].line != toks[j-1].line && isLineStartToken(toks[j], lines) {
+			hasBodyLineStart = true
+			break
+		}
+	}
+
+	canonParts := make([]string, 0, len(toks)+8)
+	dispParts := make([]string, 0, len(toks))
+	for j, tok := range toks {
+		if j > kwIdx {
+			if tok.line != toks[j-1].line {
+				if isLineStartToken(tok, lines) {
+					canonParts = append(canonParts, "\x1fL"+signedDelta(tok.col-baseCol))
+				}
+			} else if hasBodyLineStart && isSameLineLayoutKeyword(toks[j-1]) {
+				canonParts = append(canonParts, "\x1fC"+signedDelta(tok.col-baseCol))
+			}
+		}
+		canonParts = append(canonParts, encodeCanonicalToken(tok.text))
+		dispParts = append(dispParts, normalizeSigToken(tok.text))
+	}
+	return strings.Join(canonParts, " "), strings.Join(dispParts, " ")
+}
+
+func endsWithScopedInToken(toks []lexToken) bool {
+	if len(toks) == 0 {
+		return false
+	}
+	last := toks[len(toks)-1]
+	return last.kind == tokIdent && !last.isGuillemet && last.text == "in"
+}
+
+func isGloballyPersistentInPrefix(b *modelDeclBuilder) bool {
+	if b.kind == "export" {
+		return true
+	}
+	if b.kind != "attribute" {
+		return false
+	}
+	openIdx := b.kwTokenIndex + 1
+	if openIdx >= len(b.rawTokens) || b.rawTokens[openIdx].kind != tokPunct || b.rawTokens[openIdx].text != "[" {
+		return true
+	}
+	depth := 1
+	closeIdx := -1
+	for j := openIdx + 1; j < len(b.rawTokens); j++ {
+		t := b.rawTokens[j]
+		if isOpenDelim(t) {
+			depth++
+		} else if isCloseDelim(t) {
+			depth--
+			if depth == 0 {
+				if t.kind == tokPunct && t.text == "]" {
+					closeIdx = j
+				}
+				break
+			}
+		}
+	}
+	if closeIdx <= openIdx+1 {
+		return true
+	}
+	entryCount := 0
+	entryStart := openIdx + 1
+	depth = 0
+	for j := openIdx + 1; j <= closeIdx; j++ {
+		isSep := j == closeIdx || (depth == 0 && b.rawTokens[j].kind == tokPunct && b.rawTokens[j].text == ",")
+		if isSep {
+			if entryStart >= j {
+				return true
+			}
+			entryCount++
+			first := b.rawTokens[entryStart]
+			isLocal := first.kind == tokIdent && !first.isGuillemet && first.text == "local"
+			isErase := !first.isGuillemet && (first.text == "-" || strings.HasPrefix(first.text, "-"))
+			if !isLocal && !isErase {
+				return true
+			}
+			entryStart = j + 1
+			continue
+		}
+		t := b.rawTokens[j]
+		if isOpenDelim(t) {
+			depth++
+		} else if isCloseDelim(t) && depth > 0 {
+			depth--
+		}
+	}
+	return entryCount == 0
+}
+
+type inPrefixItem struct {
+	item          seqItem
+	kind          string
+	scopePrefix   string
+	bodyCanonical string
+	startCol      int
+	persisted     bool
+}
+
+type parsedModelInfo struct {
+	modelDecls      []modelDecl
+	importSpecs     []string
+	nonProofSeq     []seqItem
+	theoremContexts []theoremContext
+}
+
+type modelDeclBuilder struct {
+	kind          string
+	qualifiedName string
+	scopePrefix   string
+	anonymous     bool
+	rawTokens     []lexToken
+	kwTokenIndex  int
+}
+
+func (b *modelDeclBuilder) addToken(tok lexToken) {
+	b.rawTokens = append(b.rawTokens, tok)
+}
+
+type scopeSeqFrame struct {
+	seqIdx       int
+	hasModelItem bool
+	hasModifier  bool
+}
+
+type pendingTheoremContext struct {
+	file            string
+	fullName        string
+	isPrivate       bool
+	sig             string
+	enclosingNS     string
+	directInDigest  string
+	directInDisplay string
+	seqLen          int
+}
+
+func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Declaration, []string, []ForbiddenConstruct, parsedModelInfo, error) {
 	var decls []Declaration
 	var imports []string
+	var importSpecs []string
 	var forbidden []ForbiddenConstruct
+	var modelDecls []modelDecl
+	var nonProofSeq []seqItem
+	var seqPruned []bool
+	var scopeSeqStack []scopeSeqFrame
+	var pendingInChain []inPrefixItem // unpersisted items awaiting flushDanglingInChainToSeq
+	var inChainCount int
+	var inChainStartCol int
+	var inChainDigest string
+	var inChainDisplay string
+	var pendingThmCtxs []pendingTheoremContext
 	var scopes []scopeFrame
+	var activeModel *modelDeclBuilder
+	var pendingTokens []lexToken
+	var headerMods []string
+	scopedTermMemo := make([]int8, len(tokens))
+	topCmdMemo := make([]int8, len(tokens))
+	anonOrdinals := make(map[string]int)
+	skipModelDecls := isRootLakefilePath(relPath)
 	parenDepth := 0
 	pendingPrivate := false
 	pendingPublic := false
 	isModuleFile := false
 	inHeader := true
+	inProofBody := false
+	proofStartCol := 0
 
 	lineSnippet := func(lineNo int) string {
 		if lineNo >= 1 && lineNo <= len(lines) {
@@ -953,11 +1421,204 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			Snippet: lineSnippet(lineNo),
 		})
 	}
+	markScopesNonEmpty := func() {
+		for k := range scopeSeqStack {
+			scopeSeqStack[k].hasModelItem = true
+		}
+	}
+	appendSeqItem := func(item seqItem) int {
+		idx := len(nonProofSeq)
+		nonProofSeq = append(nonProofSeq, item)
+		seqPruned = append(seqPruned, false)
+		return idx
+	}
+	clearPendingInChain := func() {
+		pendingInChain = nil
+		inChainCount = 0
+		inChainStartCol = 0
+		inChainDigest = ""
+		inChainDisplay = ""
+	}
+	pushPendingIn := func(pi inPrefixItem) {
+		if inChainCount == 0 {
+			inChainStartCol = pi.startCol
+			inChainDigest = receipt.SHA256Digest([]byte(pi.item.canonical))
+			inChainDisplay = pi.item.display
+			if len(inChainDisplay) > maxModelSummaryBytes+32 {
+				inChainDisplay = truncateModelSummary(inChainDisplay)
+			}
+		} else {
+			inChainDigest = receipt.SHA256Digest([]byte(inChainDigest + "\x1e" + pi.item.canonical))
+			if len(inChainDisplay) < maxModelSummaryBytes+32 {
+				inChainDisplay = inChainDisplay + " ; " + pi.item.display
+				if len(inChainDisplay) > maxModelSummaryBytes+32 {
+					inChainDisplay = truncateModelSummary(inChainDisplay)
+				}
+			}
+		}
+		inChainCount++
+		if !pi.persisted {
+			pendingInChain = append(pendingInChain, pi)
+		}
+	}
+	flushDanglingInChainToSeq := func() {
+		if inChainCount == 0 {
+			return
+		}
+		if len(pendingInChain) > 0 {
+			markScopesNonEmpty()
+			for _, pi := range pendingInChain {
+				modelDecls = append(modelDecls, modelDecl{
+					file:          relPath,
+					kind:          pi.kind,
+					qualifiedName: nextAnonModelKey(scopes, pi.kind, anonOrdinals),
+					scopePrefix:   pi.scopePrefix,
+					anonymous:     true,
+					bodyCanonical: pi.bodyCanonical,
+					bodyDisplay:   pi.item.display,
+				})
+				appendSeqItem(pi.item)
+			}
+		}
+		clearPendingInChain()
+	}
+	prependInChain := func(bodyCanon, bodyDisp string) (string, string) {
+		if inChainCount == 0 {
+			return bodyCanon, bodyDisp
+		}
+		return inChainDigest + "\x1d" + bodyCanon, truncateModelSummary(inChainDisplay + " ; " + bodyDisp)
+	}
+	flushModel := func() {
+		if activeModel == nil {
+			return
+		}
+		if len(activeModel.rawTokens) > 0 {
+			bodyCanon, bodyDisp := canonicalizeModelTokens(activeModel.rawTokens, activeModel.kwTokenIndex, lines)
+			if scopedInPrefixKinds[activeModel.kind] && endsWithScopedInToken(activeModel.rawTokens) {
+				seqIt := seqItem{
+					key:       activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+					canonical: activeModel.kind + "\x00" + activeModel.scopePrefix + "\x00" + bodyCanon,
+					display:   bodyDisp,
+				}
+				persisted := false
+				if isGloballyPersistentInPrefix(activeModel) {
+					persistedCanon, persistedDisp := prependInChain(bodyCanon, bodyDisp)
+					md := modelDecl{
+						file:          relPath,
+						kind:          activeModel.kind,
+						qualifiedName: activeModel.qualifiedName,
+						scopePrefix:   activeModel.scopePrefix,
+						anonymous:     activeModel.anonymous,
+						bodyCanonical: persistedCanon,
+						bodyDisplay:   persistedDisp,
+					}
+					modelDecls = append(modelDecls, md)
+					markScopesNonEmpty()
+					appendSeqItem(seqItem{
+						key:       modelDeclSeqKey(md),
+						canonical: md.kind + "\x00" + md.scopePrefix + "\x00" + md.bodyCanonical,
+						display:   md.bodyDisplay,
+					})
+					persisted = true
+				}
+				pushPendingIn(inPrefixItem{
+					item:          seqIt,
+					kind:          activeModel.kind,
+					scopePrefix:   activeModel.scopePrefix,
+					bodyCanonical: bodyCanon,
+					startCol:      activeModel.rawTokens[0].col,
+					persisted:     persisted,
+				})
+				activeModel = nil
+				return
+			}
+			if inChainCount > 0 {
+				bodyCanon, bodyDisp = prependInChain(bodyCanon, bodyDisp)
+				clearPendingInChain()
+			}
+			md := modelDecl{
+				file:          relPath,
+				kind:          activeModel.kind,
+				qualifiedName: activeModel.qualifiedName,
+				scopePrefix:   activeModel.scopePrefix,
+				anonymous:     activeModel.anonymous,
+				bodyCanonical: bodyCanon,
+				bodyDisplay:   bodyDisp,
+			}
+			modelDecls = append(modelDecls, md)
+			markScopesNonEmpty()
+			appendSeqItem(seqItem{
+				key:       modelDeclSeqKey(md),
+				canonical: md.kind + "\x00" + md.scopePrefix + "\x00" + md.bodyCanonical,
+				display:   md.bodyDisplay,
+			})
+		}
+		activeModel = nil
+	}
+	startModelDecl := func(kind, qName, scopePrefix string, anonymous bool, leadTokens []lexToken, kwTok lexToken) *modelDeclBuilder {
+		b := &modelDeclBuilder{
+			kind:          kind,
+			qualifiedName: qName,
+			scopePrefix:   scopePrefix,
+			anonymous:     anonymous,
+			rawTokens:     make([]lexToken, 0, len(leadTokens)+4),
+		}
+		b.rawTokens = append(b.rawTokens, leadTokens...)
+		b.kwTokenIndex = len(b.rawTokens)
+		b.rawTokens = append(b.rawTokens, kwTok)
+		return b
+	}
+	pushScopeSeq := func(kind, label, canonical string, hasMod bool) {
+		if skipModelDecls {
+			return
+		}
+		idx := appendSeqItem(seqItem{
+			key:       "scope\x00" + kind + "\x00" + label,
+			canonical: "scope\x00" + canonical,
+			display:   canonical,
+		})
+		scopeSeqStack = append(scopeSeqStack, scopeSeqFrame{
+			seqIdx:       idx,
+			hasModelItem: false,
+			hasModifier:  hasMod,
+		})
+	}
+	popScopeSeq := func(popped int, endLabel string) {
+		if skipModelDecls {
+			return
+		}
+		if popped <= 0 {
+			// Partial pop of a multi-segment namespace (e.g. `namespace A.B ... end B`).
+			markScopesNonEmpty()
+			appendSeqItem(seqItem{
+				key:       "scope\x00end\x00" + endLabel,
+				canonical: "scope\x00" + endLabel,
+				display:   endLabel,
+			})
+			return
+		}
+		for p := 0; p < popped && len(scopeSeqStack) > 0; p++ {
+			top := scopeSeqStack[len(scopeSeqStack)-1]
+			scopeSeqStack = scopeSeqStack[:len(scopeSeqStack)-1]
+			if !top.hasModelItem && !top.hasModifier {
+				seqPruned[top.seqIdx] = true
+			} else {
+				appendSeqItem(seqItem{
+					key:       "scope\x00end\x00" + endLabel,
+					canonical: "scope\x00" + endLabel,
+					display:   endLabel,
+				})
+			}
+		}
+	}
 
 	for i := 0; i < len(tokens); {
 		tok := tokens[i]
 
 		if parenDepth > 0 {
+			if activeModel != nil {
+				activeModel.addToken(tok)
+			}
 			if isOpenDelim(tok) {
 				parenDepth++
 			} else if isCloseDelim(tok) {
@@ -973,148 +1634,325 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 			if tok.kind == tokIdent && !tok.isGuillemet {
 				if tok.text == "module" {
 					isModuleFile = true
+					if !skipModelDecls {
+						importSpecs = append(importSpecs, "module")
+					}
 					i++
 					continue
 				}
-				if (tok.text == "public" || tok.text == "meta") && isHeaderImportModifier(tokens, i) {
+				if (tok.text == "public" || tok.text == "meta" || tok.text == "all") && isHeaderImportModifier(tokens, i) {
+					headerMods = append(headerMods, tok.text)
 					i++
 					continue
 				}
 				if tok.text == "import" {
 					importLine := tok.line
 					i++
+					importAll := false
 					if i < len(tokens) && tokens[i].kind == tokIdent && !tokens[i].isGuillemet && tokens[i].text == "all" {
+						importAll = true
 						i++
 					}
 					if i >= len(tokens) || tokens[i].kind != tokIdent {
-						return nil, nil, nil, fmt.Errorf("expected module name after import at line %d", importLine)
+						return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("expected module name after import at line %d", importLine)
 					}
 					modName, ok := canonicalizeLeanModuleName(tokens[i].text)
 					if !ok {
-						return nil, nil, nil, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
+						return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unsafe imported module name %q at line %d", tokens[i].text, tokens[i].line)
 					}
 					imports = append(imports, modName)
+					if !skipModelDecls {
+						specParts := make([]string, 0, len(headerMods)+3)
+						specParts = append(specParts, headerMods...)
+						specParts = append(specParts, "import")
+						if importAll {
+							specParts = append(specParts, "all")
+						}
+						specParts = append(specParts, modName)
+						importSpecs = append(importSpecs, strings.Join(specParts, " "))
+					}
+					headerMods = nil
 					i++
 					continue
 				}
 			}
+			headerMods = nil
 			inHeader = false
+		}
+
+		// Keep indented term-level `open ... in` / `set_option ... in` prefixes inside
+		// the active model declaration or theorem proof body, while breaking out of
+		// proof bodies when a scoped prefix starts at or left of proofStartCol.
+		if activeModel != nil || (inProofBody && tok.col > proofStartCol) {
+			if inIdx, ok := matchScopedTermInPrefix(tokens, i, scopedTermMemo); ok {
+				d := 0
+				for j := i; j <= inIdx; j++ {
+					t := tokens[j]
+					if d == 0 && t.kind == tokIdent && !t.isGuillemet && forbiddenTopLevelMetaCommands[t.text] {
+						recordForbidden(t.line, t.text)
+					}
+					if isOpenDelim(t) {
+						d++
+					} else if isCloseDelim(t) && d > 0 {
+						d--
+					}
+					if activeModel != nil {
+						activeModel.addToken(t)
+					}
+				}
+				i = inIdx + 1
+				continue
+			}
 		}
 
 		// Attributes: @[ ... ] (balanced brackets).
 		if tok.kind == tokPunct && tok.text == "@" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
-			nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
-			if err != nil {
-				return nil, nil, nil, err
+			nextIdx, attrForbidden, attrErr := scanBalancedAttribute(tokens, i+1)
+			if attrErr != nil {
+				return nil, nil, nil, parsedModelInfo{}, attrErr
 			}
 			for _, ft := range attrForbidden {
 				recordForbidden(ft.line, "@["+ft.text+"]")
 			}
+			if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i, topCmdMemo) {
+				if activeModel != nil {
+					for j := i; j < nextIdx; j++ {
+						activeModel.addToken(tokens[j])
+					}
+				}
+				i = nextIdx
+				continue
+			}
+			flushModel()
+			inProofBody = false
+			pendingTokens = append(pendingTokens, tokens[i:nextIdx]...)
 			i = nextIdx
 			continue
 		}
 
 		if tok.kind == tokIdent && !tok.isGuillemet {
+			if forbiddenTopLevelMetaCommands[tok.text] {
+				flushModel()
+				inProofBody = false
+				recordForbidden(tok.line, tok.text)
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl(tok.text, nextAnonModelKey(scopes, tok.text, anonOrdinals), scopePrefix, true, pendingTokens, tok)
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
+				continue
+			}
+
+			precededByAdjacentDot := i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == "." && tokens[i-1].end == tok.start
+			if precededByAdjacentDot && (activeModel != nil || inProofBody) {
+				if activeModel != nil {
+					activeModel.addToken(tok)
+				}
+				i++
+				continue
+			}
+
 			if leanModifiers[tok.text] {
+				if (activeModel != nil || inProofBody) && !startsTopLevelCommand(tokens, i, topCmdMemo) {
+					if activeModel != nil {
+						activeModel.addToken(tok)
+					}
+					i++
+					continue
+				}
+				flushModel()
+				inProofBody = false
 				switch tok.text {
 				case "private":
 					pendingPrivate = true
 				case "public":
 					pendingPublic = true
 				}
+				pendingTokens = append(pendingTokens, tok)
 				i++
 				continue
 			}
 
-			if tok.text == "attribute" && i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "[" {
+			if tok.text == "attribute" {
+				flushModel()
+				inProofBody = false
+				var attrEnd int
+				hasBrackets := i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == "["
+				if hasBrackets {
+					nextIdx, attrForbidden, attrErr := scanBalancedAttribute(tokens, i+1)
+					if attrErr != nil {
+						return nil, nil, nil, parsedModelInfo{}, attrErr
+					}
+					for _, ft := range attrForbidden {
+						recordForbidden(ft.line, "attribute["+ft.text+"]")
+					}
+					attrEnd = nextIdx
+				}
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl("attribute", nextAnonModelKey(scopes, "attribute", anonOrdinals), scopePrefix, true, pendingTokens, tok)
+					if hasBrackets {
+						for j := i + 1; j < attrEnd; j++ {
+							activeModel.addToken(tokens[j])
+						}
+					}
+				}
 				pendingPrivate = false
 				pendingPublic = false
-				nextIdx, attrForbidden, err := scanBalancedAttribute(tokens, i+1)
-				if err != nil {
-					return nil, nil, nil, err
+				pendingTokens = nil
+				if hasBrackets {
+					i = attrEnd
+				} else {
+					i++
 				}
-				for _, ft := range attrForbidden {
-					recordForbidden(ft.line, "attribute["+ft.text+"]")
-				}
-				i = nextIdx
-				continue
-			}
-
-			if forbiddenTopLevelMetaCommands[tok.text] {
-				pendingPrivate = false
-				pendingPublic = false
-				recordForbidden(tok.line, tok.text)
-				i++
 				continue
 			}
 
 			switch tok.text {
 			case "namespace":
+				flushModel()
+				flushDanglingInChainToSeq()
+				inProofBody = false
+				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
 				pendingPublic = false
+				pendingTokens = nil
 				i++
 				if i < len(tokens) && tokens[i].kind == tokIdent && !leanCommandStarters[tokens[i].text] {
 					segs := splitLeanName(tokens[i].text)
 					if len(segs) > 0 {
 						scopes = append(scopes, scopeFrame{kind: "namespace", segments: segs})
+						name := strings.Join(segs, ".")
+						pushScopeSeq("namespace", name, "namespace "+name, hasMod)
 					}
 					i++
 				}
 				continue
 
 			case "section":
+				flushModel()
+				flushDanglingInChainToSeq()
+				inProofBody = false
 				isPubSec := pendingPublic && !pendingPrivate
+				hasMod := len(pendingTokens) > 0
+				var modTexts []string
+				for _, pt := range pendingTokens {
+					modTexts = append(modTexts, normalizeSigToken(pt.text))
+				}
 				pendingPrivate = false
 				pendingPublic = false
+				pendingTokens = nil
 				secLine := tok.line
 				i++
+				secPrefix := ""
+				if len(modTexts) > 0 {
+					secPrefix = strings.Join(modTexts, " ") + " "
+				}
 				if i < len(tokens) && tokens[i].line == secLine && tokens[i].kind == tokIdent &&
 					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
-					scopes = append(scopes, scopeFrame{kind: "section", segments: splitLeanName(tokens[i].text), isPublic: isPubSec})
+					segs := splitLeanName(tokens[i].text)
+					scopes = append(scopes, scopeFrame{kind: "section", segments: segs, isPublic: isPubSec})
+					name := strings.Join(segs, ".")
+					pushScopeSeq("section", name, secPrefix+"section "+name, hasMod)
 					i++
 				} else {
 					scopes = append(scopes, scopeFrame{kind: "section", isPublic: isPubSec})
+					pushScopeSeq("section", "", secPrefix+"section", hasMod)
 				}
 				continue
 
 			case "mutual":
+				flushModel()
+				flushDanglingInChainToSeq()
+				inProofBody = false
+				hasMod := len(pendingTokens) > 0
 				pendingPrivate = false
 				pendingPublic = false
+				pendingTokens = nil
 				scopes = append(scopes, scopeFrame{kind: "mutual"})
+				pushScopeSeq("mutual", "", "mutual", hasMod)
 				i++
 				continue
 
 			case "end":
+				flushModel()
+				flushDanglingInChainToSeq()
+				inProofBody = false
 				pendingPrivate = false
 				pendingPublic = false
+				pendingTokens = nil
 				endLine := tok.line
+				prevScopeLen := len(scopes)
 				i++
+				endLabel := "end"
 				if i < len(tokens) && tokens[i].line == endLine && tokens[i].kind == tokIdent &&
 					!leanCommandStarters[tokens[i].text] && !leanModifiers[tokens[i].text] {
-					scopes = popNamedScope(scopes, splitLeanName(tokens[i].text))
+					segs := splitLeanName(tokens[i].text)
+					scopes = popNamedScope(scopes, segs)
+					endLabel = "end " + strings.Join(segs, ".")
 					i++
 				} else if len(scopes) > 0 {
 					scopes = scopes[:len(scopes)-1]
 				}
+				popScopeSeq(prevScopeLen-len(scopes), endLabel)
 				continue
 
 			case "theorem", "lemma", "axiom":
+				flushModel()
+				inProofBody = false
 				declKind := DeclarationKind(tok.text)
 				declLine := tok.line
+				startCol := tok.col
+				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
+					startCol = pendingTokens[0].col
+				}
+				if inChainCount > 0 && inChainStartCol < startCol {
+					startCol = inChainStartCol
+				}
 				isPriv := pendingPrivate || (isModuleFile && !pendingPublic && !inPublicSection(scopes))
+				leadToks := pendingTokens
 				pendingPrivate = false
 				pendingPublic = false
+				pendingTokens = nil
 				i++
 				if i >= len(tokens) || tokens[i].kind != tokIdent {
-					return nil, nil, nil, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
+					return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("expected declaration name after %s at line %d", declKind, declLine)
 				}
 				rawName := tokens[i].text
 				i++
 				fullName := qualifyName(scopes, rawName)
 
-				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i)
+				// Consume any one-shot `... in` prefix chain strictly for this declaration.
+				var directInDigest, directInDisplay string
+				if inChainCount > 0 {
+					if !skipModelDecls {
+						directInDigest = inChainDigest
+						directInDisplay = truncateModelSummary(inChainDisplay)
+					}
+					clearPendingInChain()
+				}
+
+				if !skipModelDecls && hasTheoremElabAttribute(leadToks) {
+					scopePrefix := qualifyScopePrefix(scopes)
+					attrBuilder := &modelDeclBuilder{
+						kind:          "attribute",
+						qualifiedName: nextAnonModelKey(scopes, "attribute", anonOrdinals),
+						scopePrefix:   scopePrefix,
+						anonymous:     true,
+						rawTokens:     make([]lexToken, 0, len(leadToks)+1),
+					}
+					attrBuilder.rawTokens = append(attrBuilder.rawTokens, leadToks...)
+					attrBuilder.rawTokens = append(attrBuilder.rawTokens, lexToken{kind: tokIdent, text: fullName, line: declLine, col: tok.col})
+					activeModel = attrBuilder
+					flushModel()
+				}
+
+				sig, nextIdx, sigErr := extractSignature(declKind, fullName, declLine, tokens, i, scopedTermMemo)
 				if sigErr != nil {
-					return nil, nil, nil, sigErr
+					return nil, nil, nil, parsedModelInfo{}, sigErr
 				}
 				decls = append(decls, Declaration{
 					File:                relPath,
@@ -1125,28 +1963,269 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 					Private:             isPriv,
 					SignatureNormalized: sig,
 				})
+				if !skipModelDecls {
+					pendingThmCtxs = append(pendingThmCtxs, pendingTheoremContext{
+						file:            relPath,
+						fullName:        fullName,
+						isPrivate:       isPriv,
+						sig:             sig,
+						enclosingNS:     activeNamespacePath(scopes),
+						directInDigest:  directInDigest,
+						directInDisplay: directInDisplay,
+						seqLen:          len(nonProofSeq),
+					})
+				}
+				if declKind != DeclAxiom {
+					inProofBody = true
+					proofStartCol = startCol
+				}
 				i = nextIdx
+				continue
+
+			case "example":
+				flushModel()
+				startCol := tok.col
+				if len(pendingTokens) > 0 && pendingTokens[0].col < startCol {
+					startCol = pendingTokens[0].col
+				}
+				if inChainCount > 0 && inChainStartCol < startCol {
+					startCol = inChainStartCol
+				}
+				clearPendingInChain()
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				inProofBody = true
+				proofStartCol = startCol
+				i++
+				continue
+
+			case "import":
+				flushModel()
+				clearPendingInChain()
+				inProofBody = false
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
+				continue
+
+			case "def", "abbrev", "irreducible_def", "opaque", "structure", "inductive", "coinductive", "class", "instance", "alias":
+				// Standalone `deriving instance Class for Type` keeps `instance` inside the deriving directive.
+				if activeModel != nil && activeModel.kind == "deriving" && tok.text == "instance" && len(activeModel.rawTokens) == activeModel.kwTokenIndex+1 {
+					activeModel.addToken(tok)
+					i++
+					continue
+				}
+				flushModel()
+				inProofBody = false
+				kind := tok.text
+				isClassCompound := kind == "class" && i+1 < len(tokens) && tokens[i+1].kind == tokIdent && !tokens[i+1].isGuillemet &&
+					(tokens[i+1].text == "inductive" || tokens[i+1].text == "abbrev")
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					kwIdx := i
+					if isClassCompound {
+						kwIdx = i + 1
+					}
+					nameIdx := kwIdx + 1
+					var qName string
+					anon := false
+					switch {
+					case kind == "instance":
+						if rawName, ok := extractInstanceName(tokens, i); ok {
+							qName = qualifyName(scopes, rawName)
+						} else {
+							qName = nextAnonModelKey(scopes, kind, anonOrdinals)
+							anon = true
+						}
+					case nameIdx < len(tokens) && isModelDeclNameToken(tokens[nameIdx]):
+						qName = qualifyName(scopes, tokens[nameIdx].text)
+					default:
+						qName = nextAnonModelKey(scopes, kind, anonOrdinals)
+						anon = true
+					}
+					activeModel = startModelDecl(kind, qName, scopePrefix, anon, pendingTokens, tok)
+					if isClassCompound {
+						activeModel.addToken(tokens[i+1])
+					}
+				}
+				if isClassCompound {
+					i++
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
+				continue
+
+			case "deriving", "open", "export", "variable", "variables", "universe", "universes",
+				"include", "omit", "set_option", "register_option", "register_builtin_option",
+				"register_simp_attr", "register_label_attr", "declare_config_elab",
+				"declare_simp_like_tactic", "gen_injective_theorems",
+				"unseal", "seal", "unif_hint", "binder_predicate", "notation3", "run_cmd":
+				flushModel()
+				inProofBody = false
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					activeModel = startModelDecl(tok.text, nextAnonModelKey(scopes, tok.text, anonOrdinals), scopePrefix, true, pendingTokens, tok)
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
 				continue
 			}
 		}
 
+		if tok.kind == tokPunct && tok.text == "#" {
+			if inIdx := findHashInPrefixEnd(tokens, i); inIdx >= 0 {
+				flushModel()
+				inProofBody = false
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
+					pushPendingIn(inPrefixItem{
+						item: seqItem{
+							key:       "#prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+							canonical: "#prefix\x00" + scopePrefix + "\x00" + bodyCanon,
+							display:   bodyDisp,
+						},
+						kind:          "prefix",
+						scopePrefix:   scopePrefix,
+						bodyCanonical: bodyCanon,
+						startCol:      tok.col,
+					})
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i = inIdx + 1
+				continue
+			}
+			if isTopLevelCommandStart(tokens, i) {
+				flushModel()
+				flushDanglingInChainToSeq()
+				inProofBody = false
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i++
+				continue
+			}
+		}
+
+		if activeModel == nil && !inProofBody && inChainCount > 0 {
+			if inIdx := findChainedPrefixInToken(tokens, i); inIdx >= 0 {
+				if !skipModelDecls {
+					scopePrefix := qualifyScopePrefix(scopes)
+					bodyCanon, bodyDisp := canonicalizeModelTokens(tokens[i:inIdx+1], 0, lines)
+					pushPendingIn(inPrefixItem{
+						item: seqItem{
+							key:       "prefix\x00" + scopePrefix + "\x00" + receipt.SHA256Digest([]byte(bodyCanon)),
+							canonical: "prefix\x00" + scopePrefix + "\x00" + bodyCanon,
+							display:   bodyDisp,
+						},
+						kind:          "prefix",
+						scopePrefix:   scopePrefix,
+						bodyCanonical: bodyCanon,
+						startCol:      tok.col,
+					})
+				}
+				pendingPrivate = false
+				pendingPublic = false
+				pendingTokens = nil
+				i = inIdx + 1
+				continue
+			}
+			flushDanglingInChainToSeq()
+		}
+
 		pendingPrivate = false
 		pendingPublic = false
+		pendingTokens = nil
 		if isOpenDelim(tok) {
 			parenDepth++
 		} else if isCloseDelim(tok) {
-			return nil, nil, nil, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+			return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unmatched closing delimiter %q at line %d", tok.text, tok.line)
+		}
+		if activeModel != nil {
+			activeModel.addToken(tok)
 		}
 		i++
 	}
 
 	if parenDepth != 0 {
-		return nil, nil, nil, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+		return nil, nil, nil, parsedModelInfo{}, fmt.Errorf("unbalanced delimiter in lean file %q", relPath)
+	}
+	flushModel()
+	flushDanglingInChainToSeq()
+
+	// Prune any unclosed empty unmodified scopes at EOF so a new theorem inside an
+	// unclosed `section` at EOF emits zero false positives.
+	for len(scopeSeqStack) > 0 {
+		top := scopeSeqStack[len(scopeSeqStack)-1]
+		scopeSeqStack = scopeSeqStack[:len(scopeSeqStack)-1]
+		if !top.hasModelItem && !top.hasModifier {
+			seqPruned[top.seqIdx] = true
+		}
+	}
+
+	// Materialize pruned non-proof sequence and O(n) rolling-hash theorem contexts.
+	var filteredSeq []seqItem
+	var thmContexts []theoremContext
+	if !skipModelDecls {
+		prefixMap := make([]int, len(nonProofSeq)+1)
+		filteredSeq = make([]seqItem, 0, len(nonProofSeq))
+		for idx, item := range nonProofSeq {
+			if !seqPruned[idx] {
+				filteredSeq = append(filteredSeq, item)
+			}
+			prefixMap[idx+1] = len(filteredSeq)
+		}
+		if len(pendingThmCtxs) > 0 {
+			prefixDigests := make([]string, len(filteredSeq)+1)
+			for k, item := range filteredSeq {
+				prefixDigests[k+1] = receipt.SHA256Digest([]byte(prefixDigests[k] + "\x1e" + item.canonical))
+			}
+			thmContexts = make([]theoremContext, 0, len(pendingThmCtxs))
+			for _, ptc := range pendingThmCtxs {
+				endIdx := prefixMap[ptc.seqLen]
+				tailStart := max(0, endIdx-3)
+				var tailDisp string
+				if endIdx > tailStart {
+					parts := make([]string, endIdx-tailStart)
+					for j := tailStart; j < endIdx; j++ {
+						parts[j-tailStart] = filteredSeq[j].display
+					}
+					tailDisp = truncateModelSummary(strings.Join(parts, " ; "))
+				}
+				thmContexts = append(thmContexts, theoremContext{
+					file:            ptc.file,
+					fullName:        ptc.fullName,
+					isPrivate:       ptc.isPrivate,
+					sig:             ptc.sig,
+					enclosingNS:     ptc.enclosingNS,
+					directInDigest:  ptc.directInDigest,
+					directInDisplay: ptc.directInDisplay,
+					seqEnd:          endIdx,
+					seqDigest:       prefixDigests[endIdx],
+					tailDisplay:     tailDisp,
+				})
+			}
+		}
 	}
 
 	sort.Strings(imports)
 	imports = slices.Compact(imports)
-	return decls, imports, forbidden, nil
+	sort.Strings(importSpecs)
+	importSpecs = slices.Compact(importSpecs)
+	return decls, imports, forbidden, parsedModelInfo{
+		modelDecls:      modelDecls,
+		importSpecs:     importSpecs,
+		nonProofSeq:     filteredSeq,
+		theoremContexts: thmContexts,
+	}, nil
 }
 
 func isForbiddenLeanAttribute(ident string) bool {
@@ -1233,7 +2312,7 @@ func qualifyName(scopes []scopeFrame, rawName string) string {
 	return strings.Join(prefix, ".") + "." + rawName
 }
 
-func extractSignature(kind DeclarationKind, fullName string, declLine int, tokens []lexToken, startIdx int) (string, int, error) {
+func extractSignature(kind DeclarationKind, fullName string, declLine int, tokens []lexToken, startIdx int, scopedTermMemo []int8) (string, int, error) {
 	depth := 0
 	var sigTokens []string
 
@@ -1274,7 +2353,7 @@ func extractSignature(kind DeclarationKind, fullName string, declLine int, token
 		tok := tokens[i]
 		if depth == 0 {
 			if fullDecl {
-				if inIdx, ok := matchScopedTermInPrefix(tokens, i); ok {
+				if inIdx, ok := matchScopedTermInPrefix(tokens, i, scopedTermMemo); ok {
 					for j := i; j <= inIdx; j++ {
 						sigTokens = append(sigTokens, normalizeSigToken(tokens[j].text))
 					}
@@ -1376,26 +2455,167 @@ func findScopedInToken(tokens []lexToken, idx int) (int, bool) {
 	return 0, false
 }
 
+// findHashInPrefixEnd checks whether tokens[hashIdx] begins an adjacent `#<cmd> ... in`
+// prefix (e.g. `#guard_msgs in`, `#guard_msgs (drop info) in`, `#count_heartbeats in`)
+// ending with a depth-0 `in` token right before a top-level command or another chained
+// `... in` prefix. Returns the index of `in` (or -1 if none).
+func findHashInPrefixEnd(tokens []lexToken, hashIdx int) int {
+	if hashIdx < 0 || hashIdx >= len(tokens) || tokens[hashIdx].kind != tokPunct || tokens[hashIdx].text != "#" {
+		return -1
+	}
+	if hashIdx > 0 {
+		prev := tokens[hashIdx-1]
+		onNewLine := tokens[hashIdx].line != prev.line
+		afterIn := prev.kind == tokIdent && !prev.isGuillemet && prev.text == "in"
+		if !onNewLine && !afterIn {
+			return -1
+		}
+	}
+	return findChainedPrefixInTokenBounded(tokens, hashIdx, 0)
+}
+
+// findChainedPrefixInToken checks whether tokens[idx] starts a single-command `... in`
+// prefix (either `#<cmd> ... in` or `<ident> ... in`, stopping before `:=`, `by`, or
+// another command start) whose `in` token leads (directly or via further chained `... in`)
+// to a top-level command start. Returns the index of `in` (or -1 if none).
+func findChainedPrefixInToken(tokens []lexToken, idx int) int {
+	return findChainedPrefixInTokenBounded(tokens, idx, 0)
+}
+
+func leadsToTopLevelCommand(tokens []lexToken, idx, depth int) bool {
+	if depth >= 32 || idx < 0 || idx >= len(tokens) {
+		return false
+	}
+	if isTopLevelCommandStart(tokens, idx) {
+		if nextIn, chained := findScopedInToken(tokens, idx); chained {
+			return leadsToTopLevelCommand(tokens, nextIn+1, depth+1)
+		}
+		return true
+	}
+	return findChainedPrefixInTokenBounded(tokens, idx, depth+1) >= 0
+}
+
+func findChainedPrefixInTokenBounded(tokens []lexToken, idx, depth int) int {
+	if depth >= 32 || idx < 0 || idx >= len(tokens) {
+		return -1
+	}
+	var startScan int
+	tok := tokens[idx]
+	switch {
+	case tok.kind == tokPunct && tok.text == "#":
+		if idx+1 >= len(tokens) || tokens[idx+1].start != tok.end || tokens[idx+1].kind != tokIdent || tokens[idx+1].isGuillemet {
+			return -1
+		}
+		startScan = idx + 2
+	case tok.kind == tokIdent && !tok.isGuillemet:
+		switch tok.text {
+		case "in", "by", "let", "have", "match", "fun", "if", "do":
+			return -1
+		}
+		startScan = idx + 1
+	default:
+		return -1
+	}
+	d := 0
+	for j := startScan; j < len(tokens); j++ {
+		t := tokens[j]
+		if d == 0 {
+			isInTok := t.kind == tokIdent && !t.isGuillemet && t.text == "in"
+			allowOpenAtCol := (j == startScan || (tok.kind == tokPunct && tok.text == "#" && isCloseDelim(tokens[j-1]))) && isOpenDelim(t)
+			if t.line != tokens[j-1].line && t.col <= tok.col && !isInTok && !allowOpenAtCol {
+				return -1
+			}
+			if isInTok {
+				if leadsToTopLevelCommand(tokens, j+1, depth+1) {
+					return j
+				}
+				return -1
+			}
+			if (t.kind == tokPunct && t.text == ":=") || (t.kind == tokIdent && !t.isGuillemet && t.text == "by") {
+				return -1
+			}
+			if t.kind == tokPunct && t.text == "#" && j+1 < len(tokens) && tokens[j+1].start == t.end && tokens[j+1].kind == tokIdent {
+				return -1
+			}
+			if j == idx+1 && tok.kind == tokIdent && tok.text == "open" && t.kind == tokIdent && !t.isGuillemet && t.text == "scoped" {
+				continue
+			}
+			if isTopLevelCommandStart(tokens, j) {
+				return -1
+			}
+		}
+		if isOpenDelim(t) {
+			d++
+		} else if isCloseDelim(t) {
+			if d == 0 {
+				return -1
+			}
+			d--
+		}
+	}
+	return -1
+}
+
 // matchScopedTermInPrefix reports whether tokens[idx] begins a term-level
 // `open ... in` or `set_option ... in` prefix (not a top-level command prefix
 // before another declaration) and returns the index of the first `in` token.
-func matchScopedTermInPrefix(tokens []lexToken, idx int) (int, bool) {
+// memo, when non-nil (length len(tokens)), caches resolved chain nodes
+// (1 = term-level, -1 = command-level) so repeated `open ... in` chains are O(n).
+func matchScopedTermInPrefix(tokens []lexToken, idx int, memo []int8) (int, bool) {
+	if memo != nil && idx >= 0 && idx < len(memo) {
+		switch memo[idx] {
+		case -1:
+			return 0, false
+		case 1:
+			if firstIn, ok := findScopedInToken(tokens, idx); ok {
+				return firstIn, true
+			}
+			return 0, false
+		}
+	}
 	firstIn, ok := findScopedInToken(tokens, idx)
 	if !ok {
 		return 0, false
+	}
+	var visited []int
+	if memo != nil {
+		visited = append(visited, idx)
+	}
+	mark := func(val int8) {
+		for _, v := range visited {
+			memo[v] = val
+		}
 	}
 	curIn := firstIn
 	for {
 		next := curIn + 1
 		if next >= len(tokens) {
+			mark(-1)
 			return 0, false
 		}
 		if !isTopLevelCommandStart(tokens, next) {
+			if findChainedPrefixInToken(tokens, next) >= 0 {
+				mark(-1)
+				return 0, false
+			}
+			mark(1)
 			return firstIn, true
+		}
+		if memo != nil && memo[next] != 0 {
+			val := memo[next]
+			mark(val)
+			if val == 1 {
+				return firstIn, true
+			}
+			return 0, false
 		}
 		nextIn, chained := findScopedInToken(tokens, next)
 		if !chained {
+			mark(-1)
 			return 0, false
+		}
+		if memo != nil {
+			visited = append(visited, next)
 		}
 		curIn = nextIn
 	}

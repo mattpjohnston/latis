@@ -76,6 +76,26 @@ type ParsedFile struct {
 	HasSorryOrAdmit     bool                 `json:"has_sorry_or_admit"`
 	SorryMatches        []SorryMatch         `json:"sorry_matches,omitempty"`
 	ForbiddenConstructs []ForbiddenConstruct `json:"forbidden_constructs,omitempty"`
+	modelDecls          []modelDecl
+	importSpecs         []string
+	nonProofSeq         []seqItem
+	theoremContexts     []theoremContext
+}
+
+// ModelChange describes a base-vs-head change to a non-theorem Lean 4 model
+// declaration (such as def, abbrev, opaque, structure, inductive, coinductive,
+// class, instance, deriving, open, export, variable, universe, or import).
+type ModelChange struct {
+	Kind          string `json:"kind"`
+	QualifiedName string `json:"qualified_name"`
+	DeclKind      string `json:"decl_kind,omitempty"`
+	BaseFile      string `json:"base_file,omitempty"`
+	HeadFile      string `json:"head_file,omitempty"`
+	BaseDigest    string `json:"base_digest,omitempty"`
+	HeadDigest    string `json:"head_digest,omitempty"`
+	BaseSummary   string `json:"base_summary,omitempty"`
+	HeadSummary   string `json:"head_summary,omitempty"`
+	Detail        string `json:"detail"`
 }
 
 // UnimportedModule records a Lean 4 source file present under the project root that
@@ -143,6 +163,7 @@ type Result struct {
 	WitnessesVerified   []string                `json:"witnesses_verified,omitempty"`
 	DriftViolations     []DriftViolation        `json:"drift_violations,omitempty"`
 	AxiomViolations     []AxiomViolation        `json:"axiom_violations,omitempty"`
+	ModelChanges        []ModelChange           `json:"model_changes,omitempty"`
 	Counterexample      *model.Counterexample   `json:"counterexample,omitempty"`
 	BuildOutput         string                  `json:"build_output,omitempty"`
 	ElapsedMS           float64                 `json:"elapsed_ms"`
@@ -176,7 +197,14 @@ func RenderText(res Result) string {
 	if len(res.AxiomViolations) > 0 {
 		headlineParts = append(headlineParts, model.FormatCount(len(res.AxiomViolations), "axiom violation", "axiom violations"))
 	}
+	if len(res.ModelChanges) > 0 {
+		headlineParts = append(headlineParts, model.FormatCount(len(res.ModelChanges), "model change", "model changes"))
+	}
 	fmt.Fprintf(&b, "Lean 4 Gate: %s (%s)\n", decision, strings.Join(headlineParts, ", "))
+
+	if len(res.ModelChanges) > 0 {
+		b.WriteString("WARNING: Model changed since base (result covers head model only; owner review required)\n")
+	}
 
 	if res.Summary != "" {
 		fmt.Fprintf(&b, "Summary: %s\n", model.SanitizeDisplayText(res.Summary))
@@ -255,6 +283,31 @@ func RenderText(res Result) string {
 					model.SanitizeDisplayText(v.Kind),
 					model.SanitizeDisplayText(v.Theorem),
 					model.SanitizeDisplayText(v.Detail))
+			}
+		}
+	}
+
+	if len(res.ModelChanges) > 0 {
+		b.WriteString("\nModel changes:\n")
+		for i := range res.ModelChanges {
+			mc := &res.ModelChanges[i]
+			if mc.DeclKind != "" {
+				fmt.Fprintf(&b, "- [%s] %s (%s): %s\n",
+					model.SanitizeDisplayText(mc.Kind),
+					model.SanitizeDisplayText(mc.QualifiedName),
+					model.SanitizeDisplayText(mc.DeclKind),
+					model.SanitizeDisplayText(mc.Detail))
+			} else {
+				fmt.Fprintf(&b, "- [%s] %s: %s\n",
+					model.SanitizeDisplayText(mc.Kind),
+					model.SanitizeDisplayText(mc.QualifiedName),
+					model.SanitizeDisplayText(mc.Detail))
+			}
+			if mc.BaseSummary != "" {
+				fmt.Fprintf(&b, "  base (%s): %s\n", model.SanitizeDisplayText(mc.BaseFile), model.SanitizeDisplayText(mc.BaseSummary))
+			}
+			if mc.HeadSummary != "" {
+				fmt.Fprintf(&b, "  head (%s): %s\n", model.SanitizeDisplayText(mc.HeadFile), model.SanitizeDisplayText(mc.HeadSummary))
 			}
 		}
 	}
