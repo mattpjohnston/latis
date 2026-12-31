@@ -67,7 +67,7 @@ func (tc *TraceCoverage) UnmarshalJSON(data []byte) error {
 
 	var wire traceCoverageWire
 	if err := DecodeStrictJSON(data, &wire); err != nil {
-		return err
+		return cleanTraceCoverageDecodeErr("", err)
 	}
 
 	required := [...]struct {
@@ -99,7 +99,7 @@ func (tc *TraceCoverage) UnmarshalJSON(data []byte) error {
 		}
 		var rawActions []*string
 		if err := DecodeStrictJSON(wire.ActionsCovered, &rawActions); err != nil {
-			return fmt.Errorf(`trace_coverage field "actions_covered": %w`, err)
+			return cleanTraceCoverageDecodeErr("actions_covered", err)
 		}
 		actions = make([]string, len(rawActions))
 		for i, item := range rawActions {
@@ -124,6 +124,31 @@ func (tc *TraceCoverage) UnmarshalJSON(data []byte) error {
 		NegativeControls: *wire.NegativeControls,
 	}
 	return nil
+}
+
+func cleanTraceCoverageDecodeErr(field string, err error) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		wantType := "expected type"
+		if typeErr.Type != nil {
+			wantType = typeErr.Type.String()
+		}
+		targetField := field
+		if targetField == "" {
+			targetField = typeErr.Field
+		}
+		if targetField != "" {
+			return fmt.Errorf("trace_coverage field %q: cannot unmarshal %s into type %s", targetField, typeErr.Value, wantType)
+		}
+		return fmt.Errorf("trace_coverage: cannot unmarshal %s into type %s", typeErr.Value, wantType)
+	}
+	msg := strings.TrimPrefix(err.Error(), "decode strict JSON: ")
+	msg = strings.ReplaceAll(msg, "traceCoverageWire.", "trace_coverage.")
+	msg = strings.ReplaceAll(msg, "traceCoverageWire", "trace_coverage")
+	if field != "" {
+		return fmt.Errorf("trace_coverage field %q: %s", field, msg)
+	}
+	return fmt.Errorf("trace_coverage: %s", msg)
 }
 
 // ValidateInvariants enforces schema, passed_test tier ceiling, subject/action hygiene,

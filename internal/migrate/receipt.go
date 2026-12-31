@@ -955,7 +955,7 @@ func replayReceiptChecks(
 	if mkErr != nil {
 		return receipt.ReplayNotPerformed, false, "", nil, nil, fmt.Errorf("create replay temp worktree dir: %w", mkErr)
 	}
-	wtDir := filepath.Join(wtParent, "checkout")
+	wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 	defer func() {
 		gitRemoveWorktree(context.Background(), absRepo, wtDir)
 		_ = os.RemoveAll(wtParent)

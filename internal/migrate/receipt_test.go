@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2710,5 +2711,82 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 	}
 	if strings.TrimSpace(string(permCount)) != "1" {
 		t.Fatalf("expected non-transient worktree error not to retry (1 attempt), got %q", strings.TrimSpace(string(permCount)))
+	}
+}
+
+func TestVerifyReceiptConcurrentReplayNoWorktreeCollision(t *testing.T) {
+	t.Parallel()
+
+	dir := initGitRepo(t, map[string]string{
+		"nginx.conf": receiptBadNginx,
+	})
+	commitFile(t, dir, "fix-waf", "nginx.conf", receiptGoodNginx, "harden nginx")
+	mustGit(t, dir, "checkout", "main")
+
+	pol := hardeningPolicy(t, model.PackHardening)
+	rcptPath := filepath.Join(t.TempDir(), "concurrent.receipt.json")
+	rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+		RepoRoot:    dir,
+		Policy:      pol,
+		BaseRef:     "main",
+		HeadRef:     "fix-waf",
+		Targets:     []string{"nginx.conf"},
+		Rules:       []model.RuleID{policy.RuleHardeningWAF},
+		NoExec:      true,
+		ReceiptPath: rcptPath,
+	})
+	if err != nil || rep.Verdict != model.VerifyVerdictPassed {
+		t.Fatalf("RunVerifyStep: err=%v verdict=%q", err, rep.Verdict)
+	}
+
+	const workers = 6
+	start := make(chan struct{})
+	type workerResult struct {
+		idx int
+		res *receipt.VerifyResult
+		err error
+	}
+	results := make(chan workerResult, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res, vErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
+				ReceiptPath: rcptPath,
+				RepoRoot:    dir,
+				Replay:      true,
+			})
+			results <- workerResult{idx: idx, res: res, err: vErr}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	for r := range results {
+		if r.err != nil {
+			t.Errorf("worker %d VerifyReceipt replay failed: %v", r.idx, r.err)
+			continue
+		}
+		if r.res == nil ||
+			r.res.Integrity != receipt.IntegrityValid ||
+			r.res.GitBinding != receipt.GitBindingValid ||
+			r.res.Replay != receipt.ReplayMatched ||
+			!r.res.ChangeAccepted {
+			t.Errorf("worker %d unexpected replay result: %+v", r.idx, r.res)
+		}
+	}
+
+	if _, statErr := os.Stat(filepath.Join(dir, ".git", "worktrees", "checkout")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected shared .git/worktrees/checkout entry: statErr=%v", statErr)
+	}
+	wtOut, wtErr := exec.CommandContext(t.Context(), "git", "-C", dir, "worktree", "list", "--porcelain").CombinedOutput()
+	if wtErr != nil {
+		t.Fatalf("git worktree list: %v (%s)", wtErr, string(wtOut))
+	}
+	if strings.Contains(string(wtOut), "latis-receipt-replay-") {
+		t.Fatalf("lingering replay worktrees after concurrent verification:\n%s", string(wtOut))
 	}
 }

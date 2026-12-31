@@ -358,6 +358,9 @@ func runReceiptMap(ctx context.Context, args []string) (int, error) {
 	if err := parseReceiptFlags(fs, args, "receipt", "repo"); err != nil {
 		return 2, err
 	}
+	if *requiredManifest != "" && strings.TrimSpace(*requiredManifest) == "" {
+		return 2, errors.New("invalid --required-manifest path: must not be whitespace-only")
+	}
 	if info, err := os.Stat(*repo); err != nil || !info.IsDir() {
 		return 2, fmt.Errorf("--repo path %q must be an existing directory", *repo)
 	}

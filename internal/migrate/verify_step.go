@@ -269,7 +269,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		if mkErr != nil {
 			return nil, fmt.Errorf("create temp base worktree dir: %w", mkErr)
 		}
-		baseDir := filepath.Join(baseWT, "checkout")
+		baseDir := filepath.Join(baseWT, filepath.Base(baseWT))
 		defer func() {
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, baseDir)
 			_ = os.RemoveAll(baseWT)
@@ -390,7 +390,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		if mkErr != nil {
 			return nil, fmt.Errorf("create temp verify worktree dir: %w", mkErr)
 		}
-		wtDir := filepath.Join(wtParent, "checkout")
+		wtDir := filepath.Join(wtParent, filepath.Base(wtParent))
 		defer func() {
 			gitRemoveWorktree(context.Background(), opts.RepoRoot, wtDir)
 			_ = os.RemoveAll(wtParent)

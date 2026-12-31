@@ -40,7 +40,7 @@ var (
 		{"latis receipt sign [flags]", "Sign an intact receipt"},
 		{"latis receipt export [flags]", "Sign an in-toto statement as DSSE or a Sigstore bundle"},
 		{"latis receipt verify <path> [flags]", "Verify a receipt, DSSE envelope, or Sigstore bundle"},
-		{"latis receipt map [flags]", "Map evidence to framework controls with optional --required-manifest <path>"},
+		{"latis receipt map [flags]", "Map verified evidence to framework controls"},
 	}
 )
 

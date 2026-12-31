@@ -26,8 +26,10 @@ func startSilentTCPListener(t *testing.T) (addr string, cleanup func()) {
 		t.Fatalf("listen silent: %v", err)
 	}
 	stop := make(chan struct{})
+	acceptDone := make(chan struct{})
 	var wg sync.WaitGroup
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, acceptErr := ln.Accept()
 			if acceptErr != nil {
@@ -44,6 +46,7 @@ func startSilentTCPListener(t *testing.T) (addr string, cleanup func()) {
 	return ln.Addr().String(), func() {
 		close(stop)
 		_ = ln.Close()
+		<-acceptDone
 		wg.Wait()
 	}
 }
@@ -54,8 +57,10 @@ func startAcceptEOFListener(t *testing.T) (addr string, cleanup func()) {
 	if err != nil {
 		t.Fatalf("listen accept-eof: %v", err)
 	}
+	acceptDone := make(chan struct{})
 	var wg sync.WaitGroup
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, acceptErr := ln.Accept()
 			if acceptErr != nil {
@@ -70,6 +75,7 @@ func startAcceptEOFListener(t *testing.T) (addr string, cleanup func()) {
 	}()
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
+		<-acceptDone
 		wg.Wait()
 	}
 }
@@ -225,13 +231,16 @@ func TestLoop5_Blocking19_ParentCtxIncompleteFailsClosedAcrossNonPrivateAndPackA
 			t.Fatalf("listen: %v", listenErr)
 		}
 		stop := make(chan struct{})
+		acceptDone := make(chan struct{})
 		var wg sync.WaitGroup
 		defer func() {
 			close(stop)
 			_ = ln.Close()
+			<-acceptDone
 			wg.Wait()
 		}()
 		go func() {
+			defer close(acceptDone)
 			for {
 				c, acceptErr := ln.Accept()
 				if acceptErr != nil {

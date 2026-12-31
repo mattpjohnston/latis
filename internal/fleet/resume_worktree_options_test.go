@@ -842,22 +842,28 @@ func TestFleetResumeIsolatedGuardsAndOptions(t *testing.T) {
 			t.Fatal("pass 1 expected findings")
 		}
 
-		// Add waiver expiring shortly in wall-clock time so both fleet and scanner observe active -> expired.
-		ledger := &policy.FeedbackLedger{}
-		expiry := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339)
-		for _, f := range scanRes.ActiveFindings {
-			if addErr := ledger.Upsert(policy.FeedbackEntry{
-				Fingerprint: f.Fingerprint,
-				Status:      model.FeedbackFalsePos,
-				Reason:      "temporary waiver",
-				ExpiresAt:   expiry,
-			}); addErr != nil {
-				t.Fatal(addErr)
+		saveWaivers := func(expiry time.Time) {
+			t.Helper()
+			ledger := &policy.FeedbackLedger{}
+			expStr := expiry.UTC().Format(time.RFC3339)
+			for _, f := range scanRes.ActiveFindings {
+				if addErr := ledger.Upsert(policy.FeedbackEntry{
+					Fingerprint: f.Fingerprint,
+					Status:      model.FeedbackFalsePos,
+					Reason:      "temporary waiver",
+					ExpiresAt:   expStr,
+				}); addErr != nil {
+					t.Fatal(addErr)
+				}
+			}
+			if saveErr := ledger.Save(repo); saveErr != nil {
+				t.Fatal(saveErr)
 			}
 		}
-		if saveErr := ledger.Save(repo); saveErr != nil {
-			t.Fatal(saveErr)
-		}
+
+		// Add an active waiver well in the future so Pass 2 cannot flake under heavy host load.
+		activeExpiry := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+		saveWaivers(activeExpiry)
 
 		// Pass 2 while waiver is active: must invalidate cache and suppress findings.
 		rep2, err := fleet.Run(t.Context(), fleet.Options{RepoPaths: []string{repo}, StateDir: stateDir, Resume: true})
@@ -868,15 +874,57 @@ func TestFleetResumeIsolatedGuardsAndOptions(t *testing.T) {
 		if rc2.ResumedFromCache || rep2.Summary.TotalFindings != 0 {
 			t.Fatalf("adding active .latis/feedback.json waiver must invalidate cache and drop findings to 0, got cached=%v findings=%d", rc2.ResumedFromCache, rep2.Summary.TotalFindings)
 		}
-		// Wait past expiry; Pass 3 must invalidate cache even though feedback.json bytes did not change.
-		time.Sleep(2500 * time.Millisecond)
-		rep3, err := fleet.Run(t.Context(), fleet.Options{RepoPaths: []string{repo}, StateDir: stateDir, Resume: true})
+
+		// Pass 2b while waiver remains active: unchanged feedback must hit cache.
+		rep2b, err := fleet.Run(t.Context(), fleet.Options{RepoPaths: []string{repo}, StateDir: stateDir, Resume: true})
+		if err != nil {
+			t.Fatalf("pass 2b: %v", err)
+		}
+		rc2b := findRepoCheckpoint(t, rep2b.Repos, "r")
+		if !rc2b.ResumedFromCache || rep2b.Summary.TotalFindings != 0 {
+			t.Fatalf("unchanged active waiver should hit cache with 0 findings, got cached=%v findings=%d", rc2b.ResumedFromCache, rep2b.Summary.TotalFindings)
+		}
+
+		// Pass 3 past waiver expiry via controlled clock: must invalidate cache even though feedback.json bytes did not change.
+		rep3, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Resume:    true,
+			Now:       func() time.Time { return activeExpiry.Add(time.Minute) },
+		})
 		if err != nil {
 			t.Fatalf("pass 3: %v", err)
 		}
 		rc3 := findRepoCheckpoint(t, rep3.Repos, "r")
-		if rc3.ResumedFromCache || rep3.Summary.TotalFindings == 0 {
-			t.Fatalf("expired waiver must invalidate cache and restore findings, got cached=%v findings=%d", rc3.ResumedFromCache, rep3.Summary.TotalFindings)
+		if rc3.ResumedFromCache {
+			t.Fatalf("advancing clock past waiver expiry must invalidate cache even with unchanged feedback.json")
+		}
+
+		// Verify end-to-end expiry with unchanged bytes under default wall clock:
+		// seed checkpoint before an already-past expiry, then resume at real time.Now()
+		// so both fleet cache invalidation and scanner expiry restoration run without sleeping.
+		pastExpiry := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		saveWaivers(pastExpiry)
+		rep4a, err := fleet.Run(t.Context(), fleet.Options{
+			RepoPaths: []string{repo},
+			StateDir:  stateDir,
+			Resume:    true,
+			Now:       func() time.Time { return pastExpiry.Add(-time.Minute) },
+		})
+		if err != nil {
+			t.Fatalf("pass 4a: %v", err)
+		}
+		if findRepoCheckpoint(t, rep4a.Repos, "r").ResumedFromCache {
+			t.Fatalf("changing feedback.json expiry must invalidate cache")
+		}
+		rep4b, err := fleet.Run(t.Context(), fleet.Options{RepoPaths: []string{repo}, StateDir: stateDir, Resume: true})
+		if err != nil {
+			t.Fatalf("pass 4b: %v", err)
+		}
+		rc4b := findRepoCheckpoint(t, rep4b.Repos, "r")
+		if rc4b.ResumedFromCache || rep4b.Summary.TotalFindings != rep1.Summary.TotalFindings {
+			t.Fatalf("expired waiver must invalidate cache and restore %d findings, got cached=%v findings=%d",
+				rep1.Summary.TotalFindings, rc4b.ResumedFromCache, rep4b.Summary.TotalFindings)
 		}
 	})
 
