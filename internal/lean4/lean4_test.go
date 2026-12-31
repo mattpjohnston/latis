@@ -985,7 +985,10 @@ exit 0
 		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
 			t.Fatalf("got (%q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode)
 		}
-		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
+		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir))
+		if !strings.Contains(strings.ToLower(res.Fix), "sorry") {
+			t.Errorf("expected sorry-removal advice on build-time sorry warning, got %q", res.Fix)
+		}
 	})
 
 	t.Run("missing theorem in print axioms output fails closed", func(t *testing.T) {
@@ -1012,7 +1015,10 @@ fi
 		if len(res.AxiomViolations) != 1 || res.AxiomViolations[0].Kind != "missing_axiom_report" || res.AxiomViolations[0].Theorem != "t2" {
 			t.Errorf("expected missing_axiom_report for t2, got %+v", res.AxiomViolations)
 		}
-		testutil.CheckRepair(t, res, "reachable_violation", "proof lean "+model.ShellArg(projDir))
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
+		if strings.Contains(strings.ToLower(res.Fix), "unapproved") || strings.Contains(strings.ToLower(res.Fix), "sorry") {
+			t.Errorf("missing_axiom_report must not falsely claim unapproved/sorry axiom, got %q", res.Fix)
+		}
 	})
 
 	t.Run("private-only theorem project fails closed as incomplete_inputs after clean audit", func(t *testing.T) {
@@ -1032,6 +1038,10 @@ echo "latis-audit-complete: modules=1 declarations=1"
 		})
 		if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs {
 			t.Fatalf("got (%q, %q, %q), want (unknown, incomplete_inputs)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
+		if !strings.Contains(res.Fix, "input, cancellation, or checker condition") {
+			t.Errorf("expected incomplete_inputs advice, got %q", res.Fix)
 		}
 		if res.Obligation.Coverage.CompleteForScope {
 			t.Errorf("expected CompleteForScope=false for private-only project")
@@ -1075,6 +1085,9 @@ exit 1
 			t.Fatalf("got (%q, %q), want (unknown, solver_budget_exhausted)", res.Outcome, res.ReasonCode)
 		}
 		testutil.CheckRepair(t, res, "solver_unknown", "proof lean "+model.ShellArg(projDir))
+		if strings.Contains(strings.ToLower(res.Fix), "increase the verification timeout") {
+			t.Errorf("timeout advice must not recommend nonexistent timeout flag: %q", res.Fix)
+		}
 	})
 
 	t.Run("symlinked lean file inside project dir is rejected", func(t *testing.T) {
@@ -2642,5 +2655,22 @@ func TestVerifyProjectRepairHintsUnimportedQuotingAndRenderText(t *testing.T) {
 	)
 	if strings.Contains(resRootGit.Verify, "latis-proof-lean-wt-ephemeral") {
 		t.Fatalf("Verify must not leak ephemeral worktree path: %q", resRootGit.Verify)
+	}
+
+	// Canceled context produces incomplete_inputs advice rather than blaming build diagnostics.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceledDir := writeLeanProjectFixture(t, map[string]string{"Demo.lean": "theorem ok : True := trivial\n"})
+	lakeBin := writeFakeLake(t, `exec sleep 5`)
+	canceledRes := lean4.VerifyProject(canceledCtx, lean4.Options{
+		ProjectDir: canceledDir,
+		LookPath:   func(string) (string, error) { return lakeBin, nil },
+	})
+	if canceledRes.Outcome != model.OutcomeError || canceledRes.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected error/incomplete_inputs on canceled context, got %+v", canceledRes)
+	}
+	testutil.CheckRepair(t, canceledRes, "solver_unknown", "proof lean "+model.ShellArg(canceledDir))
+	if !strings.Contains(canceledRes.Fix, "input, cancellation, or checker condition") {
+		t.Errorf("expected incomplete_inputs advice on cancellation, got %q", canceledRes.Fix)
 	}
 }

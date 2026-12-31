@@ -457,6 +457,9 @@ func TestVerifyProjectVacuityAndMissingInvariantGuards(t *testing.T) {
 				wantTriage = "reachable_violation"
 			}
 			testutil.CheckRepair(t, res, wantTriage, "proof quint "+model.ShellArg(dir), "--no-exec")
+			if tc.wantReason == model.ReasonIncompleteInputs && !strings.Contains(res.Fix, "input, cancellation, or checker condition") {
+				t.Errorf("%s: expected incomplete_inputs advice, got %q", tc.name, res.Fix)
+			}
 		})
 	}
 }
@@ -926,8 +929,8 @@ func TestVerifyProjectRepairHintsInductiveQuotingAndRenderText(t *testing.T) {
 	if !strings.Contains(indFail.Verify, "'"+quotedDir+"'") {
 		t.Fatalf("expected POSIX single-quoted $(id) path in Verify, got %q", indFail.Verify)
 	}
-	if !strings.Contains(strings.ToLower(indFail.Fix), "bounded") || !strings.Contains(strings.ToLower(indFail.Fix), "init") {
-		t.Fatalf("expected inductive failure Fix to advise bounded check from init, got %q", indFail.Fix)
+	if !strings.Contains(indFail.Fix, "--invariants indInv in place of --inductive-invariant indInv") {
+		t.Fatalf("expected inductive failure Fix to name exact flag swap, got %q", indFail.Fix)
 	}
 	rendered := quintgate.RenderText(indFail)
 	for _, want := range []string{"  Triage: solver_unknown\n", "  Fix: ", "  Breaks: ", "  Verify: latis proof quint "} {
@@ -989,5 +992,24 @@ func TestVerifyProjectRepairHintsInductiveQuotingAndRenderText(t *testing.T) {
 		if strings.Contains(cleanText, unwanted) {
 			t.Errorf("clean RenderText should omit %q:\n%s", unwanted, cleanText)
 		}
+	}
+
+	// Canceled context produces incomplete_inputs advice rather than blaming syntax.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceledRes := quintgate.VerifyProject(canceledCtx, quintgate.Options{
+		ProjectDir: quotedDir,
+		Invariants: []string{"safetyInv"},
+		LookPath:   func(string) (string, error) { return "/fake/quint", nil },
+		ExecCmd: func(ctx context.Context, _, _ string, _ ...string) (string, error) {
+			return "", ctx.Err()
+		},
+	})
+	if canceledRes.Outcome != model.OutcomeError || canceledRes.ReasonCode != model.ReasonIncompleteInputs {
+		t.Fatalf("expected error/incomplete_inputs on canceled context, got %+v", canceledRes)
+	}
+	testutil.CheckRepair(t, canceledRes, "solver_unknown", "proof quint "+model.ShellArg(quotedDir), "--invariants safetyInv")
+	if !strings.Contains(canceledRes.Fix, "input, cancellation, or checker condition") {
+		t.Errorf("expected incomplete_inputs advice on cancellation, got %q", canceledRes.Fix)
 	}
 }

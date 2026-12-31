@@ -112,7 +112,12 @@ func (opts *Options) repairHints(
 		h.Breaks = "The transition model may need updates to satisfy the original specification."
 	case reason == model.ReasonCounterexampleFound && failedInductive:
 		h.Triage = model.TriageSolverUnknown
-		h.Fix = "Run a bounded quint check from init to determine whether this state is reachable before editing invariants."
+		if inductiveInv != "" {
+			invArg := model.ShellArg(inductiveInv)
+			h.Fix = "Run a bounded check from init by rerunning with --invariants " + invArg + " in place of --inductive-invariant " + invArg + " to determine reachability before editing invariants."
+		} else {
+			h.Fix = "Run a bounded check from init by rerunning with --invariants in place of --inductive-invariant to determine reachability before editing invariants."
+		}
 		h.Breaks = "Bounded model checking explores only up to the chosen step depth."
 	case reason == model.ReasonCounterexampleFound:
 		h.Triage = model.TriageReachableViolation
@@ -124,6 +129,9 @@ func (opts *Options) repairHints(
 	case reason == model.ReasonSolverBudgetExhausted:
 		h.Fix = "Bound the state space, lower --max-steps, or split verification into smaller modules or properties."
 		h.Breaks = "A smaller bound checks fewer reachable states."
+	case reason == model.ReasonIncompleteInputs:
+		h.Fix = "Resolve the input, cancellation, or checker condition described in the summary, then rerun."
+		h.Breaks = "Providing missing inputs or fixing incomplete checker output may expose specification violations."
 	default:
 		h.Fix = "Fix the Quint specification syntax, imports, or checker diagnostics and re-verify."
 		h.Breaks = "Changing specification declarations or imports may require updating dependent modules."

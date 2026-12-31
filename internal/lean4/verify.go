@@ -70,10 +70,19 @@ type loadedProject struct {
 	toolchain            string
 }
 
+func hasDisallowedAxiomViolation(violations []AxiomViolation) bool {
+	for _, v := range violations {
+		if v.Kind == "sorry_axiom" || v.Kind == "unapproved_axiom" {
+			return true
+		}
+	}
+	return false
+}
+
 func (opts *Options) repairHints(
 	outcome model.CheckOutcome,
 	reason model.ReasonCode,
-	hasDrift, hasAxiomViolations, hasSorriesOrMeta, hasUnimported, hasModelChanges bool,
+	hasDrift, hasDisallowedAxioms, hasAxiomReportGap, hasSorriesOrMeta, hasUnimported, hasModelChanges bool,
 ) model.RepairHints {
 	if outcome.IsSatisfied() && !hasModelChanges {
 		return model.RepairHints{}
@@ -109,10 +118,14 @@ func (opts *Options) repairHints(
 		h.Triage = model.TriageSpecWeakened
 		h.Fix = "Restore the tracked base theorem signatures and remove any unapproved axioms."
 		h.Breaks = "Existing proofs may need updates to establish the original theorem statements."
-	case hasAxiomViolations:
+	case hasDisallowedAxioms:
 		h.Triage = model.TriageReachableViolation
 		h.Fix = "Eliminate unapproved or sorry axioms from the reported theorems, or restore the approved axiom list if authorized."
 		h.Breaks = "Removing custom axioms may require constructive proofs or additional lemmas."
+	case hasAxiomReportGap:
+		h.Triage = model.TriageSolverUnknown
+		h.Fix = "Inspect the Lean axiom audit output and build artifacts for missing or conflicting theorem reports, then rerun."
+		h.Breaks = "Rebuilding or cleaning stale artifacts may increase verification time."
 	case hasSorriesOrMeta:
 		h.Triage = model.TriageReachableViolation
 		h.Fix = "Replace sorry/admit placeholders and remove forbidden metaprogramming, init, or FFI constructs."
@@ -125,8 +138,11 @@ func (opts *Options) repairHints(
 		h.Fix = "Run lake build and #print axioms in a trusted environment with execution enabled."
 		h.Breaks = "This executes the external Lake and Lean toolchain on the project."
 	case reason == model.ReasonSolverBudgetExhausted:
-		h.Fix = "Split heavy proof tactics or increase the verification timeout so lake build and axiom checks complete."
-		h.Breaks = "Longer verification timeouts increase CI run duration."
+		h.Fix = "Split or simplify heavy proof targets and reduce tactic search cost, then rerun."
+		h.Breaks = "Refactoring proofs may require restructuring helper lemmas."
+	case reason == model.ReasonIncompleteInputs:
+		h.Fix = "Resolve the input, cancellation, or checker condition described in the summary, then rerun."
+		h.Breaks = "Fixing missing inputs or incomplete checker output may expose proof or audit failures."
 	default:
 		h.Fix = "Resolve the reported Lean build, witness, or project configuration diagnostics and re-verify."
 		h.Breaks = "Updating proof files or Lake configuration may require rebuilding dependent modules."
@@ -159,6 +175,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	var declsAudited, verifiedTheorems int
 	var witnessesVerified []string
 	var modelChanges []ModelChange
+	var sawRuntimeSorry bool
 
 	finalize := func(
 		outcome model.CheckOutcome,
@@ -209,8 +226,9 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 				outcome,
 				reason,
 				len(drift) > 0,
+				hasDisallowedAxiomViolation(axiomViolations),
 				len(axiomViolations) > 0,
-				len(headProj.sorries) > 0 || len(headProj.forbiddenMeta) > 0,
+				len(headProj.sorries) > 0 || len(headProj.forbiddenMeta) > 0 || sawRuntimeSorry,
 				len(modAudit.unimported) > 0,
 				len(modelChanges) > 0,
 			),
@@ -405,6 +423,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	}
 
 	if buildSawSorry || containsDeclarationUsesSorry(buildOut) {
+		sawRuntimeSorry = true
 		return failCert("lake build output reported declaration uses 'sorry' or 'admit'", buildOut, "")
 	}
 
@@ -453,6 +472,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 			return "", comb, &r
 		}
 		if isAxiomAudit && (sawSorry || containsDeclarationUsesSorry(out) || containsDeclarationUsesSorry(errOut)) {
+			sawRuntimeSorry = true
 			r := failCert("lean axiom check reported declaration uses 'sorry' or 'admit'", comb, "")
 			return "", comb, &r
 		}
