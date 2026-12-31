@@ -725,8 +725,21 @@ func TestParsePrintAxiomsOutput(t *testing.T) {
 func writeFakeLake(t *testing.T, script string) string {
 	t.Helper()
 	dir := t.TempDir()
+	fakeLibDir := filepath.Join(dir, "toolchain-lib")
+	if err := os.MkdirAll(fakeLibDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake toolchain-lib: %v", err)
+	}
+	escapedLib := strings.ReplaceAll(fakeLibDir, "'", "'\\''")
+	prelude := "if [ \"$#\" -eq 1 ] && [ \"$1\" = \"env\" ]; then\n" +
+		"  printf 'LEAN_PATH=%s\\n' '" + escapedLib + "'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$#\" -eq 3 ] && [ \"$1\" = \"env\" ] && [ \"$2\" = \"lean\" ] && [ \"$3\" = \"--print-libdir\" ]; then\n" +
+		"  printf '%s\\n' '" + escapedLib + "'\n" +
+		"  exit 0\n" +
+		"fi\n"
 	lakePath := filepath.Join(dir, "lake")
-	if err := testutil.WriteExecutableFile(lakePath, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+	if err := testutil.WriteExecutableFile(lakePath, []byte("#!/bin/sh\n"+prelude+script), 0o700); err != nil {
 		t.Fatalf("write fake lake: %v", err)
 	}
 	return lakePath

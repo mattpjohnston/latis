@@ -775,49 +775,52 @@ func isReservedToolchainRoot(seg string) bool {
 		strings.EqualFold(seg, "Lake")
 }
 
-// checkLakeToolchainShadowing inspects direct entries of Lake's build and
+func checkDirForReservedToolchainShadow(dir string, allowLeanSubdir bool) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect lake build directory %q: %w", dir, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if allowLeanSubdir && e.IsDir() && e.Type()&os.ModeSymlink == 0 && name == "lean" {
+			// Lake places Lean 4.15+ .olean outputs under .lake/build/lib/lean/,
+			// which is inspected directly in the next pass with allowLeanSubdir=false.
+			continue
+		}
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			if isReservedToolchainRoot(name) {
+				return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), name)
+			}
+			if e.IsDir() {
+				continue
+			}
+		}
+		for _, suffix := range []string{".olean.private", ".olean.server", ".olean"} {
+			if base, ok := strings.CutSuffix(name, suffix); ok {
+				if isReservedToolchainRoot(base) {
+					return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), base)
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// checkLakeToolchainShadowing inspects direct entries of Lake's default build and
 // package output directories for artifacts that would shadow the Lean toolchain
 // namespaces (Lean, Init, Std, Lake) ahead of the toolchain on LEAN_PATH.
 func checkLakeToolchainShadowing(workDir string) error {
-	checkLibDir := func(dir string, allowLeanSubdir bool) error {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return fmt.Errorf("inspect lake build directory %q: %w", dir, err)
+	checkPair := func(base string) error {
+		if err := checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib"), true); err != nil {
+			return err
 		}
-		for _, e := range entries {
-			name := e.Name()
-			if allowLeanSubdir && e.IsDir() && e.Type()&os.ModeSymlink == 0 && name == "lean" {
-				// Lake places Lean 4.15+ .olean outputs under .lake/build/lib/lean/,
-				// which is inspected directly in the next pass with allowLeanSubdir=false.
-				continue
-			}
-			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
-				if isReservedToolchainRoot(name) {
-					return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), name)
-				}
-				if e.IsDir() {
-					continue
-				}
-			}
-			for _, suffix := range []string{".olean.private", ".olean.server", ".olean"} {
-				if base, ok := strings.CutSuffix(name, suffix); ok {
-					if isReservedToolchainRoot(base) {
-						return fmt.Errorf("lake build artifact %q shadows reserved Lean toolchain namespace %q", filepath.Join(dir, name), base)
-					}
-					break
-				}
-			}
-		}
-		return nil
+		return checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib", "lean"), false)
 	}
-
-	if err := checkLibDir(filepath.Join(workDir, ".lake", "build", "lib"), true); err != nil {
-		return err
-	}
-	if err := checkLibDir(filepath.Join(workDir, ".lake", "build", "lib", "lean"), false); err != nil {
+	if err := checkPair(workDir); err != nil {
 		return err
 	}
 
@@ -833,11 +836,92 @@ func checkLakeToolchainShadowing(workDir string) error {
 		if !pkg.IsDir() && pkg.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		if err := checkLibDir(filepath.Join(pkgRoot, pkg.Name(), ".lake", "build", "lib"), true); err != nil {
+		if err := checkPair(filepath.Join(pkgRoot, pkg.Name())); err != nil {
 			return err
 		}
-		if err := checkLibDir(filepath.Join(pkgRoot, pkg.Name(), ".lake", "build", "lib", "lean"), false); err != nil {
-			return err
+	}
+	return nil
+}
+
+func resolveEvalOrAbs(baseDir, raw string) (string, error) {
+	p := raw
+	if !filepath.IsAbs(p) && baseDir != "" {
+		p = filepath.Join(baseDir, p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if eval, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		return filepath.Clean(eval), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+// checkLakeRuntimeLeanPath audits every directory on Lake's runtime LEAN_PATH
+// (from `lake env`) against the verified toolchain library directory (from
+// `lake env lean --print-libdir`). This catches custom buildDir, packagesDir,
+// leanLibDir, and path-dependency outputs outside default `.lake/build/lib`.
+func checkLakeRuntimeLeanPath(workDir, envStdout, libdirStdout string) error {
+	var libdirLines []string
+	for _, line := range strings.Split(normalizeOutput(libdirStdout), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			libdirLines = append(libdirLines, trimmed)
+		}
+	}
+	if len(libdirLines) != 1 {
+		return fmt.Errorf("lake env lean --print-libdir returned %d non-empty lines (want 1)", len(libdirLines))
+	}
+	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+	if err != nil {
+		return fmt.Errorf("resolve project directory %q: %w", workDir, err)
+	}
+	resolvedLibDir, err := resolveEvalOrAbs(resolvedWorkDir, libdirLines[0])
+	if err != nil {
+		return fmt.Errorf("resolve lean --print-libdir %q: %w", libdirLines[0], err)
+	}
+	toolchainInfo, err := os.Stat(resolvedLibDir)
+	if err != nil || !toolchainInfo.IsDir() {
+		return fmt.Errorf("lean --print-libdir %q is not an accessible directory", libdirLines[0])
+	}
+	if rel, relErr := filepath.Rel(resolvedWorkDir, resolvedLibDir); relErr == nil &&
+		rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("lean --print-libdir %q resolves inside project directory %q", libdirLines[0], workDir)
+	}
+
+	var entries []string
+	for _, line := range strings.Split(normalizeOutput(envStdout), "\n") {
+		val, ok := strings.CutPrefix(line, "LEAN_PATH=")
+		if !ok {
+			continue
+		}
+		for _, rawDir := range filepath.SplitList(val) {
+			if rawDir != "" {
+				entries = append(entries, rawDir)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return errors.New("lake env reported no non-empty LEAN_PATH entries")
+	}
+
+	for _, rawDir := range entries {
+		dir := rawDir
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(resolvedWorkDir, dir)
+		}
+		fi, statErr := os.Stat(dir)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("inspect LEAN_PATH entry %q: %w", rawDir, statErr)
+		}
+		if os.SameFile(fi, toolchainInfo) {
+			continue
+		}
+		if shadowErr := checkDirForReservedToolchainShadow(dir, false); shadowErr != nil {
+			return shadowErr
 		}
 	}
 	return nil

@@ -10,7 +10,18 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/model"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
+
+func writeRawFakeLake(t *testing.T, script string) string {
+	t.Helper()
+	dir := t.TempDir()
+	lakePath := filepath.Join(dir, "lake")
+	if err := testutil.WriteExecutableFile(lakePath, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatalf("write raw fake lake: %v", err)
+	}
+	return lakePath
+}
 
 func TestFullTreeModuleImportCompleteness(t *testing.T) {
 	t.Parallel()
@@ -657,6 +668,165 @@ exit 1
 				}
 			})
 		}
+
+		// Layer 3: Runtime LEAN_PATH audit (lake env + lake env lean --print-libdir) catches
+		// custom buildDir / packagesDir / leanLibDir outputs outside hardcoded .lake/build/lib.
+		t.Run("runtime LEAN_PATH catches custom buildDir shadow artifacts and invalid env/libdir", func(t *testing.T) {
+			t.Parallel()
+			fakeToolchainLib := filepath.Join(t.TempDir(), "toolchain-lib")
+			if err := os.MkdirAll(fakeToolchainLib, 0o755); err != nil {
+				t.Fatalf("mkdir fakeToolchainLib: %v", err)
+			}
+
+			// Case 1: buildDir = "out" with out/lib/Lean.olean (4.14.0 layout) -> fails closed.
+			for _, tc := range []struct {
+				name        string
+				leanPathRel string
+				artifactRel string
+				isDir       bool
+			}{
+				{name: "4.14 out/lib/Lean.olean", leanPathRel: "././out/lib", artifactRel: "out/lib/Lean.olean"},
+				{name: "4.14 out/lib/Lean dir", leanPathRel: "././out/lib", artifactRel: "out/lib/Lean", isDir: true},
+				{name: "4.37 out/lib/lean/Lean.olean", leanPathRel: "out/lib/lean", artifactRel: "out/lib/lean/Lean.olean"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					dir := writeLeanProjectFixture(t, map[string]string{
+						"lakefile.toml": "name = \"demo\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Demo\"\n",
+						"Demo.lean":     "theorem ok : True := trivial\n",
+					})
+					fullArt := filepath.Join(dir, filepath.FromSlash(tc.artifactRel))
+					if tc.isDir {
+						if err := os.MkdirAll(fullArt, 0o755); err != nil {
+							t.Fatalf("mkdir %s: %v", tc.artifactRel, err)
+						}
+					} else {
+						if err := os.MkdirAll(filepath.Dir(fullArt), 0o755); err != nil {
+							t.Fatalf("mkdir parent: %v", err)
+						}
+						if err := os.WriteFile(fullArt, []byte("fake"), 0o600); err != nil {
+							t.Fatalf("write %s: %v", tc.artifactRel, err)
+						}
+					}
+					lakeBin := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=%s:%s\n' '`+tc.leanPathRel+`' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+echo "SHOULD_NOT_RUN" >&2
+exit 1
+`)
+					res := lean4.VerifyProject(ctx, lean4.Options{
+						ProjectDir: dir,
+						LookPath:   func(string) (string, error) { return lakeBin, nil },
+					})
+					if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+						t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+					}
+					if !strings.Contains(res.Summary, "shadows reserved Lean toolchain namespace") {
+						t.Errorf("%s: summary = %q, want toolchain shadow message", tc.name, res.Summary)
+					}
+					if strings.Contains(res.BuildOutput, "SHOULD_NOT_RUN") {
+						t.Errorf("%s: stdin audit should not run after LEAN_PATH shadow failure", tc.name)
+					}
+				})
+			}
+
+			// Case 2: --print-libdir pointing inside workDir -> fails closed.
+			inProjDir := writeLeanProjectFixture(t, map[string]string{
+				"Demo.lean": "theorem ok : True := trivial\n",
+			})
+			fakeInsideLib := filepath.Join(inProjDir, "out", "lib")
+			if err := os.MkdirAll(fakeInsideLib, 0o755); err != nil {
+				t.Fatalf("mkdir fakeInsideLib: %v", err)
+			}
+			insideLibLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=%s\n' '`+fakeInsideLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeInsideLib+`'
+  exit 0
+fi
+exit 1
+`)
+			insideRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: inProjDir,
+				LookPath:   func(string) (string, error) { return insideLibLake, nil },
+			})
+			if insideRes.Outcome != model.OutcomeFailed || insideRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("--print-libdir inside workDir: got (%q, %q, %q), want (failed, certificate_invalid)", insideRes.Outcome, insideRes.ReasonCode, insideRes.Summary)
+			}
+
+			// Case 3: lake env missing LEAN_PATH -> fails closed.
+			missingEnvLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'PATH=/usr/bin\n'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+exit 1
+`)
+			missingRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: inProjDir,
+				LookPath:   func(string) (string, error) { return missingEnvLake, nil },
+			})
+			if missingRes.Outcome != model.OutcomeFailed || missingRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("lake env missing LEAN_PATH: got (%q, %q, %q), want (failed, certificate_invalid)", missingRes.Outcome, missingRes.ReasonCode, missingRes.Summary)
+			}
+
+			// Case 4: Clean buildDir = "out" with out/lib/Demo.olean and out/lib/Demo/Lean.olean -> passes (proven).
+			cleanOutDir := writeLeanProjectFixture(t, map[string]string{
+				"lakefile.toml":  "name = \"demo\"\nbuildDir = \"out\"\n[[lean_lib]]\nname = \"Demo\"\n",
+				"Demo.lean":      "import Demo.Lean\ntheorem demo_ok : True := sub_ok\n",
+				"Demo/Lean.lean": "theorem sub_ok : True := trivial\n",
+			})
+			if err := os.MkdirAll(filepath.Join(cleanOutDir, "out", "lib", "Demo"), 0o755); err != nil {
+				t.Fatalf("mkdir clean out/lib/Demo: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cleanOutDir, "out", "lib", "Demo.olean"), []byte("ok"), 0o600); err != nil {
+				t.Fatalf("write Demo.olean: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cleanOutDir, "out", "lib", "Demo", "Lean.olean"), []byte("ok"), 0o600); err != nil {
+				t.Fatalf("write Demo/Lean.olean: %v", err)
+			}
+			cleanOutLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=././out/lib:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'demo_ok' does not depend on any axioms"
+echo "'sub_ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=2 declarations=2"
+fi
+`)
+			cleanOutRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: cleanOutDir,
+				LookPath:   func(string) (string, error) { return cleanOutLake, nil },
+			})
+			if cleanOutRes.Outcome != model.OutcomeProven || cleanOutRes.TheoremsChecked != 2 {
+				t.Fatalf("clean buildDir=out: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
+					cleanOutRes.Outcome, cleanOutRes.ReasonCode, cleanOutRes.TheoremsChecked, cleanOutRes.Summary)
+			}
+		})
 	})
 }
 
