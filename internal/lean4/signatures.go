@@ -1890,6 +1890,9 @@ var forbiddenLakeConfigKeys = map[string]bool{
 	"weakLeancArgs":     true,
 	"moreLeanArgs":      true,
 	"weakLeanArgs":      true,
+	"toLeanConfig":      true,
+	"LeanConfig":        true,
+	"PackageDecl":       true,
 }
 
 func scanLakefileTOMLStripped(relPath string, src []byte) ([]ForbiddenConstruct, string, error) {
@@ -1950,7 +1953,7 @@ func scanLakefileTOMLStripped(relPath string, src []byte) ([]ForbiddenConstruct,
 			return nil, "", valErr
 		}
 		i = endIdx
-		if err := walkTOMLInlineTables(relPath, val, lineNo, func(rawK, _ string) error {
+		if err := walkTOMLInlineTables(relPath, val, lineNo, 0, func(rawK, _ string) error {
 			return checkKey(lineNo, rawK)
 		}); err != nil {
 			return nil, "", err
@@ -2504,7 +2507,7 @@ func scanLakefileLines(relPath, stripped string, origLines []string) []Forbidden
 				record(kw)
 			}
 		}
-		for _, flag := range []string{"load-dynlib", "--plugin"} {
+		for _, flag := range []string{"load-dyn", "--plug"} {
 			if strings.Contains(line, flag) {
 				record(flag)
 			}

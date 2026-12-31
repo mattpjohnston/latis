@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/model"
@@ -2621,6 +2622,46 @@ fi
 				lakefile: "lakefile.toml",
 				content:  "name = \"demo\"\nlean_lib = [{ name = \"Demo\", note = \"\"\"\n\"\"\", buildDir = \"../prebuilt\" }]\n",
 			},
+			{
+				name:     "toml_triple_double_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"\"\"../prebuilt\"\"\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_triple_single_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = '''../prebuilt'''\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_concatenated_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"a\" .. \"b\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_triple_double_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"\"\"../prebuilt\"\"\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_triple_single_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = '''../prebuilt'''\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "toml_workspace_require_concatenated_quoted_buildDir",
+				lakefile: "lakefile.toml",
+				content:  "name = \"demo\"\nbuildDir = \"a\" .. \"b\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+			},
+			{
+				name:     "lean_newline_separated_fun_buildDir_shorthand",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg : System.FilePath → PackageConfig :=\n  fun buildDir => {\n    name := `demo\n    buildDir\n  }\npackage demo\nlean_lib Demo\n",
+			},
+			{
+				name:     "lean_workspace_require_newline_separated_fun_buildDir_shorthand",
+				lakefile: "lakefile.lean",
+				content:  "import Lake\nopen Lake DSL\ndef mkCfg : System.FilePath → PackageConfig :=\n  fun buildDir => {\n    name := `demo\n    buildDir\n  }\npackage demo\nrequire dep from \"../dep\"\nlean_lib Demo\n",
+			},
 		}
 		for _, tc := range badDirCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -3073,6 +3114,42 @@ fi
 		}
 		if !strings.Contains(res.Summary, "refusing to execute lean inside project directory") {
 			t.Errorf("summary = %q, want refusing to execute lean inside project directory", res.Summary)
+		}
+	})
+
+	t.Run("deeply nested TOML inline tables fail closed rapidly", func(t *testing.T) {
+		t.Parallel()
+		const nestCount = 32000
+		var b strings.Builder
+		b.Grow(nestCount*4 + 64)
+		b.WriteString("name = \"demo\"\nx = ")
+		for range nestCount {
+			b.WriteString("{a=")
+		}
+		b.WriteString("1")
+		for range nestCount {
+			b.WriteByte('}')
+		}
+		b.WriteString("\n[[lean_lib]]\nname = \"Demo\"\n")
+
+		projDir := writeLeanProjectFixture(t, map[string]string{
+			"lakefile.toml": b.String(),
+			"Demo.lean":     "theorem ok : True := trivial\n",
+		})
+		start := time.Now()
+		res := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: projDir,
+			NoExec:     true,
+		})
+		elapsed := time.Since(start)
+		if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
+			t.Fatalf("deeply nested TOML: got (%q, %q, %q), want (failed, certificate_invalid)", res.Outcome, res.ReasonCode, res.Summary)
+		}
+		if !strings.Contains(res.Summary, "nesting depth") {
+			t.Errorf("summary = %q, want nesting depth error", res.Summary)
+		}
+		if elapsed > time.Second {
+			t.Errorf("deeply nested TOML took %v, want < 1s", elapsed)
 		}
 	})
 }

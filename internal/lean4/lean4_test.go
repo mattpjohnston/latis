@@ -1893,6 +1893,55 @@ fi
 					"Demo.lean":     "theorem ok : True := trivial\n",
 				},
 			},
+			{
+				name: "lakefile_lean_positional_LeanConfig_mk",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\ndef cfg := LeanConfig.mk .release #[] #[] #[\"--load-dynli=./fixture.dat\"]\npackage demo\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_toLeanConfig_field",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  toLeanConfig := default\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_PackageDecl_attr_abbrev",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\n@[«package»] abbrev _package : PackageDecl := default\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_abbreviated_load_dyn_flag",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreServerArgs = [\"--load-dyn=./fixture.dat\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_abbreviated_plug_flag",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreServerArgs = [\"--plug=./fixture.dat\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_abbreviated_load_dyn_flag",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreServerArgs := #[\"--load-dyn=./fixture.dat\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_abbreviated_plug_flag",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreServerArgs := #[\"--plug=./fixture.dat\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

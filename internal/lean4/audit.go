@@ -155,19 +155,8 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 	if err != nil {
 		return lakeProjectConfig{}, fmt.Errorf("parse %s targets: %w", relPath, err)
 	}
-	braceDepth := 0
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.kind == tokPunct && tok.text == "{" {
-			braceDepth++
-			continue
-		}
-		if tok.kind == tokPunct && tok.text == "}" {
-			if braceDepth > 0 {
-				braceDepth--
-			}
-			continue
-		}
 		if tok.kind != tokIdent || (i > 0 && tokens[i-1].kind == tokPunct && tokens[i-1].text == ".") {
 			continue
 		}
@@ -179,27 +168,15 @@ func parseLakefileLeanConfig(relPath string, data []byte, dirsOnly bool) (lakePr
 		if !isLakeDirConfigKey(last) {
 			continue
 		}
-		if i+1 < len(tokens) && tokens[i+1].kind == tokPunct {
-			switch tokens[i+1].text {
-			case ":=":
-				nextIdx, _, dirErr := parseLakeLeanDirField(relPath, tokens, i, last)
-				if dirErr != nil {
-					return lakeProjectConfig{}, dirErr
-				}
-				i = nextIdx - 1
-				continue
-			case ":":
-				return lakeProjectConfig{}, fmt.Errorf("unsupported typed %s field in %s at line %d", last, relPath, tok.line)
+		if i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == ":=" {
+			nextIdx, _, dirErr := parseLakeLeanDirField(relPath, tokens, i, last)
+			if dirErr != nil {
+				return lakeProjectConfig{}, dirErr
 			}
+			i = nextIdx - 1
+			continue
 		}
-		if len(segs) == 1 && braceDepth > 0 && i > 0 && i+1 < len(tokens) {
-			prev, next := tokens[i-1], tokens[i+1]
-			prevOK := (prev.kind == tokPunct && (prev.text == "{" || prev.text == ",")) ||
-				(prev.kind == tokIdent && !prev.isGuillemet && prev.text == "with")
-			if prevOK && next.kind == tokPunct && (next.text == "," || next.text == "}") {
-				return lakeProjectConfig{}, fmt.Errorf("unsupported shorthand %s field in %s at line %d", last, relPath, tok.line)
-			}
-		}
+		return lakeProjectConfig{}, fmt.Errorf("unsupported %s expression in %s at line %d", last, relPath, tok.line)
 	}
 
 	var cfg lakeProjectConfig
@@ -625,9 +602,12 @@ func splitTOMLDottedKey(raw string) ([]string, bool) {
 	return parts, true
 }
 
+const maxTOMLNestingDepth = 64
+
 // readTOMLValueLines accumulates a TOML assignment value across multiline
 // strings and []/{} delimiters until both quote state and bracket stack close,
-// failing closed on EOF with unclosed strings/brackets or unmatched closers.
+// failing closed on EOF with unclosed strings/brackets, unmatched closers, or
+// nesting exceeding maxTOMLNestingDepth.
 func readTOMLValueLines(relPath string, lines []string, startIdx int, rawVal string) (val string, endIdx int, spannedLines bool, err error) {
 	var buf strings.Builder
 	var stack []byte
@@ -652,6 +632,9 @@ func readTOMLValueLines(relPath string, lines []string, startIdx int, rawVal str
 			switch part[i] {
 			case '[', '{':
 				stack = append(stack, part[i])
+				if len(stack) > maxTOMLNestingDepth {
+					return "", idx, idx > startIdx, fmt.Errorf("TOML nesting depth exceeds limit of %d in %s at line %d", maxTOMLNestingDepth, relPath, idx+1)
+				}
 			case ']':
 				if len(stack) == 0 || stack[len(stack)-1] != '[' {
 					return "", idx, idx > startIdx, fmt.Errorf("unmatched closing delimiter in %s at line %d", relPath, idx+1)
@@ -679,8 +662,11 @@ func readTOMLValueLines(relPath string, lines []string, startIdx int, rawVal str
 
 // walkTOMLInlineTables walks every { ... } inline table inside val (outside
 // quoted strings, recursively), invoking visit on each key=value pair and
-// failing closed on any unclosed or malformed inline table.
-func walkTOMLInlineTables(relPath, val string, lineNo int, visit func(rawK, rawV string) error) error {
+// failing closed on any unclosed, malformed, or overly nested inline table.
+func walkTOMLInlineTables(relPath, val string, lineNo, depth int, visit func(rawK, rawV string) error) error {
+	if depth > maxTOMLNestingDepth {
+		return fmt.Errorf("TOML inline table nesting depth exceeds limit of %d in %s at line %d", maxTOMLNestingDepth, relPath, lineNo)
+	}
 	var quote byte
 	var ml bool
 	for i := 0; i < len(val); {
@@ -710,7 +696,7 @@ func walkTOMLInlineTables(relPath, val string, lineNo int, visit func(rawK, rawV
 				if err := visit(rawK, trimmedV); err != nil {
 					return err
 				}
-				if err := walkTOMLInlineTables(relPath, trimmedV, lineNo, visit); err != nil {
+				if err := walkTOMLInlineTables(relPath, trimmedV, lineNo, depth+1, visit); err != nil {
 					return err
 				}
 			}
@@ -795,7 +781,7 @@ func parseLakefileTOMLConfigFromStripped(relPath, stripped string, dirsOnly bool
 		}
 
 		// Always validate directory keys inside any inline table across all keys/sections (including dirsOnly).
-		if inlineErr := walkTOMLInlineTables(relPath, val, lineNo, func(rawK, rawV string) error {
+		if inlineErr := walkTOMLInlineTables(relPath, val, lineNo, 0, func(rawK, rawV string) error {
 			kSegs, kOK := splitTOMLDottedKey(rawK)
 			if !kOK || len(kSegs) == 0 {
 				return fmt.Errorf("malformed inline table key %q in %s at line %d", rawK, relPath, lineNo)
@@ -1021,11 +1007,47 @@ func applyTOMLTargetField(relPath string, target *lakeTarget, key, val string, d
 
 func parseTOMLStringValue(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' && !strings.ContainsRune(s[1:len(s)-1], '\'') {
-		return s[1 : len(s)-1], true
+	if strings.HasPrefix(s, `"""`) || strings.HasPrefix(s, `'''`) {
+		return "", false
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		inner := s[1 : len(s)-1]
+		if strings.ContainsAny(inner, "'\r\n") {
+			return "", false
+		}
+		return inner, true
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return unquoteLeanStringToken(s)
+		inner := s[1 : len(s)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			c := inner[i]
+			if c == '"' || c == '\n' || c == '\r' {
+				return "", false
+			}
+			if c == '\\' {
+				if i+1 >= len(inner) {
+					return "", false
+				}
+				i++
+				switch inner[i] {
+				case '\\', '"', '\'':
+					b.WriteByte(inner[i])
+				case 'n':
+					b.WriteByte('\n')
+				case 't':
+					b.WriteByte('\t')
+				case 'r':
+					b.WriteByte('\r')
+				default:
+					return "", false
+				}
+				continue
+			}
+			b.WriteByte(c)
+		}
+		return b.String(), true
 	}
 	return "", false
 }
