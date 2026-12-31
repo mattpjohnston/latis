@@ -736,7 +736,7 @@ func writeFakeLake(t *testing.T, script string) string {
 	if err := testutil.WriteExecutableFile(filepath.Join(dir, "lean"), []byte("#!/bin/sh\nexec '"+escapedLake+"' env lean \"$@\"\n"), 0o700); err != nil {
 		t.Fatalf("write fake sibling lean: %v", err)
 	}
-	prelude := "if [ \"$#\" -eq 1 ] && [ \"$1\" = \"env\" ]; then\n" +
+	prelude := "if { [ \"$#\" -eq 1 ] && [ \"$1\" = \"env\" ]; } || { [ \"$#\" -eq 2 ] && [ \"$1\" = \"-R\" ] && [ \"$2\" = \"env\" ]; }; then\n" +
 		"  printf 'LEAN_PATH=%s\\n' '" + escapedLib + "'\n" +
 		"  exit 0\n" +
 		"fi\n" +
@@ -1681,6 +1681,118 @@ fi
 					"Demo.lean":     "theorem ok : True := trivial\n",
 				},
 			},
+			{
+				name: "lakefile_toml_plugins",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nplugins = [\"Plug:shared\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_plugins",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  plugins := #[`Plug]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_dynlibs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\ndynlibs = [\"Plug:shared\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_dynlibs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  dynlibs := #[`Plug]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_precompileImports",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nprecompileImports = true\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_precompileImports",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  precompileImports := true\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLinkArgs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLinkArgs = [\"-Lout/lib\", \"-levil\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLinkArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLinkArgs := #[\"-Lout/lib\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_weakLinkArgs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nweakLinkArgs = [\"-Lout/lib\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_weakLinkArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  weakLinkArgs := #[\"-Lout/lib\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLinkObjs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLinkObjs = [\"evil\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLinkObjs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLinkObjs := #[evil]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLinkLibs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLinkLibs = [\"evil\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLinkLibs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLinkLibs := #[evil]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_moreLeancArgs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nmoreLeancArgs = [\"-include\", \"evil.h\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLeancArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLeancArgs := #[\"-include\", \"evil.h\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1714,8 +1826,8 @@ fi
 
 		// Comments, char literals, and legitimate 4-/5-quote TOML multiline strings must not trigger false positives.
 		cleanDir := writeLeanProjectFixture(t, map[string]string{
-			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules extern_lib load-dynlib --plugin \\u0054\nname = \"elaborate\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
-			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules extern_lib load-dynlib --plugin in a real comment\npackage demo\n",
+			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs \\u0054\nname = \"elaborate\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
+			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs in a real comment\npackage demo\n",
 			"Demo.lean":     "-- debug.skipKernelTC #eval #exit run_tac by_elab\ntheorem ok : True := trivial\n",
 		})
 		cleanRes := lean4.VerifyProject(ctx, lean4.Options{

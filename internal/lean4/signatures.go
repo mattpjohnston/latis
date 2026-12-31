@@ -2411,7 +2411,12 @@ func scanLakefileLines(relPath, stripped string, origLines []string) []Forbidden
 		if containsHashEval(line) {
 			record("#eval")
 		}
-		for _, kw := range []string{"run_cmd", "elab", "macro", "precompileModules", "extern_lib"} {
+		for _, kw := range []string{
+			"run_cmd", "elab", "macro",
+			"precompileModules", "extern_lib",
+			"plugins", "dynlibs", "precompileImports",
+			"moreLinkArgs", "weakLinkArgs", "moreLinkObjs", "moreLinkLibs", "moreLeancArgs",
+		} {
 			if containsASCIIWord(line, kw) {
 				record(kw)
 			}
