@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -244,46 +245,41 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	failCert := func(msg, out, digest string) Result {
 		return finalize(model.OutcomeFailed, model.ReasonCertificateInvalid, msg, headProj.toolchain, len(headProj.files), 0, nil, nil, nil, out, false, nil, digest)
 	}
-	failStatic := func(msg string) Result {
-		return failCert(msg, "", computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil))
-	}
+	var staticErr string
 	if len(headProj.forbiddenMeta) > 0 {
 		first := headProj.forbiddenMeta[0]
-		summary := fmt.Sprintf("forbidden metaprogramming/init construct %q found in %s:%d", first.Token, first.File, first.Line)
+		staticErr = fmt.Sprintf("forbidden metaprogramming/init construct %q found in %s:%d", first.Token, first.File, first.Line)
 		if first.Snippet != "" {
-			summary = fmt.Sprintf("%s (%s)", summary, first.Snippet)
+			staticErr = fmt.Sprintf("%s (%s)", staticErr, first.Snippet)
 		}
 		if len(headProj.forbiddenMeta) > 1 {
-			summary = fmt.Sprintf("%s (+%d more)", summary, len(headProj.forbiddenMeta)-1)
+			staticErr = fmt.Sprintf("%s (+%d more)", staticErr, len(headProj.forbiddenMeta)-1)
 		}
-		return failStatic(summary)
 	}
-
-	if len(headProj.files) == 0 {
+	if staticErr == "" && len(headProj.files) == 0 {
 		return finalize(
 			model.OutcomeUnknown, model.ReasonIncompleteInputs,
 			"no .lean files found in project",
 			headProj.toolchain, 0, 0, nil, nil, nil, "", false, []string{"no_lean_files"}, "",
 		)
 	}
-
-	// Step C2: Enforce full-tree module import completeness statically (before NoExec or lake).
-	if modAudit.errDetail != "" {
-		return failStatic(modAudit.errDetail)
+	// Step C2 & C3: Enforce full-tree module import completeness and preliminary witness check statically.
+	if staticErr == "" && modAudit.errDetail != "" {
+		staticErr = modAudit.errDetail
 	}
-	if len(modAudit.unimported) > 0 {
+	if staticErr == "" && len(modAudit.unimported) > 0 {
 		parts := make([]string, len(modAudit.unimported))
 		for i, u := range modAudit.unimported {
 			parts[i] = fmt.Sprintf("%s (%s)", u.Module, u.File)
 		}
-		return failStatic(fmt.Sprintf("unimported Lean module(s) not reachable from verified root(s) [%s]: %s",
-			strings.Join(modAudit.rootModules, ", "), strings.Join(parts, ", ")))
+		staticErr = fmt.Sprintf("unimported Lean module(s) not reachable from verified root(s) [%s]: %s",
+			strings.Join(modAudit.rootModules, ", "), strings.Join(parts, ", "))
 	}
-
-	// Step C3: Preliminary static check for --require-witnesses (authoritative
-	// elaborated Expr witness verification runs in Lean's Environment in Step G1).
-	if opts.RequireWitnesses && !hasStaticWitnessCandidate(headProj.decls) {
-		return failStatic("--require-witnesses enabled: no public unconditional witness theorem candidate found")
+	if staticErr == "" && opts.RequireWitnesses && !hasStaticWitnessCandidate(headProj.decls) {
+		staticErr = "--require-witnesses enabled: no public unconditional witness theorem candidate found"
+	}
+	if staticErr != "" {
+		return failCert(staticErr, "", computeEvidenceDigest(headProj, approvedAxioms, nil, modAudit, nil))
 	}
 
 	// Step D: Respect NoExec after static anti-drift, sorry/admit, module completeness, and witness checks.
@@ -365,114 +361,121 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	if shadowErr := checkLakeToolchainShadowing(workDir); shadowErr != nil {
 		return failCert(shadowErr.Error(), buildOut, "")
 	}
-	runLakeEnvProbe := func(label string, checkStdoutErr bool, args ...string) (string, *Result) {
-		out, errOut, ioTruncated, _, cmdErr := runBoundedStdio(runCtx, workDir, "", lakePath, args...)
+	leanExe := "lean"
+	if runtime.GOOS == "windows" {
+		leanExe = "lean.exe"
+	}
+	trustedLeanPath, leanResolveErr := resolveTrustedToolOutsideWorkDir(workDir, filepath.Join(filepath.Dir(lakePath), leanExe), "lean", lookPath)
+	if leanResolveErr != nil {
+		return failCert(fmt.Sprintf("resolve trusted lean executable: %v", leanResolveErr), buildOut, "")
+	}
+
+	// Unified Lake subprocess runner for env probes and stdin axiom audits.
+	runLakeSubcmd := func(label, stdinData, timeoutTag string, checkStdoutErr, isAxiomAudit, allowExit1Unset bool, args ...string) (stdout, combined string, early *Result) {
+		out, errOut, ioTruncated, sawSorry, cmdErr := runBoundedStdio(runCtx, workDir, stdinData, lakePath, args...)
 		comb := joinNonEmpty(buildOut, out, errOut)
 		if errors.Is(ctx.Err(), context.Canceled) {
-			r := finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				fmt.Sprintf("lean4 verification canceled during %s", label),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, nil, "",
-			)
-			return "", &r
+			cancelLabel := label
+			if isAxiomAudit {
+				cancelLabel = "axiom check"
+			}
+			r := finalize(model.OutcomeError, model.ReasonIncompleteInputs,
+				fmt.Sprintf("lean4 verification canceled during %s", cancelLabel),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, nil, "")
+			return "", comb, &r
 		}
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			r := finalize(
-				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
+			r := finalize(model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
 				fmt.Sprintf("%s timed out after %s", label, timeout),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{"lean_env_timeout"}, "",
-			)
-			return "", &r
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{timeoutTag}, "")
+			return "", comb, &r
+		}
+		if isAxiomAudit && (sawSorry || containsDeclarationUsesSorry(out) || containsDeclarationUsesSorry(errOut)) {
+			r := failCert("lean axiom check reported declaration uses 'sorry' or 'admit'", comb, "")
+			return "", comb, &r
 		}
 		errCheckText := errOut
 		if checkStdoutErr {
 			errCheckText = joinNonEmpty(errOut, out)
 		}
-		var failMsg string
-		switch {
-		case firstLeanErrorLine(errCheckText) != "":
-			failMsg = errorLineSummary(label, cmdErr, firstLeanErrorLine(errCheckText))
-		case cmdErr != nil:
-			failMsg = fmt.Sprintf("%s failed: %v", label, cmdErr)
-		case ioTruncated:
-			failMsg = fmt.Sprintf("%s output exceeded max capture size of %d bytes", label, maxCapturedCmdBytes)
-		}
-		if failMsg != "" {
-			r := failCert(failMsg, comb, "")
-			return "", &r
-		}
-		return out, nil
-	}
-	envOut, envEarly := runLakeEnvProbe("lake env", false, "env")
-	if envEarly != nil {
-		return *envEarly
-	}
-	libdirOut, libdirEarly := runLakeEnvProbe("lake env lean --print-libdir", true, "env", "lean", "--print-libdir")
-	if libdirEarly != nil {
-		return *libdirEarly
-	}
-	if leanPathErr := checkLakeRuntimeLeanPath(workDir, envOut, libdirOut); leanPathErr != nil {
-		return failCert(leanPathErr.Error(), buildOut, "")
-	}
-
-	// Step G1: Ephemeral all-declaration transitive axiom audit via `lake env lean --stdin`
-	// importing all verified project modules and sweeping Lean.collectAxioms across all
-	// declarations (including private theorems/lemmas/defs and generated helpers).
-	runStdinAudit := func(script string) (stdout, combined string, early *Result) {
-		out, errOut, ioTruncated, sawSorry, leanErr := runBoundedStdio(runCtx, workDir, script, lakePath, "env", "lean", "--stdin")
-		comb := joinNonEmpty(buildOut, out, errOut)
-		if errors.Is(ctx.Err(), context.Canceled) {
-			r := finalize(
-				model.OutcomeError, model.ReasonIncompleteInputs,
-				"lean4 verification canceled during axiom check",
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, nil, "",
-			)
-			return "", comb, &r
-		}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			r := finalize(
-				model.OutcomeUnknown, model.ReasonSolverBudgetExhausted,
-				fmt.Sprintf("lake env lean axiom check timed out after %s", timeout),
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{"lean_axiom_timeout"}, "",
-			)
-			return "", comb, &r
-		}
-		if sawSorry || containsDeclarationUsesSorry(out) || containsDeclarationUsesSorry(errOut) {
-			r := failCert("lean axiom check reported declaration uses 'sorry' or 'admit'", comb, "")
-			return "", comb, &r
-		}
-		// Lean writes diagnostics to stdout as well as stderr.
-		if errLine := firstLeanErrorLine(joinNonEmpty(errOut, out)); errLine != "" {
-			r := failCert(errorLineSummary("lean axiom check", leanErr, errLine), comb, "")
-			return "", comb, &r
-		}
-		if errors.Is(leanErr, exec.ErrWaitDelay) {
-			if captured := capturedAxiomViolations(out, approvedAxioms); len(captured) > 0 {
-				r := finalize(
-					model.OutcomeFailed, model.ReasonCertificateInvalid,
-					fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(captured), captured[0].Detail),
-					headProj.toolchain, len(headProj.files), 0, nil, captured, nil, comb, false, nil, "",
-				)
-				return "", comb, &r
+		if errLine := firstLeanErrorLine(errCheckText); errLine != "" {
+			errLabel := label
+			if isAxiomAudit {
+				errLabel = "lean axiom check"
 			}
-			r := finalize(
-				model.OutcomeUnknown, model.ReasonIncompleteInputs,
-				"lake env lean axiom check exited 0 but output pipes remained open past wait delay",
-				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{"incomplete_checker_output"}, "",
-			)
+			r := failCert(errorLineSummary(errLabel, cmdErr, errLine), comb, "")
 			return "", comb, &r
 		}
-		if leanErr != nil {
-			r := failCert(fmt.Sprintf("lake env lean axiom check failed: %v", leanErr), comb, "")
+		if errors.Is(cmdErr, exec.ErrWaitDelay) {
+			if isAxiomAudit {
+				if captured := capturedAxiomViolations(out, approvedAxioms); len(captured) > 0 {
+					r := finalize(model.OutcomeFailed, model.ReasonCertificateInvalid,
+						fmt.Sprintf("axiom check failed (%d violation(s)): %s", len(captured), captured[0].Detail),
+						headProj.toolchain, len(headProj.files), 0, nil, captured, nil, comb, false, nil, "")
+					return "", comb, &r
+				}
+			}
+			r := finalize(model.OutcomeUnknown, model.ReasonIncompleteInputs,
+				fmt.Sprintf("%s exited 0 but output pipes remained open past wait delay", label),
+				headProj.toolchain, len(headProj.files), 0, nil, nil, nil, comb, false, []string{"incomplete_checker_output"}, "")
+			return "", comb, &r
+		}
+		if allowExit1Unset && cmdErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(cmdErr, &exitErr) && exitErr.ExitCode() == 1 && out == "" {
+				return "", comb, nil
+			}
+		}
+		if cmdErr != nil {
+			r := failCert(fmt.Sprintf("%s failed: %v", label, cmdErr), comb, "")
 			return "", comb, &r
 		}
 		if ioTruncated {
-			r := failCert(fmt.Sprintf("#print axioms output exceeded max capture size of %d bytes", maxCapturedCmdBytes), comb, "")
+			truncLabel := label
+			if isAxiomAudit {
+				truncLabel = "#print axioms"
+			}
+			r := failCert(fmt.Sprintf("%s output exceeded max capture size of %d bytes", truncLabel, maxCapturedCmdBytes), comb, "")
 			return "", comb, &r
 		}
 		return out, comb, nil
 	}
 
+	var rawLeanPath, rawLeanSysroot string
+	usedPrintenv := false
+	if printenvPath, peErr := resolveTrustedToolOutsideWorkDir(workDir, "", "printenv", exec.LookPath); peErr == nil {
+		usedPrintenv = true
+		var early *Result
+		rawLeanPath, _, early = runLakeSubcmd("lake env printenv LEAN_PATH", "", "lean_env_timeout", false, false, false, "env", printenvPath, "LEAN_PATH")
+		if early != nil {
+			return *early
+		}
+		rawLeanSysroot, _, early = runLakeSubcmd("lake env printenv LEAN_SYSROOT", "", "lean_env_timeout", false, false, true, "env", printenvPath, "LEAN_SYSROOT")
+		if early != nil {
+			return *early
+		}
+	} else {
+		envOut, _, envEarly := runLakeSubcmd("lake env", "", "lean_env_timeout", false, false, false, "env")
+		if envEarly != nil {
+			return *envEarly
+		}
+		var parseEnvErr error
+		rawLeanPath, rawLeanSysroot, parseEnvErr = parseRawLakeEnvDump(envOut)
+		if parseEnvErr != nil {
+			return failCert(parseEnvErr.Error(), buildOut, "")
+		}
+	}
+	libdirOut, _, libdirEarly := runLakeSubcmd("lake env lean --print-libdir", "", "lean_env_timeout", true, false, false, "env", trustedLeanPath, "--print-libdir")
+	if libdirEarly != nil {
+		return *libdirEarly
+	}
+	if leanPathErr := checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirOut, usedPrintenv); leanPathErr != nil {
+		return failCert(leanPathErr.Error(), buildOut, "")
+	}
+
+	// Step G1: Ephemeral all-declaration transitive axiom audit via `lake env <trustedLeanPath> --stdin`
+	// importing all verified project modules and sweeping Lean.collectAxioms across all
+	// declarations (including private theorems/lemmas/defs and generated helpers).
 	auditAxioms := map[string][]string{}
 	var auditMeta auditSummaryMeta
 	if len(modAudit.allModules) > 0 {
@@ -480,7 +483,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 		if auditScriptErr != nil {
 			return failCert(fmt.Sprintf("build all-declaration axiom audit script: %v", auditScriptErr), buildOut, "")
 		}
-		auditStdout, combinedAuditOut, early := runStdinAudit(auditScript)
+		auditStdout, combinedAuditOut, early := runLakeSubcmd("lake env lean axiom check", auditScript, "lean_axiom_timeout", true, true, false, "env", trustedLeanPath, "--stdin")
 		if early != nil {
 			return *early
 		}
@@ -519,7 +522,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 
 	parsedAxioms := map[string][]string{}
 	if publicCount > 0 {
-		stdout, combinedAxiomOut, early := runStdinAudit(script)
+		stdout, combinedAxiomOut, early := runLakeSubcmd("lake env lean axiom check", script, "lean_axiom_timeout", true, true, false, "env", trustedLeanPath, "--stdin")
 		if early != nil {
 			return *early
 		}

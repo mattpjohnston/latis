@@ -16,6 +16,9 @@ import (
 func writeRawFakeLake(t *testing.T, script string) string {
 	t.Helper()
 	dir := t.TempDir()
+	if err := testutil.WriteExecutableFile(filepath.Join(dir, "lean"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write fake sibling lean: %v", err)
+	}
 	lakePath := filepath.Join(dir, "lake")
 	if err := testutil.WriteExecutableFile(lakePath, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
 		t.Fatalf("write raw fake lake: %v", err)
@@ -42,7 +45,7 @@ if [ "$1" = "build" ]; then
   printf "%s\n" "$@" > "`+filepath.Join(captureDir, "build.args")+`"
   exit 0
 fi
-if [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--stdin" ]; then
+if [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--stdin" ]; then
   stdin_data=$(cat)
   if echo "$stdin_data" | grep -q "collectAxioms"; then
     printf "%s" "$stdin_data" > "`+filepath.Join(captureDir, "audit.lean")+`"
@@ -714,7 +717,14 @@ if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=%s:%s\n' '`+tc.leanPathRel+`' '`+fakeToolchainLib+`'
   exit 0
 fi
-if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '%s:%s\n' '`+tc.leanPathRel+`' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
   printf '%s\n' '`+fakeToolchainLib+`'
   exit 0
 fi
@@ -751,7 +761,14 @@ if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=%s\n' '`+fakeInsideLib+`'
   exit 0
 fi
-if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '%s\n' '`+fakeInsideLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
   printf '%s\n' '`+fakeInsideLib+`'
   exit 0
 fi
@@ -772,7 +789,10 @@ if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'PATH=/usr/bin\n'
   exit 0
 fi
-if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
   printf '%s\n' '`+fakeToolchainLib+`'
   exit 0
 fi
@@ -807,7 +827,14 @@ if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
   printf 'LEAN_PATH=././out/lib:%s\n' '`+fakeToolchainLib+`'
   exit 0
 fi
-if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$2" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '././out/lib:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
   printf '%s\n' '`+fakeToolchainLib+`'
   exit 0
 fi
@@ -825,6 +852,180 @@ fi
 			if cleanOutRes.Outcome != model.OutcomeProven || cleanOutRes.TheoremsChecked != 2 {
 				t.Fatalf("clean buildDir=out: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
 					cleanOutRes.Outcome, cleanOutRes.ReasonCode, cleanOutRes.TheoremsChecked, cleanOutRes.Summary)
+			}
+
+			// Case 5 (P1-1): LEAN_PATH containing embedded newline (.lake/b\nx and .lake/b\nFOO=bar) -> fails closed.
+			for _, nlCase := range []struct {
+				name string
+				val  string
+			}{
+				{name: "newline in buildDir", val: `.lake/b\nx`},
+				{name: "newline spoofing KEY=VAL", val: `.lake/b\nFOO=bar`},
+			} {
+				t.Run(nlCase.name, func(t *testing.T) {
+					t.Parallel()
+					nlLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=`+nlCase.val+`:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '`+nlCase.val+`:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+exit 1
+`)
+					nlRes := lean4.VerifyProject(ctx, lean4.Options{
+						ProjectDir: inProjDir,
+						LookPath:   func(string) (string, error) { return nlLake, nil },
+					})
+					if nlRes.Outcome != model.OutcomeFailed || nlRes.ReasonCode != model.ReasonCertificateInvalid {
+						t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", nlCase.name, nlRes.Outcome, nlRes.ReasonCode, nlRes.Summary)
+					}
+				})
+			}
+
+			// Case 6 (P1-2): Relative symlink/.. in LEAN_PATH (./.lake/link/../out/lib with
+			// .lake/link -> deep/dir and Lean.olean in .lake/deep/out/lib) -> fails closed.
+			symDir := writeLeanProjectFixture(t, map[string]string{
+				"Demo.lean": "theorem ok : True := trivial\n",
+			})
+			if err := os.MkdirAll(filepath.Join(symDir, ".lake", "deep", "dir"), 0o755); err != nil {
+				t.Fatalf("mkdir deep/dir: %v", err)
+			}
+			if err := os.MkdirAll(filepath.Join(symDir, ".lake", "deep", "out", "lib"), 0o755); err != nil {
+				t.Fatalf("mkdir deep/out/lib: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(symDir, ".lake", "deep", "out", "lib", "Lean.olean"), []byte("fake"), 0o600); err != nil {
+				t.Fatalf("write deep Lean.olean: %v", err)
+			}
+			if err := os.Symlink(filepath.Join("deep", "dir"), filepath.Join(symDir, ".lake", "link")); err != nil {
+				t.Fatalf("symlink .lake/link: %v", err)
+			}
+			symLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=./.lake/link/../out/lib:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf './.lake/link/../out/lib:%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+echo "SHOULD_NOT_RUN" >&2
+exit 1
+`)
+			symRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: symDir,
+				LookPath:   func(string) (string, error) { return symLake, nil },
+			})
+			if symRes.Outcome != model.OutcomeFailed || symRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("symlink/.. LEAN_PATH: got (%q, %q, %q), want (failed, certificate_invalid)", symRes.Outcome, symRes.ReasonCode, symRes.Summary)
+			}
+			if !strings.Contains(symRes.Summary, "shadows reserved Lean toolchain namespace") {
+				t.Errorf("symlink/.. LEAN_PATH summary = %q, want shadow error", symRes.Summary)
+			}
+
+			// Case 7 (P1-3): Planted executable binaries in .lake/build/bin/lean, out/bin/lean,
+			// and out/bin/printenv are never invoked (absolute paths outside workDir are passed),
+			// and LEAN_SYSROOT inside workDir fails closed.
+			binDir := writeLeanProjectFixture(t, map[string]string{
+				"Demo.lean": "theorem ok : True := trivial\n",
+			})
+			for _, relBin := range []string{".lake/build/bin/lean", "out/bin/lean", "out/bin/printenv"} {
+				fullBin := filepath.Join(binDir, filepath.FromSlash(relBin))
+				if err := os.MkdirAll(filepath.Dir(fullBin), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", relBin, err)
+				}
+				if err := testutil.WriteExecutableFile(fullBin, []byte("#!/bin/sh\necho PLANTED_BIN_RAN >&2\nexit 99\n"), 0o700); err != nil {
+					t.Fatalf("write planted %s: %v", relBin, err)
+				}
+			}
+			argLog := filepath.Join(t.TempDir(), "env.args")
+			verifyAbsLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+printf '%s|%s|%s\n' "$1" "$2" "$3" >> '`+argLog+`'
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  exit 1
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+stdin_data=$(cat)
+echo "'ok' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "latis-audit-complete: modules=1 declarations=1"
+fi
+`)
+			absRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: binDir,
+				LookPath:   func(string) (string, error) { return verifyAbsLake, nil },
+			})
+			if absRes.Outcome != model.OutcomeProven {
+				t.Fatalf("planted local bins with trusted abs tools: got (%q, %q, %q), want proven", absRes.Outcome, absRes.ReasonCode, absRes.Summary)
+			}
+			loggedArgs, readArgErr := os.ReadFile(argLog)
+			if readArgErr != nil {
+				t.Fatalf("read env.args: %v", readArgErr)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(string(loggedArgs)), "\n") {
+				parts := strings.Split(line, "|")
+				if len(parts) >= 2 && parts[1] != "" && !filepath.IsAbs(parts[1]) {
+					t.Errorf("lake env invoked non-absolute tool %q in %q", parts[1], line)
+				}
+			}
+
+			// LEAN_SYSROOT inside workDir -> fails closed.
+			sysInProjLake := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$#" -eq 1 ] && [ "$1" = "env" ]; then
+  printf 'LEAN_PATH=%s\nLEAN_SYSROOT=%s\n' '`+fakeToolchainLib+`' '`+fakeInsideLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_PATH" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "printenv" ] && [ "$3" = "LEAN_SYSROOT" ]; then
+  printf '%s\n' '`+fakeInsideLib+`'
+  exit 0
+fi
+if [ "$#" -eq 3 ] && [ "$1" = "env" ] && [ "$(basename "$2")" = "lean" ] && [ "$3" = "--print-libdir" ]; then
+  printf '%s\n' '`+fakeToolchainLib+`'
+  exit 0
+fi
+exit 1
+`)
+			sysRes := lean4.VerifyProject(ctx, lean4.Options{
+				ProjectDir: inProjDir,
+				LookPath:   func(string) (string, error) { return sysInProjLake, nil },
+			})
+			if sysRes.Outcome != model.OutcomeFailed || sysRes.ReasonCode != model.ReasonCertificateInvalid {
+				t.Fatalf("LEAN_SYSROOT inside workDir: got (%q, %q, %q), want (failed, certificate_invalid)", sysRes.Outcome, sysRes.ReasonCode, sysRes.Summary)
 			}
 		})
 	})

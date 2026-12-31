@@ -236,3 +236,33 @@ func TestVerifyProjectLakeHeldPipeEndsWithContext(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyProjectLakeEnvProbeHeldPipeReturnsIncompleteInputs(t *testing.T) {
+	t.Parallel()
+	projDir := writeLeanProjectFixture(t, map[string]string{
+		"lean-toolchain": "leanprover/lean4:v4.14.0\n",
+		"lakefile.lean":  "import Lake\nopen Lake DSL\npackage demo\n",
+		"Demo.lean":      "theorem demo_ok : True := trivial\n",
+	})
+	lakeBin := writeRawFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+if [ "$1" = "env" ]; then
+  echo "/tmp/fake-lib"
+  sleep 20 &
+  exit 0
+fi
+exit 1
+`)
+	res := lean4.VerifyProject(t.Context(), lean4.Options{
+		ProjectDir: projDir,
+		LookPath:   func(string) (string, error) { return lakeBin, nil },
+	})
+	if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonIncompleteInputs ||
+		!strings.Contains(res.Summary, "exited 0 but output pipes remained open past wait delay") {
+		t.Fatalf("got %s (%s) %q, want unknown (incomplete_inputs) wait-delay summary",
+			res.Outcome, res.ReasonCode, res.Summary)
+	}
+	if res.Obligation.Coverage.CompleteForScope || !slices.Equal(res.Obligation.Coverage.Unsupported, []string{"incomplete_checker_output"}) {
+		t.Fatalf("got coverage %+v, want incomplete_checker_output", res.Obligation.Coverage)
+	}
+}

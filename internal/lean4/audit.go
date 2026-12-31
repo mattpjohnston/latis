@@ -814,29 +814,22 @@ func checkDirForReservedToolchainShadow(dir string, allowLeanSubdir bool) error 
 // package output directories for artifacts that would shadow the Lean toolchain
 // namespaces (Lean, Init, Std, Lake) ahead of the toolchain on LEAN_PATH.
 func checkLakeToolchainShadowing(workDir string) error {
-	checkPair := func(base string) error {
-		if err := checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib"), true); err != nil {
-			return err
-		}
-		return checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib", "lean"), false)
-	}
-	if err := checkPair(workDir); err != nil {
-		return err
-	}
-
+	roots := []string{workDir}
 	pkgRoot := filepath.Join(workDir, ".lake", "packages")
 	pkgs, err := os.ReadDir(pkgRoot)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect lake packages directory %q: %w", pkgRoot, err)
 	}
 	for _, pkg := range pkgs {
-		if !pkg.IsDir() && pkg.Type()&os.ModeSymlink == 0 {
-			continue
+		if pkg.IsDir() || pkg.Type()&os.ModeSymlink != 0 {
+			roots = append(roots, filepath.Join(pkgRoot, pkg.Name()))
 		}
-		if err := checkPair(filepath.Join(pkgRoot, pkg.Name())); err != nil {
+	}
+	for _, base := range roots {
+		if err := checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib"), true); err != nil {
+			return err
+		}
+		if err := checkDirForReservedToolchainShadow(filepath.Join(base, ".lake", "build", "lib", "lean"), false); err != nil {
 			return err
 		}
 	}
@@ -858,11 +851,120 @@ func resolveEvalOrAbs(baseDir, raw string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// checkLakeRuntimeLeanPath audits every directory on Lake's runtime LEAN_PATH
-// (from `lake env`) against the verified toolchain library directory (from
-// `lake env lean --print-libdir`). This catches custom buildDir, packagesDir,
-// leanLibDir, and path-dependency outputs outside default `.lake/build/lib`.
-func checkLakeRuntimeLeanPath(workDir, envStdout, libdirStdout string) error {
+func isPathInsideDir(resolvedBase, resolvedTarget string) bool {
+	rel, err := filepath.Rel(resolvedBase, resolvedTarget)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// resolveTrustedToolOutsideWorkDir resolves an absolute path to a trusted
+// executable (preferring a sibling binary next to lake when present, falling
+// back to lookPath) and rejects any path or symlink target inside workDir.
+func resolveTrustedToolOutsideWorkDir(
+	workDir, preferredSibling, fallbackName string,
+	lookPath func(string) (string, error),
+) (string, error) {
+	resolvedWorkDir, err := resolveEvalOrAbs("", workDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve project directory %q: %w", workDir, err)
+	}
+	candidate := ""
+	if preferredSibling != "" {
+		if fi, statErr := os.Stat(preferredSibling); statErr == nil && !fi.IsDir() {
+			candidate = preferredSibling
+		}
+	}
+	if candidate == "" {
+		if lookPath == nil {
+			return "", fmt.Errorf("unable to locate trusted %q executable", fallbackName)
+		}
+		found, lookErr := lookPath(fallbackName)
+		if lookErr != nil || strings.TrimSpace(found) == "" {
+			return "", fmt.Errorf("locate trusted %q executable: %w", fallbackName, lookErr)
+		}
+		candidate = found
+	}
+	absPath, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q executable path %q: %w", fallbackName, candidate, err)
+	}
+	fi, err := os.Stat(absPath)
+	if err != nil || fi.IsDir() {
+		return "", fmt.Errorf("trusted %q executable %q is not an accessible file", fallbackName, absPath)
+	}
+	resolvedTool, err := resolveEvalOrAbs("", absPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q executable symlinks %q: %w", fallbackName, absPath, err)
+	}
+	if isPathInsideDir(resolvedWorkDir, filepath.Clean(absPath)) || isPathInsideDir(resolvedWorkDir, resolvedTool) {
+		return "", fmt.Errorf("refusing to execute %q inside project directory %q (%q)", fallbackName, workDir, absPath)
+	}
+	return absPath, nil
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRawLakeEnvDump parses raw zero-arg `lake env` stdout without stripping
+// ANSI/control characters, failing closed on any control char or non-KEY=VALUE
+// line (such as a multiline env value).
+func parseRawLakeEnvDump(rawStdout string) (leanPath, leanSysroot string, err error) {
+	lines := strings.Split(rawStdout, "\n")
+	for i, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "" {
+			if i == len(lines)-1 {
+				continue
+			}
+			return "", "", errors.New("lake env output contains empty line")
+		}
+		if hasControlRune(line) {
+			return "", "", errors.New("lake env output contains control characters")
+		}
+		eq := strings.IndexByte(line, '=')
+		validKey := eq > 0
+		for j := 0; validKey && j < eq; j++ {
+			c := line[j]
+			isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+			isDigit := c >= '0' && c <= '9'
+			validKey = isLetter || (j > 0 && isDigit)
+		}
+		if !validKey {
+			return "", "", fmt.Errorf("lake env output contains malformed or multiline entry %q", line)
+		}
+		switch line[:eq] {
+		case "LEAN_PATH":
+			leanPath = line[eq+1:]
+		case "LEAN_SYSROOT":
+			leanSysroot = line[eq+1:]
+		}
+	}
+	return leanPath, leanSysroot, nil
+}
+
+// checkLakeRuntimeLeanPath audits raw LEAN_PATH (and optional LEAN_SYSROOT)
+// from `lake env` against the verified toolchain library directory from
+// `lake env <trusted-lean> --print-libdir`. Relative LEAN_PATH entries are
+// concatenated onto resolvedWorkDir without filepath.Clean/Join so the OS
+// kernel traverses symlink/.. segments identically to Lean.
+func checkLakeRuntimeLeanPath(workDir, rawLeanPath, rawLeanSysroot, libdirStdout string, stripTrailingNL bool) error {
+	if stripTrailingNL {
+		if strings.HasSuffix(rawLeanPath, "\r\n") {
+			rawLeanPath = rawLeanPath[:len(rawLeanPath)-2]
+		} else {
+			rawLeanPath = strings.TrimSuffix(rawLeanPath, "\n")
+		}
+		if strings.HasSuffix(rawLeanSysroot, "\r\n") {
+			rawLeanSysroot = rawLeanSysroot[:len(rawLeanSysroot)-2]
+		} else {
+			rawLeanSysroot = strings.TrimSuffix(rawLeanSysroot, "\n")
+		}
+	}
 	var libdirLines []string
 	for _, line := range strings.Split(normalizeOutput(libdirStdout), "\n") {
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
@@ -884,21 +986,34 @@ func checkLakeRuntimeLeanPath(workDir, envStdout, libdirStdout string) error {
 	if err != nil || !toolchainInfo.IsDir() {
 		return fmt.Errorf("lean --print-libdir %q is not an accessible directory", libdirLines[0])
 	}
-	if rel, relErr := filepath.Rel(resolvedWorkDir, resolvedLibDir); relErr == nil &&
-		rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if isPathInsideDir(resolvedWorkDir, resolvedLibDir) {
 		return fmt.Errorf("lean --print-libdir %q resolves inside project directory %q", libdirLines[0], workDir)
 	}
 
-	var entries []string
-	for _, line := range strings.Split(normalizeOutput(envStdout), "\n") {
-		val, ok := strings.CutPrefix(line, "LEAN_PATH=")
-		if !ok {
-			continue
+	if rawLeanSysroot != "" {
+		if hasControlRune(rawLeanSysroot) {
+			return errors.New("lake env LEAN_SYSROOT contains control characters")
 		}
-		for _, rawDir := range filepath.SplitList(val) {
-			if rawDir != "" {
-				entries = append(entries, rawDir)
-			}
+		resolvedSysroot, sysErr := resolveEvalOrAbs(resolvedWorkDir, rawLeanSysroot)
+		if sysErr != nil {
+			return fmt.Errorf("resolve LEAN_SYSROOT %q: %w", rawLeanSysroot, sysErr)
+		}
+		if isPathInsideDir(resolvedWorkDir, resolvedSysroot) {
+			return fmt.Errorf("lake env LEAN_SYSROOT %q resolves inside project directory %q", rawLeanSysroot, workDir)
+		}
+	}
+
+	if rawLeanPath == "" {
+		return errors.New("lake env reported empty LEAN_PATH")
+	}
+	if hasControlRune(rawLeanPath) {
+		return errors.New("lake env LEAN_PATH contains control characters or newlines")
+	}
+
+	var entries []string
+	for _, rawDir := range filepath.SplitList(rawLeanPath) {
+		if rawDir != "" {
+			entries = append(entries, rawDir)
 		}
 	}
 	if len(entries) == 0 {
@@ -908,7 +1023,7 @@ func checkLakeRuntimeLeanPath(workDir, envStdout, libdirStdout string) error {
 	for _, rawDir := range entries {
 		dir := rawDir
 		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(resolvedWorkDir, dir)
+			dir = resolvedWorkDir + string(os.PathSeparator) + rawDir
 		}
 		fi, statErr := os.Stat(dir)
 		if statErr != nil {
@@ -1290,25 +1405,19 @@ const (
 	leanAuditCommonHelpers = `
 namespace _LatisAudit
 private def isCompilerUnsafe (env : _root_.Lean.Environment) (n : _root_.Lean.Name) : _root_.Lean.Core.CoreM _root_.Bool := do
-  let isDefault := match n with
-    | .str _ s => s == "_default" || s == "_inherited_default"
-    | _ => false
-  if n == ` + "`sorryAx" + ` || isDefault || !n.isInternal || !n.isInternalDetail then
-    _root_.Pure.pure false
-  else
-    match env.find? n with
-    | _root_.Option.some cinfo =>
-      let isDefOrAx := match cinfo with
-        | _root_.Lean.ConstantInfo.defnInfo _ => true
-        | _root_.Lean.ConstantInfo.axiomInfo _ => true
-        | _ => false
-      if !isDefOrAx || !cinfo.isUnsafe then
-        _root_.Pure.pure false
-      else
-        match (← _root_.Lean.findDeclarationRanges? n) with
-        | _root_.Option.some _ => _root_.Pure.pure false
-        | _root_.Option.none => _root_.Pure.pure true
-    | _root_.Option.none => _root_.Pure.pure false
+  let isDefault := match n with | .str _ s => s == "_default" || s == "_inherited_default" | _ => false
+  if n == ` + "`sorryAx" + ` || isDefault || !n.isInternal || !n.isInternalDetail then _root_.Pure.pure false
+  else match env.find? n with
+  | _root_.Option.some cinfo =>
+    let isDefOrAx := match cinfo with
+      | _root_.Lean.ConstantInfo.defnInfo _ => true
+      | _root_.Lean.ConstantInfo.axiomInfo _ => true
+      | _ => false
+    if !isDefOrAx || !cinfo.isUnsafe then _root_.Pure.pure false
+    else match (← _root_.Lean.findDeclarationRanges? n) with
+    | _root_.Option.some _ => _root_.Pure.pure false
+    | _root_.Option.none => _root_.Pure.pure true
+  | _root_.Option.none => _root_.Pure.pure false
 end _LatisAudit
 `
 	leanWitnessHelpers = `
