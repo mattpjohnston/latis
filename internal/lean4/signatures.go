@@ -1903,7 +1903,59 @@ func scanLakefileTOMLStripped(relPath string, src []byte) ([]ForbiddenConstruct,
 	}
 	found := scanLakefileEscapes(relPath, stripped, origLines, true)
 	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
-	found = append(found, scanLakefileTOMLKeys(relPath, stripped, origLines)...)
+	checkKey := func(lineNo int, rawKey string) error {
+		segs, ok := splitTOMLDottedKey(rawKey)
+		if !ok || len(segs) == 0 {
+			return fmt.Errorf("malformed TOML key %q in %s at line %d", rawKey, relPath, lineNo)
+		}
+		for _, seg := range segs {
+			if forbiddenLakeConfigKeys[seg] {
+				snippet := ""
+				if lineNo >= 1 && lineNo <= len(origLines) {
+					snippet = strings.TrimSpace(origLines[lineNo-1])
+				}
+				found = append(found, ForbiddenConstruct{File: relPath, Line: lineNo, Token: seg, Snippet: snippet})
+			}
+		}
+		return nil
+	}
+	lines := strings.Split(stripped, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		lineNo := i + 1
+		if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") {
+			if err := checkKey(lineNo, trimmed[2:len(trimmed)-2]); err != nil {
+				return nil, "", err
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if err := checkKey(lineNo, trimmed[1:len(trimmed)-1]); err != nil {
+				return nil, "", err
+			}
+			continue
+		}
+		rawKey, rawVal, hasEq := splitTOMLKeyValue(trimmed)
+		if !hasEq {
+			return nil, "", fmt.Errorf("malformed TOML line in %s at line %d", relPath, lineNo)
+		}
+		if err := checkKey(lineNo, rawKey); err != nil {
+			return nil, "", err
+		}
+		val, endIdx, _, valErr := readTOMLValueLines(relPath, lines, i, rawVal)
+		if valErr != nil {
+			return nil, "", valErr
+		}
+		i = endIdx
+		if err := walkTOMLInlineTables(relPath, val, lineNo, func(rawK, _ string) error {
+			return checkKey(lineNo, rawK)
+		}); err != nil {
+			return nil, "", err
+		}
+	}
 	return found, stripped, nil
 }
 
@@ -1918,163 +1970,22 @@ func scanLakefileLean(relPath string, src []byte) ([]ForbiddenConstruct, error) 
 	}
 	found := scanLakefileEscapes(relPath, stripped, origLines, false)
 	found = append(found, scanLakefileLines(relPath, stripped, origLines)...)
-	keyFound, keyErr := scanLakefileLeanKeys(relPath, src, origLines)
-	if keyErr != nil {
-		return nil, keyErr
+	tokens, _, lexErr := lexLean(src)
+	if lexErr != nil {
+		return nil, fmt.Errorf("lex %s: %w", relPath, lexErr)
 	}
-	found = append(found, keyFound...)
-	return found, nil
-}
-
-func scanLakefileTOMLKeys(relPath, stripped string, origLines []string) []ForbiddenConstruct {
-	var found []ForbiddenConstruct
-	record := func(lineNo int, tok string) {
-		snippet := ""
-		if lineNo >= 1 && lineNo <= len(origLines) {
-			snippet = strings.TrimSpace(origLines[lineNo-1])
-		}
-		found = append(found, ForbiddenConstruct{
-			File:    relPath,
-			Line:    lineNo,
-			Token:   tok,
-			Snippet: snippet,
-		})
-	}
-	checkKey := func(lineNo int, rawKey string) {
-		segs, ok := splitTOMLDottedKey(rawKey)
-		if !ok {
-			return
-		}
-		for _, seg := range segs {
-			if forbiddenLakeConfigKeys[seg] {
-				record(lineNo, seg)
-			}
-		}
-	}
-
-	lines := strings.Split(stripped, "\n")
-	var inQuote byte
-	var inMultiline bool
-	for i := 0; i < len(lines); i++ {
-		if inQuote != 0 {
-			for j := 0; j < len(lines[i]); {
-				nj, nq, nml, consumed := scanTOMLQuoteStep(lines[i], j, inQuote, inMultiline)
-				inQuote, inMultiline = nq, nml
-				if consumed {
-					j = nj
-				} else {
-					j++
-				}
-			}
-			continue
-		}
-		trimmed := strings.TrimSpace(lines[i])
-		if trimmed == "" {
-			continue
-		}
-		lineNo := i + 1
-		if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") {
-			checkKey(lineNo, trimmed[2:len(trimmed)-2])
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			checkKey(lineNo, trimmed[1:len(trimmed)-1])
-			continue
-		}
-		rawKey, rawVal, hasEq := splitTOMLKeyValue(trimmed)
-		if !hasEq {
-			_, _, _, inQuote, inMultiline = scanTOMLBalanced(trimmed, 0, false)
-			continue
-		}
-		checkKey(lineNo, rawKey)
-
-		var valBuf strings.Builder
-		valBuf.WriteString(strings.TrimSpace(rawVal))
-		_, _, bracketDelta, qState, mlState := scanTOMLBalanced(valBuf.String(), 0, false)
-		if qState != 0 && mlState {
-			inQuote, inMultiline = qState, mlState
-			continue
-		}
-		for bracketDelta > 0 && i+1 < len(lines) {
-			i++
-			nextLine := strings.TrimSpace(lines[i])
-			valBuf.WriteByte(' ')
-			valBuf.WriteString(nextLine)
-			_, _, lineDelta, _, _ := scanTOMLBalanced(nextLine, 0, false)
-			bracketDelta += lineDelta
-		}
-		scanTOMLInlineTableKeys(valBuf.String(), lineNo, checkKey)
-	}
-	return found
-}
-
-func scanTOMLInlineTableKeys(val string, lineNo int, checkKey func(lineNo int, rawKey string)) {
-	var quote byte
-	var ml bool
-	for i := 0; i < len(val); {
-		ni, nq, nml, consumed := scanTOMLQuoteStep(val, i, quote, ml)
-		quote, ml = nq, nml
-		if consumed {
-			i = ni
-			continue
-		}
-		if val[i] == '{' {
-			_, closeIdx, _, _, _ := scanTOMLBalanced(val[i:], 0, true)
-			if closeIdx < 0 {
-				return
-			}
-			inner := val[i+1 : i+closeIdx]
-			pairs, _, _, _, _ := scanTOMLBalanced(inner, ',', false)
-			for _, pair := range pairs {
-				rawK, rawV, hasEq := splitTOMLKeyValue(strings.TrimSpace(pair))
-				if !hasEq {
-					continue
-				}
-				checkKey(lineNo, rawK)
-				scanTOMLInlineTableKeys(strings.TrimSpace(rawV), lineNo, checkKey)
-			}
-			i += closeIdx + 1
-			continue
-		}
-		i++
-	}
-}
-
-func scanLakefileLeanKeys(relPath string, src []byte, origLines []string) ([]ForbiddenConstruct, error) {
-	tokens, _, err := lexLean(src)
-	if err != nil {
-		return nil, fmt.Errorf("lex %s: %w", relPath, err)
-	}
-	var found []ForbiddenConstruct
-	record := func(lineNo int, tok string) {
-		snippet := ""
-		if lineNo >= 1 && lineNo <= len(origLines) {
-			snippet = strings.TrimSpace(origLines[lineNo-1])
-		}
-		found = append(found, ForbiddenConstruct{
-			File:    relPath,
-			Line:    lineNo,
-			Token:   tok,
-			Snippet: snippet,
-		})
-	}
-	for i, tok := range tokens {
+	for _, tok := range tokens {
 		if tok.kind != tokIdent {
 			continue
 		}
-		segs := splitCleanLeanSegments(tok.text)
-		if len(segs) == 0 {
-			continue
-		}
-		for _, seg := range segs {
-			if seg == "extern_lib" {
-				record(tok.line, "extern_lib")
+		for _, seg := range splitCleanLeanSegments(tok.text) {
+			if forbiddenLakeConfigKeys[seg] {
+				snippet := ""
+				if tok.line >= 1 && tok.line <= len(origLines) {
+					snippet = strings.TrimSpace(origLines[tok.line-1])
+				}
+				found = append(found, ForbiddenConstruct{File: relPath, Line: tok.line, Token: seg, Snippet: snippet})
 			}
-		}
-		last := segs[len(segs)-1]
-		if last != "extern_lib" && forbiddenLakeConfigKeys[last] &&
-			i+1 < len(tokens) && tokens[i+1].kind == tokPunct && tokens[i+1].text == ":=" {
-			record(tok.line, last)
 		}
 	}
 	return found, nil

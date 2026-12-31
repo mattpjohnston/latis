@@ -1863,6 +1863,36 @@ fi
 					"Demo.lean":     "theorem ok : True := trivial\n",
 				},
 			},
+			{
+				name: "lakefile_toml_nested_multiline_inline_table_weakLeanArgs",
+				files: map[string]string{
+					"lakefile.toml":     "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+					"dep/lakefile.toml": "name = \"dep\"\nlean_lib = [{ name = \"X\", note = \"\"\"\n\"\"\", weakLeanArgs = [\"--load-dynli=./fixture.dat\"] }]\n",
+					"Demo.lean":         "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_unclosed_inline_table",
+				files: map[string]string{
+					"lakefile.toml":     "name = \"demo\"\n[[lean_lib]]\nname = \"Demo\"\n",
+					"dep/lakefile.toml": "name = \"dep\"\nlean_lib = [{ name = \"X\"\n",
+					"Demo.lean":         "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_field_shorthand_weakLeanArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\ndef weakLeanArgs := #[\"--load-dynli=./fixture.dat\"]\npackage demo { weakLeanArgs }\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_typed_field_weakLeanArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  weakLeanArgs : Array String := #[\"--load-dynli=./fixture.dat\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1895,11 +1925,11 @@ fi
 		}
 
 		// Comments, char literals, benign description strings mentioning config key names,
-		// script local `let buildDir := ...` bindings, and legitimate 4-/5-quote TOML multiline strings
+		// script dotted `.buildDir` reads, and legitimate 4-/5-quote TOML multiline strings
 		// must not trigger false positives.
 		cleanDir := writeLeanProjectFixture(t, map[string]string{
 			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules precompileLibrary extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs weakLeancArgs moreLeanArgs weakLeanArgs \\u0054\nname = \"elaborate\"\ndescription = \"Verified core for editor plugins and dynlibs\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
-			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules precompileLibrary extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs weakLeancArgs moreLeanArgs weakLeanArgs in a real comment\ndef docNote : String := \"Verified core for editor plugins\"\npackage demo\nscript s do\n  let buildDir := (← getRootPackage).buildDir\n  IO.println buildDir\n  return 0\n",
+			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules precompileLibrary extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs weakLeancArgs moreLeanArgs weakLeanArgs in a real comment\ndef docNote : String := \"Verified core for editor plugins\"\npackage demo\nscript s do\n  let dir := (← getRootPackage).buildDir\n  IO.println dir\n  pure 0\n",
 			"Demo.lean":     "-- debug.skipKernelTC #eval #exit run_tac by_elab\ntheorem ok : True := trivial\n",
 		})
 		cleanRes := lean4.VerifyProject(ctx, lean4.Options{

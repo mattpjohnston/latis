@@ -428,7 +428,7 @@ func VerifyProject(ctx context.Context, opts Options) Result {
 	if libdirEarly != nil {
 		return *libdirEarly
 	}
-	if leanPathErr := checkLakeRuntimeLeanPath(execDir, origWorkDir, rawLeanPath, libdirOut); leanPathErr != nil {
+	if leanPathErr := checkLakeRuntimeLeanPath(execDir, origWorkDir, rawLeanPath, libdirOut, !workspaceMode); leanPathErr != nil {
 		return failCert(leanPathErr.Error(), buildOut, "")
 	}
 	leanEnv := scrubbedLeanEnv(rawLeanPath, rawLeanSysroot)
@@ -726,21 +726,8 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			if isSym {
 				return loadedProject{}, fmt.Errorf("lakefile %q must not be a symlink", localRel)
 			}
-			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(localRel, data)
-			if lakeErr != nil {
+			if lakeErr := proj.recordLakefileTOML(localRel, data); lakeErr != nil {
 				return loadedProject{}, lakeErr
-			}
-			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
-				relPath: localRel,
-				digest:  receipt.SHA256Digest(data),
-			})
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(localRel) == "lakefile.toml" {
-				proj.hasLakefileTOML = true
-				proj.rootLakeTOMLStripped = strippedTOML
-				proj.rootLakeTOMLBytes = data
-			} else if _, dirErr := parseLakefileTOMLConfigFromStripped(localRel, strippedTOML, true); dirErr != nil {
-				return loadedProject{}, dirErr
 			}
 			continue
 		}
@@ -763,17 +750,11 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
 			}
 			if isSym {
-				return loadedProject{}, fmt.Errorf("project file %q must not be a symlink", cleanRel)
+				continue
 			}
-			if proj.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
-				return loadedProject{}, fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			if extraErr := proj.recordExtraFile(cleanRel, data); extraErr != nil {
+				return loadedProject{}, extraErr
 			}
-			proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
-				relPath: cleanRel,
-				digest:  receipt.SHA256Digest(data),
-				raw:     data,
-			})
-			proj.extraBytes += int64(len(data))
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -786,35 +767,8 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 		if isSym {
 			return loadedProject{}, fmt.Errorf("lean file %q must not be a symlink", localRel)
 		}
-		parsed, parseErr := ExtractDeclarations(localRel, data)
-		if parseErr != nil {
-			return loadedProject{}, parseErr
-		}
-		var rawBytes []byte
-		if readToolchain {
-			rawBytes = data
-		}
-		proj.files = append(proj.files, loadedLeanFile{
-			relPath: localRel,
-			digest:  receipt.SHA256Digest(data),
-			raw:     rawBytes,
-			parsed:  parsed,
-		})
-		proj.decls = append(proj.decls, parsed.Declarations...)
-		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
-		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
-		if readToolchain && path.Base(localRel) == "lakefile.lean" {
-			lakeForbidden, lakeErr := scanLakefileLean(localRel, data)
-			if lakeErr != nil {
-				return loadedProject{}, lakeErr
-			}
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(localRel) == "lakefile.lean" {
-				proj.hasLakefileLean = true
-				proj.rootLakeLeanBytes = data
-			} else if _, dirErr := parseLakefileLeanConfig(localRel, data, true); dirErr != nil {
-				return loadedProject{}, dirErr
-			}
+		if leanErr := proj.recordLeanFile(localRel, data, readToolchain); leanErr != nil {
+			return loadedProject{}, leanErr
 		}
 	}
 
@@ -824,6 +778,73 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 		}
 	}
 	return proj, nil
+}
+
+func (p *loadedProject) recordLakefileTOML(relPath string, data []byte) error {
+	lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(relPath, data)
+	if lakeErr != nil {
+		return lakeErr
+	}
+	p.lakefiles = append(p.lakefiles, loadedFileDigest{
+		relPath: relPath,
+		digest:  receipt.SHA256Digest(data),
+	})
+	p.forbiddenMeta = append(p.forbiddenMeta, lakeForbidden...)
+	if path.Clean(relPath) == "lakefile.toml" {
+		p.hasLakefileTOML = true
+		p.rootLakeTOMLStripped = strippedTOML
+		p.rootLakeTOMLBytes = data
+	} else if _, dirErr := parseLakefileTOMLConfigFromStripped(relPath, strippedTOML, true); dirErr != nil {
+		return dirErr
+	}
+	return nil
+}
+
+func (p *loadedProject) recordExtraFile(cleanRel string, data []byte) error {
+	if p.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
+		return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+	}
+	p.extraFiles = append(p.extraFiles, loadedExtraFile{
+		relPath: cleanRel,
+		digest:  receipt.SHA256Digest(data),
+		raw:     data,
+	})
+	p.extraBytes += int64(len(data))
+	return nil
+}
+
+func (p *loadedProject) recordLeanFile(relPath string, data []byte, headMode bool) error {
+	parsed, parseErr := ExtractDeclarations(relPath, data)
+	if parseErr != nil {
+		return parseErr
+	}
+	var rawBytes []byte
+	if headMode {
+		rawBytes = data
+	}
+	p.files = append(p.files, loadedLeanFile{
+		relPath: relPath,
+		digest:  receipt.SHA256Digest(data),
+		raw:     rawBytes,
+		parsed:  parsed,
+	})
+	p.decls = append(p.decls, parsed.Declarations...)
+	p.sorries = append(p.sorries, parsed.SorryMatches...)
+	p.forbiddenMeta = append(p.forbiddenMeta, parsed.ForbiddenConstructs...)
+	if headMode && path.Base(relPath) == "lakefile.lean" {
+		lakeForbidden, lakeErr := scanLakefileLean(relPath, data)
+		if lakeErr != nil {
+			return lakeErr
+		}
+		p.forbiddenMeta = append(p.forbiddenMeta, lakeForbidden...)
+		if path.Clean(relPath) == "lakefile.lean" {
+			p.hasLakefileLean = true
+			p.rootLakeLeanBytes = data
+		} else if _, dirErr := parseLakefileLeanConfig(relPath, data, true); dirErr != nil {
+			return dirErr
+		}
+	}
+	return nil
 }
 
 func openConfinedRoot(projectDir string) (*os.Root, error) {
@@ -1003,21 +1024,8 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			if readErr != nil {
 				return fmt.Errorf("read %q: %w", rel, readErr)
 			}
-			lakeForbidden, strippedTOML, lakeErr := scanLakefileTOMLStripped(rel, data)
-			if lakeErr != nil {
+			if lakeErr := proj.recordLakefileTOML(rel, data); lakeErr != nil {
 				return lakeErr
-			}
-			proj.lakefiles = append(proj.lakefiles, loadedFileDigest{
-				relPath: rel,
-				digest:  receipt.SHA256Digest(data),
-			})
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(rel) == "lakefile.toml" {
-				proj.hasLakefileTOML = true
-				proj.rootLakeTOMLStripped = strippedTOML
-				proj.rootLakeTOMLBytes = data
-			} else if _, dirErr := parseLakefileTOMLConfigFromStripped(rel, strippedTOML, true); dirErr != nil {
-				return dirErr
 			}
 			continue
 		}
@@ -1042,15 +1050,9 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			if readErr != nil {
 				return fmt.Errorf("read %q: %w", cleanRel, readErr)
 			}
-			if proj.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
-				return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			if extraErr := proj.recordExtraFile(cleanRel, data); extraErr != nil {
+				return extraErr
 			}
-			proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
-				relPath: cleanRel,
-				digest:  receipt.SHA256Digest(data),
-				raw:     data,
-			})
-			proj.extraBytes += int64(len(data))
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -1060,31 +1062,8 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 		if readErr != nil {
 			return fmt.Errorf("read %q: %w", rel, readErr)
 		}
-		parsed, parseErr := ExtractDeclarations(rel, data)
-		if parseErr != nil {
-			return parseErr
-		}
-		proj.files = append(proj.files, loadedLeanFile{
-			relPath: rel,
-			digest:  receipt.SHA256Digest(data),
-			raw:     data,
-			parsed:  parsed,
-		})
-		proj.decls = append(proj.decls, parsed.Declarations...)
-		proj.sorries = append(proj.sorries, parsed.SorryMatches...)
-		proj.forbiddenMeta = append(proj.forbiddenMeta, parsed.ForbiddenConstructs...)
-		if name == "lakefile.lean" {
-			lakeForbidden, lakeErr := scanLakefileLean(rel, data)
-			if lakeErr != nil {
-				return lakeErr
-			}
-			proj.forbiddenMeta = append(proj.forbiddenMeta, lakeForbidden...)
-			if path.Clean(rel) == "lakefile.lean" {
-				proj.hasLakefileLean = true
-				proj.rootLakeLeanBytes = data
-			} else if _, dirErr := parseLakefileLeanConfig(rel, data, true); dirErr != nil {
-				return dirErr
-			}
+		if leanErr := proj.recordLeanFile(rel, data, true); leanErr != nil {
+			return leanErr
 		}
 	}
 	return nil
