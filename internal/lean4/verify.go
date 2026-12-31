@@ -677,16 +677,13 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			continue
 		}
 		localRel := strings.TrimPrefix(p, prefix)
-		skipGit := false
-		for _, seg := range strings.Split(localRel, "/") {
+		segs := strings.Split(localRel, "/")
+		for _, seg := range segs {
 			if seg == ".lake" {
 				return loadedProject{}, fmt.Errorf("tracked .lake artifact %q is forbidden in git-verified lean project", localRel)
 			}
-			if seg == ".git" {
-				skipGit = true
-			}
 		}
-		if skipGit {
+		if len(segs) > 0 && segs[0] == ".git" {
 			continue
 		}
 		if readToolchain && isForbiddenLeanBuildArtifact(path.Base(localRel)) {
@@ -742,26 +739,41 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 				proj.hasLakefileTOML = true
 				proj.rootLakeTOMLStripped = strippedTOML
 				proj.rootLakeTOMLBytes = data
+			} else if _, dirErr := parseLakefileTOMLConfigFromStripped(localRel, strippedTOML, true); dirErr != nil {
+				return loadedProject{}, dirErr
 			}
 			continue
 		}
 		if !strings.HasSuffix(localRel, ".lean") {
-			if readToolchain && len(proj.extraFiles) < MaxLeanFiles && proj.extraBytes < maxExtraSnapshotBytes {
-				if cleanRel, relErr := receipt.ValidateConfinedRelPath(localRel); relErr == nil {
-					limit := min(MaxLeanFileBytes, maxExtraSnapshotBytes-proj.extraBytes)
-					data, isSym, _, readErr := tree.ReadEntryBounded(p, limit)
-					if readErr == nil && !isSym {
-						proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
-							relPath: cleanRel,
-							digest:  receipt.SHA256Digest(data),
-							raw:     data,
-						})
-						proj.extraBytes += int64(len(data))
-					} else if readErr != nil && !errors.Is(readErr, gitutil.ErrTooLarge) && errors.Is(readErr, gitutil.ErrTreeIO) {
-						return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
-					}
-				}
+			if !readToolchain {
+				continue
 			}
+			cleanRel, relErr := receipt.ValidateConfinedRelPath(localRel)
+			if relErr != nil {
+				return loadedProject{}, fmt.Errorf("invalid project file path %q: %w", localRel, relErr)
+			}
+			if len(proj.extraFiles) >= MaxLeanFiles {
+				return loadedProject{}, fmt.Errorf("project extra file %q exceeds max extra file count of %d", cleanRel, MaxLeanFiles)
+			}
+			data, isSym, _, readErr := tree.ReadEntryBounded(p, MaxLeanFileBytes)
+			if readErr != nil {
+				if errors.Is(readErr, gitutil.ErrTooLarge) {
+					return loadedProject{}, fmt.Errorf("project file %q exceeds max file size of %d bytes", cleanRel, MaxLeanFileBytes)
+				}
+				return loadedProject{}, fmt.Errorf("read %s: %w", p, readErr)
+			}
+			if isSym {
+				return loadedProject{}, fmt.Errorf("project file %q must not be a symlink", cleanRel)
+			}
+			if proj.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
+				return loadedProject{}, fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			}
+			proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
+				relPath: cleanRel,
+				digest:  receipt.SHA256Digest(data),
+				raw:     data,
+			})
+			proj.extraBytes += int64(len(data))
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -800,6 +812,8 @@ func loadProjectFromGitTree(ctx context.Context, repoRoot, treeRef, relDir strin
 			if path.Clean(localRel) == "lakefile.lean" {
 				proj.hasLakefileLean = true
 				proj.rootLakeLeanBytes = data
+			} else if _, dirErr := parseLakefileLeanConfig(localRel, data, true); dirErr != nil {
+				return loadedProject{}, dirErr
 			}
 		}
 	}
@@ -937,7 +951,7 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == ".git" {
+		if relPrefix == "" && name == ".git" {
 			continue
 		}
 		rel := name
@@ -1002,28 +1016,41 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 				proj.hasLakefileTOML = true
 				proj.rootLakeTOMLStripped = strippedTOML
 				proj.rootLakeTOMLBytes = data
+			} else if _, dirErr := parseLakefileTOMLConfigFromStripped(rel, strippedTOML, true); dirErr != nil {
+				return dirErr
 			}
 			continue
 		}
 		if !strings.HasSuffix(name, ".lean") {
-			if rel != "lean-toolchain" && rel != "lake-manifest.json" && !isForbiddenLeanBuildArtifact(name) &&
-				len(proj.extraFiles) < MaxLeanFiles && proj.extraBytes < maxExtraSnapshotBytes &&
-				info.Size() <= MaxLeanFileBytes && proj.extraBytes+info.Size() <= maxExtraSnapshotBytes {
-				if cleanRel, relErr := receipt.ValidateConfinedRelPath(rel); relErr == nil {
-					data, readErr := readRegularFileFromRoot(cur, name, info, MaxLeanFileBytes)
-					if readErr != nil {
-						return fmt.Errorf("read %q: %w", rel, readErr)
-					}
-					if proj.extraBytes+int64(len(data)) <= maxExtraSnapshotBytes {
-						proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
-							relPath: cleanRel,
-							digest:  receipt.SHA256Digest(data),
-							raw:     data,
-						})
-						proj.extraBytes += int64(len(data))
-					}
-				}
+			if rel == "lean-toolchain" || rel == "lake-manifest.json" || isForbiddenLeanBuildArtifact(name) {
+				continue
 			}
+			cleanRel, relErr := receipt.ValidateConfinedRelPath(rel)
+			if relErr != nil {
+				return fmt.Errorf("invalid project file path %q: %w", rel, relErr)
+			}
+			if len(proj.extraFiles) >= MaxLeanFiles {
+				return fmt.Errorf("project extra file %q exceeds max extra file count of %d", cleanRel, MaxLeanFiles)
+			}
+			if info.Size() > MaxLeanFileBytes {
+				return fmt.Errorf("project file %q exceeds max file size of %d bytes", cleanRel, MaxLeanFileBytes)
+			}
+			if proj.extraBytes+info.Size() > maxExtraSnapshotBytes {
+				return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			}
+			data, readErr := readRegularFileFromRoot(cur, name, info, MaxLeanFileBytes)
+			if readErr != nil {
+				return fmt.Errorf("read %q: %w", cleanRel, readErr)
+			}
+			if proj.extraBytes+int64(len(data)) > maxExtraSnapshotBytes {
+				return fmt.Errorf("project file %q exceeds max total extra snapshot size of %d bytes", cleanRel, maxExtraSnapshotBytes)
+			}
+			proj.extraFiles = append(proj.extraFiles, loadedExtraFile{
+				relPath: cleanRel,
+				digest:  receipt.SHA256Digest(data),
+				raw:     data,
+			})
+			proj.extraBytes += int64(len(data))
 			continue
 		}
 		if len(proj.files) >= MaxLeanFiles {
@@ -1055,6 +1082,8 @@ func walkConfinedLeanRoot(cur *os.Root, relPrefix string, proj *loadedProject) e
 			if path.Clean(rel) == "lakefile.lean" {
 				proj.hasLakefileLean = true
 				proj.rootLakeLeanBytes = data
+			} else if _, dirErr := parseLakefileLeanConfig(rel, data, true); dirErr != nil {
+				return dirErr
 			}
 		}
 	}

@@ -1793,6 +1793,76 @@ fi
 					"Demo.lean":     "theorem ok : True := trivial\n",
 				},
 			},
+			{
+				name: "lakefile_toml_weakLeancArgs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nweakLeancArgs = [\"-O0\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_weakLeancArgs",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  weakLeancArgs := #[\"-O0\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_precompileLibrary",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nprecompileLibrary = true\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_precompileLibrary",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  precompileLibrary := true\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_weakLeanArgs_shortened_load_dynli",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nweakLeanArgs = [\"--load-dynli=./fixture.dat\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_weakLeanArgs_shortened_plugi",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nweakLeanArgs = [\"--plugi=./fixture.dat\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_moreLeanArgs_concat_load_dynlib",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  moreLeanArgs := #[\"--load-\" ++ \"dynlib=./fixture.dat\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_lean_weakLeanArgs_shortened_plugi",
+				files: map[string]string{
+					"lakefile.lean": "import Lake\nopen Lake DSL\npackage demo where\n  weakLeanArgs := #[\"--plugi=./fixture.dat\"]\nlean_lib Demo\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_dotted_key_weakLeanArgs",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\npackage.weakLeanArgs = [\"-v\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
+			{
+				name: "lakefile_toml_inline_table_plugins",
+				files: map[string]string{
+					"lakefile.toml": "name = \"demo\"\nlean_lib = [{ name = \"Demo\", plugins = [\"Plug:shared\"] }]\n",
+					"Demo.lean":     "theorem ok : True := trivial\n",
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1824,10 +1894,12 @@ fi
 			t.Fatalf("expected throwErrorAt in ForbiddenConstructs, got %+v", parsedThrow.ForbiddenConstructs)
 		}
 
-		// Comments, char literals, and legitimate 4-/5-quote TOML multiline strings must not trigger false positives.
+		// Comments, char literals, benign description strings mentioning config key names,
+		// script local `let buildDir := ...` bindings, and legitimate 4-/5-quote TOML multiline strings
+		// must not trigger false positives.
 		cleanDir := writeLeanProjectFixture(t, map[string]string{
-			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs \\u0054\nname = \"elaborate\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
-			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs in a real comment\npackage demo\n",
+			"lakefile.toml": "# debug.skipKernelTC run_cmd elab macro #eval precompileModules precompileLibrary extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs weakLeancArgs moreLeanArgs weakLeanArgs \\u0054\nname = \"elaborate\"\ndescription = \"Verified core for editor plugins and dynlibs\"\nwinPath = 'C:\\users\\demo'\nml4 = \"\"\"ok\"\"\"\"\nml5 = '''ok'''''\n",
+			"lakefile.lean": "import Lake\nopen Lake DSL\ndef q : Char := '\"'\n-- debug.skipKernelTC precompileModules precompileLibrary extern_lib load-dynlib --plugin plugins dynlibs precompileImports moreLinkArgs weakLinkArgs moreLinkObjs moreLinkLibs moreLeancArgs weakLeancArgs moreLeanArgs weakLeanArgs in a real comment\ndef docNote : String := \"Verified core for editor plugins\"\npackage demo\nscript s do\n  let buildDir := (← getRootPackage).buildDir\n  IO.println buildDir\n  return 0\n",
 			"Demo.lean":     "-- debug.skipKernelTC #eval #exit run_tac by_elab\ntheorem ok : True := trivial\n",
 		})
 		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
