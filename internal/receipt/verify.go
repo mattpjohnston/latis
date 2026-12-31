@@ -814,8 +814,9 @@ func EvaluateAcceptance(in AcceptanceInput) VerifyResult {
 
 // RenderVerifyText formats res leading with change acceptance and its limiting reason
 // when rejected, followed by continuity metadata, the five underlying verification axes,
-// obligations, skipped checks, optional freshness warning, spec drift violations,
-// deduplicated rejection reasons, and an actionable next-step hint.
+// obligations (with optional trace coverage summaries), optional top-level trace coverage,
+// skipped checks, optional freshness warning, spec drift violations, deduplicated
+// rejection reasons, and an actionable next-step hint.
 func RenderVerifyText(res *VerifyResult) string {
 	if res == nil {
 		res = &VerifyResult{}
@@ -884,6 +885,17 @@ func RenderVerifyText(res *VerifyResult) string {
 	}
 
 	if len(res.Obligations) > 0 {
+		var obTrace map[string]*TraceCoverage
+		if res.Receipt != nil {
+			for i := range res.Receipt.Obligations {
+				if tc := res.Receipt.Obligations[i].TraceCoverage; tc != nil {
+					if obTrace == nil {
+						obTrace = make(map[string]*TraceCoverage)
+					}
+					obTrace[res.Receipt.Obligations[i].ID] = tc
+				}
+			}
+		}
 		b.WriteString("Obligations:\n")
 		for _, ob := range res.Obligations {
 			line := fmt.Sprintf("  - %s: %s", model.SanitizeDisplayText(ob.ID), model.SanitizeDisplayText(string(ob.Outcome)))
@@ -894,6 +906,14 @@ func RenderVerifyText(res *VerifyResult) string {
 				line += fmt.Sprintf(" [enforcement: %s]", model.SanitizeDisplayText(ob.Enforcement))
 			}
 			b.WriteString(line + "\n")
+			if tc := obTrace[ob.ID]; tc != nil {
+				fmt.Fprintf(&b, "    trace coverage: %s\n", formatTraceCoverageSummary(tc))
+			}
+		}
+	}
+	if res.Receipt != nil && len(res.Receipt.TraceCoverage) > 0 {
+		if tc, err := ParseTraceCoverage(res.Receipt.TraceCoverage); err == nil {
+			fmt.Fprintf(&b, "Trace coverage:     %s (passed_test, informational)\n", formatTraceCoverageSummary(tc))
 		}
 	}
 	if len(res.SkippedChecks) > 0 {

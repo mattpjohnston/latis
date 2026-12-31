@@ -106,6 +106,11 @@ type ObligationEntry struct {
 	Assumptions          []string              `json:"assumptions,omitempty"`
 	Evidence             ObligationEvidence    `json:"evidence"`
 	CounterexampleDigest string                `json:"counterexample_digest,omitempty"`
+	// TraceCoverage attaches supplementary informational trace-replay metadata.
+	// It cannot satisfy a check or obligation on its own; trace_digest digests
+	// the replayed trace and may differ from Evidence.Digest when the test
+	// artifact covers a broader run.
+	TraceCoverage *TraceCoverage `json:"trace_coverage,omitempty"`
 }
 
 // FindingRef binds a receipt to a specific finding identity and source location.
@@ -345,6 +350,18 @@ func (r *Receipt) ValidateInvariants() error {
 		if ob.Enforcement != "" && !isValidObligationEnforcement(ob.Enforcement) {
 			return fmt.Errorf("receipt invariant violated: obligation %q has invalid enforcement %q", ob.ID, ob.Enforcement)
 		}
+		if ob.TraceCoverage != nil {
+			if err := ob.TraceCoverage.ValidateInvariants(); err != nil {
+				return fmt.Errorf("receipt invariant violated: obligation %q trace_coverage: %w", ob.ID, err)
+			}
+			if ob.Evidence.Kind != model.EvidencePassedTest {
+				return fmt.Errorf("receipt invariant violated: obligation %q with trace_coverage must have evidence.kind %q (got %q)", ob.ID, model.EvidencePassedTest, ob.Evidence.Kind)
+			}
+			if (ob.Outcome.IsSatisfied() || ob.Coverage.CompleteForScope) && ob.TraceCoverage.MatchedSteps < ob.TraceCoverage.TotalSteps {
+				return fmt.Errorf("receipt invariant violated: obligation %q with outcome %q and complete_for_scope=%t contradicts incomplete trace_coverage (%d/%d steps)",
+					ob.ID, ob.Outcome, ob.Coverage.CompleteForScope, ob.TraceCoverage.MatchedSteps, ob.TraceCoverage.TotalSteps)
+			}
+		}
 	}
 	for i, ref := range r.StepFindings {
 		if ref.Line < 0 {
@@ -413,11 +430,24 @@ func (r *Receipt) ValidateInvariants() error {
 		if !utf8.Valid(field.raw) {
 			return fmt.Errorf("receipt invariant violated: %s is not valid UTF-8", field.name)
 		}
-		if err := DecodeStrictJSON(field.raw, new(any)); err != nil {
+		var decoded any
+		if err := DecodeStrictJSON(field.raw, &decoded); err != nil {
 			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
 		}
 		if _, err := CanonicalJSON(field.raw); err != nil {
 			return fmt.Errorf("receipt invariant violated: %s: %w", field.name, err)
+		}
+		if field.name == "trace_coverage" {
+			if obj, ok := decoded.(map[string]any); ok {
+				for k := range obj {
+					if strings.EqualFold(k, "schema") {
+						if _, err := ParseTraceCoverage(field.raw); err != nil {
+							return fmt.Errorf("receipt invariant violated: trace_coverage: %w", err)
+						}
+						break
+					}
+				}
+			}
 		}
 	}
 	return nil

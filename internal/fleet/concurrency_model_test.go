@@ -21,6 +21,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/probe"
 	"github.com/mattpjohnston/latis/internal/quintgate"
+	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
 func TestFleetConcurrencyQuintSpecParsesAndNonVacuous(t *testing.T) {
@@ -536,6 +537,157 @@ func TestFleetConcurrencyTrace(t *testing.T) {
 	}
 	t.Log(string(summary))
 	t.Logf("passed_test: stale-token control rejected: %v", mismatch)
+}
+
+func TestFleetTraceCoverageReceiptMetadata(t *testing.T) {
+	t.Parallel()
+
+	data := recordFleetTrace(t)
+	coverage, err := replayTrace(data)
+	if err != nil {
+		t.Fatalf("replayTrace: %v", err)
+	}
+
+	control, step := staleRenewalTrace(t, data)
+	_, mismatch := replayTrace(control)
+	if mismatch == nil || mismatch.Error() != fmt.Sprintf("step %d renew: got ok, want stale", step) {
+		t.Fatalf("expected stale-token negative control failure, got %v", mismatch)
+	}
+
+	totalSteps := bytes.Count(data, []byte("\n"))
+	if totalSteps <= 0 || coverage.MatchedSteps != totalSteps {
+		t.Fatalf("expected all recorded steps to match: matched=%d total=%d", coverage.MatchedSteps, totalSteps)
+	}
+
+	// replayTrace checks the recorded NDJSON trace against the Go reference
+	// state machine in internal/fleet/trace_replay_test.go (not Quint directly),
+	// comparing every full canonical state line across all 12 projected Quint fields.
+	fieldsTotal := len(initialTraceState().quintFields())
+	fieldsChecked := len(coverage.FieldCoverage)
+	if fieldsChecked != fieldsTotal || fieldsTotal != 12 {
+		t.Fatalf("expected 12/12 projected state fields checked, got %d/%d", fieldsChecked, fieldsTotal)
+	}
+
+	expectedActions := []string{"advance_clock", "claim", "crash_recover", "observe_rollout", "reap", "reconcile", "release", "renew"}
+	actionsCovered := make([]string, 0, len(coverage.ActionCoverage))
+	for action, count := range coverage.ActionCoverage {
+		if count > 0 {
+			actionsCovered = append(actionsCovered, action)
+		}
+	}
+	slices.Sort(actionsCovered)
+	if !slices.Equal(actionsCovered, expectedActions) {
+		t.Fatalf("covered actions = %v, want %v", actionsCovered, expectedActions)
+	}
+
+	const traceSubject = "internal/fleet/trace_replay_test.go"
+	tc := receipt.TraceCoverage{
+		Schema:           receipt.TraceCoverageSchemaVersion,
+		EvidenceKind:     model.EvidencePassedTest,
+		Subject:          traceSubject,
+		TraceDigest:      receipt.SHA256Digest(data),
+		MatchedSteps:     coverage.MatchedSteps,
+		TotalSteps:       totalSteps,
+		FieldsChecked:    fieldsChecked,
+		FieldsTotal:      fieldsTotal,
+		ActionsCovered:   actionsCovered,
+		ActionsTotal:     len(expectedActions),
+		NegativeControls: 1,
+	}
+	if invErr := tc.ValidateInvariants(); invErr != nil {
+		t.Fatalf("TraceCoverage.ValidateInvariants: %v", invErr)
+	}
+
+	raw, err := json.Marshal(tc)
+	if err != nil {
+		t.Fatalf("marshal TraceCoverage: %v", err)
+	}
+	parsed, err := receipt.ParseTraceCoverage(raw)
+	if err != nil {
+		t.Fatalf("ParseTraceCoverage: %v", err)
+	}
+	if parsed.Schema != receipt.TraceCoverageSchemaVersion ||
+		parsed.EvidenceKind != model.EvidencePassedTest ||
+		parsed.Subject != traceSubject ||
+		parsed.TraceDigest != tc.TraceDigest ||
+		parsed.MatchedSteps != totalSteps ||
+		parsed.TotalSteps != totalSteps ||
+		parsed.FieldsChecked != fieldsChecked ||
+		parsed.FieldsTotal != fieldsTotal ||
+		!slices.Equal(parsed.ActionsCovered, expectedActions) ||
+		parsed.ActionsTotal != len(expectedActions) ||
+		parsed.NegativeControls != 1 {
+		t.Fatalf("parsed TraceCoverage mismatch: got=%+v want=%+v", parsed, tc)
+	}
+
+	r := &receipt.Receipt{
+		Schema:              receipt.SchemaVersion,
+		ProvenanceClass:     model.ProvenanceIndependentlyVerified,
+		EvaluationTimestamp: "2026-12-28T00:00:00Z",
+		Policy:              "nsa-hybrid-2026",
+		PolicyDigest:        receipt.SHA256Digest([]byte("nsa-hybrid-2026")),
+		Pack:                model.PackPQC,
+		BaseSHA:             strings.Repeat("1", 40),
+		HeadCommitSHA:       strings.Repeat("2", 40),
+		HeadTreeSHA:         strings.Repeat("3", 40),
+		ExecutionContext: receipt.ExecutionContext{
+			Mode:             "passive",
+			SemanticsVersion: receipt.SemanticsVersion,
+		},
+		Checks: []receipt.CheckEntry{},
+		Obligations: []receipt.ObligationEntry{
+			{
+				ID:              "fleet.concurrency.trace_replay",
+				ProvenanceClass: model.ProvenanceIndependentlyVerified,
+				Method:          model.MethodWorkingDirCommand,
+				Outcome:         model.OutcomePassed,
+				Engine:          receipt.ObligationEngine{Name: "go-test"},
+				Coverage:        receipt.ObligationCoverage{CompleteForScope: true},
+				Evidence: receipt.ObligationEvidence{
+					Kind:   model.EvidencePassedTest,
+					Digest: tc.TraceDigest,
+				},
+				TraceCoverage: &tc,
+			},
+		},
+		Verdict: model.VerifyVerdictPassed,
+	}
+	if sealErr := receipt.NormalizeAndSeal(r); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal receipt with fleet trace_coverage: %v", sealErr)
+	}
+	if invErr := r.ValidateInvariants(); invErr != nil {
+		t.Fatalf("Receipt.ValidateInvariants: %v", invErr)
+	}
+	sealedJSON, marshalReceiptErr := json.Marshal(r)
+	if marshalReceiptErr != nil {
+		t.Fatalf("marshal sealed receipt: %v", marshalReceiptErr)
+	}
+	parsedReceipt, parseReceiptErr := receipt.ParseReceipt(sealedJSON)
+	if parseReceiptErr != nil {
+		t.Fatalf("ParseReceipt sealed fleet trace_coverage: %v", parseReceiptErr)
+	}
+	if len(parsedReceipt.Obligations) != 1 || parsedReceipt.Obligations[0].TraceCoverage == nil ||
+		parsedReceipt.Obligations[0].TraceCoverage.Subject != traceSubject ||
+		parsedReceipt.Obligations[0].TraceCoverage.MatchedSteps != totalSteps {
+		t.Fatalf("round-tripped receipt missing fleet trace_coverage: %+v", parsedReceipt.Obligations)
+	}
+
+	elevated := tc
+	elevated.EvidenceKind = model.EvidenceImplementationLinkedProof
+	if invErr := elevated.ValidateInvariants(); invErr == nil {
+		t.Fatal("ValidateInvariants accepted elevated implementation_linked_proof tier")
+	}
+	elevatedRaw, marshalErr := json.Marshal(elevated)
+	if marshalErr != nil {
+		t.Fatalf("marshal elevated TraceCoverage: %v", marshalErr)
+	}
+	if _, parseErr := receipt.ParseTraceCoverage(elevatedRaw); parseErr == nil {
+		t.Fatal("ParseTraceCoverage accepted elevated implementation_linked_proof tier")
+	}
+	r.Obligations[0].TraceCoverage = &elevated
+	if invErr := r.ValidateInvariants(); invErr == nil {
+		t.Fatal("Receipt.ValidateInvariants accepted elevated implementation_linked_proof trace_coverage")
+	}
 }
 
 func staleRenewalTrace(t *testing.T, data []byte) ([]byte, int) {
