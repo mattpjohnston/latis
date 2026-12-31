@@ -1039,10 +1039,11 @@ func inferUniqueGraphRoot(
 // `lake env lean --stdin` (never written into the repository) that imports every
 // project module, sweeps `_root_.Lean.collectAxioms` across ALL declarations in
 // those modules (including private theorems/lemmas/defs and generated helpers,
-// skipping only compiler-generated unsafe IR/erasure helpers whose sole extra
-// axioms are Lean's internal proof-erasure axioms), optionally validates
-// elaborated separating-pair witnesses in Lean's Environment, and emits a
-// mandatory terminal `latis-audit-complete:` summary.
+// skipping only range-less compiler-generated unsafe IR/specialization helpers
+// whose transitive dependencies are approved, internal erasure axioms, or
+// compiler-generated unsafe IR helpers), optionally validates elaborated
+// separating-pair witnesses in Lean's Environment, and emits a mandatory
+// terminal `latis-audit-complete:` summary.
 //
 // Separating-pair witness contract (--require-witnesses):
 // A valid witness must be an unconditional public theorem (zero outer forallE
@@ -1052,8 +1053,12 @@ func inferUniqueGraphRoot(
 //   - Shape B (existential pair):  (∃ x : α, bodyPos) ∧ (∃ y : α, ¬ bodyNeg) (or swapped)
 //   - Shape C (nested pair):       ∃ x : α, ∃ y : α, bodyPos[x] ∧ ¬ bodyPos[y] (or swapped)
 //
-// This makes it mathematically impossible for any universally-true or
-// universally-false predicate (even opaque or @[irreducible]) to qualify.
+// Shape A intentionally requires the same predicate constant head on both sides
+// (e.g., `IsZero 0 ∧ ¬ IsZero 1`, not mixing `IsZero 0` and `0 ≠ 1`) so
+// constant-predicate abbreviations like `Always 7 ∧ ¬ (0 = 1)` cannot bypass
+// witness checking. This makes it mathematically impossible for any
+// universally-true or universally-false predicate (even opaque or
+// `@[irreducible]`) to qualify.
 //
 // approvedAxioms MUST already be normalized once at the VerifyProject boundary.
 func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses bool) (string, error) {
@@ -1108,20 +1113,23 @@ func buildAllDeclAuditScript(modules, approvedAxioms []string, requireWitnesses 
 const (
 	leanAuditCommonHelpers = `
 namespace _LatisAudit
-private def isCodegenSuffix (s : _root_.String) : _root_.Bool :=
-  s == "_cstage1" || s == "_cstage2" || s == "_boxed" || s == "_rarg" ||
-  s == "_redArg" || s.startsWith "_closed_" || s.startsWith "_lambda_"
-
-private def hasSafeAncestor (env : _root_.Lean.Environment) : _root_.Nat → _root_.Lean.Name → _root_.Bool
-  | 0, _ => false
-  | n + 1, .str pre s =>
-    if isCodegenSuffix s then
-      match env.find? pre with
-      | _root_.Option.some (_root_.Lean.ConstantInfo.axiomInfo _) => false
-      | _root_.Option.some pci => !pci.isUnsafe || hasSafeAncestor env n pre
-      | _root_.Option.none => hasSafeAncestor env n pre
-    else false
-  | _, _ => false
+private def isCompilerUnsafe (env : _root_.Lean.Environment) (n : _root_.Lean.Name) : _root_.Lean.Core.CoreM _root_.Bool := do
+  if n == ` + "`sorryAx" + ` || !n.isInternal || !n.isInternalDetail then
+    _root_.Pure.pure false
+  else
+    match env.find? n with
+    | _root_.Option.some cinfo =>
+      let isDefOrAx := match cinfo with
+        | _root_.Lean.ConstantInfo.defnInfo _ => true
+        | _root_.Lean.ConstantInfo.axiomInfo _ => true
+        | _ => false
+      if !isDefOrAx || !cinfo.isUnsafe then
+        _root_.Pure.pure false
+      else
+        match (← _root_.Lean.findDeclarationRanges? n) with
+        | _root_.Option.some _ => _root_.Pure.pure false
+        | _root_.Option.none => _root_.Pure.pure true
+    | _root_.Option.none => _root_.Pure.pure false
 end _LatisAudit
 `
 	leanWitnessHelpers = `
@@ -1268,14 +1276,16 @@ end _LatisAudit
           for constName in modData.constNames do
             let info? := env.find? constName
             let axioms ← _root_.Lean.collectAxioms constName
-            let skipCompilerUnsafe :=
-              match info? with
-              | _root_.Option.some cinfo =>
-                (match cinfo with | _root_.Lean.ConstantInfo.defnInfo _ => true | _ => false) &&
-                cinfo.isUnsafe && constName.isInternal &&
-                _LatisAudit.hasSafeAncestor env 8 constName &&
-                !axioms.any (fun ax => ax == ` + "`sorryAx" + ` || (!approved.contains ax && ax != ` + "`lcProof" + ` && ax != ` + "`lcErased" + ` && ax != ` + "`lcCast" + ` && ax != ` + "`lcAny" + `))
-              | _root_.Option.none => false
+            let mut skipCompilerUnsafe := false
+            if (← _LatisAudit.isCompilerUnsafe env constName) then
+              let mut allAllowed := true
+              for ax in axioms do
+                if ax == ` + "`sorryAx" + ` then
+                  allAllowed := false
+                else if !approved.contains ax && ax != ` + "`lcProof" + ` && ax != ` + "`lcErased" + ` && ax != ` + "`lcCast" + ` && ax != ` + "`lcAny" + ` && ax != ` + "`lcUnreachable" + ` then
+                  if !(← _LatisAudit.isCompilerUnsafe env ax) then
+                    allAllowed := false
+              skipCompilerUnsafe := allAllowed
             if !skipCompilerUnsafe then
               checked := checked + 1
               let hasUnapproved := axioms.any (fun ax => ax == ` + "`sorryAx" + ` || !approved.contains ax)

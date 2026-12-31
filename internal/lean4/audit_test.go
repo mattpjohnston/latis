@@ -1043,9 +1043,9 @@ echo "'witness_c' does not depend on any axioms"
 			"latisIsSeparatingWitness",
 			"!fp.isConst || !fn.isConst",
 			"isConn fpw || isConn fnw",
-			"isCodegenSuffix",
-			"_LatisAudit.hasSafeAncestor env 8 constName",
-			"cinfo.isUnsafe && constName.isInternal",
+			"_LatisAudit.isCompilerUnsafe",
+			"_root_.Lean.findDeclarationRanges?",
+			"!n.isInternal || !n.isInternalDetail",
 			"!_root_.Lean.isPrivateName constName && !constName.isInternal",
 			"val.levelParams.isEmpty",
 			"latis-audit-witness:",
@@ -1058,6 +1058,8 @@ echo "'witness_c' does not depend on any axioms"
 			"latisMatchDirect (← _root_.Lean.Meta.whnf",
 			"else latisIsDirectPair lhs rhs",
 			`s.startsWith "_"`,
+			"isCodegenSuffix",
+			"hasSafeAncestor",
 			"approved : _root_.List _root_.Lean.Name := [`Classical.choice, `Quot.sound, `lcProof",
 		} {
 			if strings.Contains(string(script), forbid) {
@@ -1066,43 +1068,112 @@ echo "'witness_c' does not depend on any axioms"
 		}
 	})
 
-	t.Run("private unsafe _foo or _cstage1 referencing lcProof fails closed with structured AxiomViolation", func(t *testing.T) {
+	t.Run("forged compiler-suffix unsafe declarations fail closed while List.map/filterMap pass cleanly", func(t *testing.T) {
 		t.Parallel()
-		for _, decl := range []string{"_foo", "_cstage1"} {
-			t.Run(decl, func(t *testing.T) {
+		forgedCases := []struct {
+			name     string
+			src      string
+			declName string
+			axName   string
+		}{
+			{
+				name:     "private unsafe _foo",
+				src:      "private unsafe def _foo : False := lcProof\ntheorem good : True := trivial\n",
+				declName: "_private.Demo.0._foo",
+				axName:   "lcProof",
+			},
+			{
+				name:     "private unsafe _cstage1",
+				src:      "private unsafe def _cstage1 : False := lcProof\ntheorem good : True := trivial\n",
+				declName: "_private.Demo.0._cstage1",
+				axName:   "lcProof",
+			},
+			{
+				name:     "forged t._cstage1",
+				src:      "theorem t : True := trivial\nunsafe def t._cstage1 : False := lcProof\n",
+				declName: "t._cstage1",
+				axName:   "lcProof",
+			},
+			{
+				name:     "forged okFn._closed_1",
+				src:      "def okFn : Nat := 1\nunsafe def okFn._closed_1 : False := lcProof\ntheorem good : True := trivial\n",
+				declName: "okFn._closed_1",
+				axName:   "lcProof",
+			},
+			{
+				name:     "forged List.mapTR.loop._at.okFn._spec_1",
+				src:      "def okFn : Nat := 1\nunsafe axiom List.mapTR.loop._at.okFn._spec_1 : False\ntheorem good : True := trivial\n",
+				declName: "List.mapTR.loop._at.okFn._spec_1",
+				axName:   "List.mapTR.loop._at.okFn._spec_1",
+			},
+		}
+		for _, tc := range forgedCases {
+			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				projDir := writeLeanProjectFixture(t, map[string]string{
-					"Demo.lean": "private unsafe def " + decl + " : False := lcProof\ntheorem good : True := trivial\n",
+					"Demo.lean": tc.src,
 				})
-				privName := "_private.Demo.0." + decl
+				pubThm := "good"
+				if tc.declName == "t._cstage1" {
+					pubThm = "t"
+				}
 				lakeBin := writeFakeLake(t, `
 if [ "$1" = "build" ]; then exit 0; fi
 stdin_data=$(cat)
 if echo "$stdin_data" | grep -q "collectAxioms"; then
-  echo "'`+privName+`' depends on axioms: [lcProof]"
-  echo "'good' does not depend on any axioms"
+  echo "'`+tc.declName+`' depends on axioms: [`+tc.axName+`]"
+  echo "'`+pubThm+`' does not depend on any axioms"
   echo "latis-audit-complete: modules=1 declarations=2"
   exit 0
 fi
-echo "'good' does not depend on any axioms"
+echo "'`+pubThm+`' does not depend on any axioms"
 `)
 				res := lean4.VerifyProject(ctx, lean4.Options{
 					ProjectDir: projDir,
 					LookPath:   func(string) (string, error) { return lakeBin, nil },
 				})
 				if res.Outcome != model.OutcomeFailed || res.ReasonCode != model.ReasonCertificateInvalid {
-					t.Fatalf("private unsafe %s: got (%q, %q, %q), want (failed, certificate_invalid)", decl, res.Outcome, res.ReasonCode, res.Summary)
+					t.Fatalf("%s: got (%q, %q, %q), want (failed, certificate_invalid)", tc.name, res.Outcome, res.ReasonCode, res.Summary)
 				}
 				found := false
 				for _, v := range res.AxiomViolations {
-					if v.Theorem == privName && v.Axiom == "lcProof" && v.Kind == "unapproved_axiom" {
+					if v.Theorem == tc.declName && v.Axiom == tc.axName && v.Kind == "unapproved_axiom" {
 						found = true
 					}
 				}
 				if !found {
-					t.Errorf("expected structured lcProof unapproved_axiom violation for %s, got %+v", privName, res.AxiomViolations)
+					t.Errorf("%s: expected structured unapproved_axiom violation (%s -> %s), got %+v", tc.name, tc.declName, tc.axName, res.AxiomViolations)
 				}
 			})
+		}
+
+		// Clean List.map / List.filterMap project where compiler-generated unsafe IR helpers
+		// are skipped by _LatisAudit.isCompilerUnsafe passes with OutcomeProven.
+		cleanDir := writeLeanProjectFixture(t, map[string]string{
+			"Demo.lean": strings.Join([]string{
+				"def bump (xs : List Nat) : List Nat := xs.map Nat.succ",
+				"def keepPos (xs : List Nat) : List Nat := xs.filterMap (fun n => if n > 0 then some n else none)",
+				"theorem empty_bump : bump [] = [] := rfl",
+				"theorem empty_keep : keepPos [] = [] := rfl",
+			}, "\n") + "\n",
+		})
+		cleanLake := writeFakeLake(t, `
+if [ "$1" = "build" ]; then exit 0; fi
+stdin_data=$(cat)
+echo "'empty_bump' does not depend on any axioms"
+echo "'empty_keep' does not depend on any axioms"
+if echo "$stdin_data" | grep -q "collectAxioms"; then
+  echo "'_private.Demo.0.beqColor._@.Demo._hyg.123' does not depend on any axioms"
+  echo "latis-audit-complete: modules=1 declarations=5"
+fi
+`)
+		cleanRes := lean4.VerifyProject(ctx, lean4.Options{
+			ProjectDir: cleanDir,
+			LookPath:   func(string) (string, error) { return cleanLake, nil },
+		})
+		if cleanRes.Outcome != model.OutcomeProven || cleanRes.TheoremsChecked != 2 {
+			t.Fatalf("clean List.map/filterMap: got (%q, %q, theorems=%d, %q), want proven with 2 theorems",
+				cleanRes.Outcome, cleanRes.ReasonCode, cleanRes.TheoremsChecked, cleanRes.Summary)
 		}
 	})
 
