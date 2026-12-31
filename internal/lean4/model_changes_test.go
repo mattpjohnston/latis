@@ -1212,6 +1212,76 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 	if mcs := detectFromSingleFile(t, "Main.lean", cardBase, cardHead); len(mcs) != 0 {
 		t.Fatalf("expected 0 changes when #s term operator appears in def before proof-only edit, got %+v", mcs)
 	}
+
+	// Indented term-level `open Nat in` inside a `def` above an unrecognized `... in` command
+	// or `#eval` stays inside `def IsSafe` so weakening its body is caught as `modified def IsSafe`.
+	for _, tc := range []struct {
+		name   string
+		footer string
+	}{
+		{name: "above unrecognized in-prefix", footer: "unsuppress_compilation in\nexample : True := trivial\n"},
+		{name: "above #eval", footer: "#eval 1\n"},
+	} {
+		t.Run("def body open Nat in "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := "def IsSafe (n : Nat) : Prop :=\n  open Nat in\n  n < 10\n" + tc.footer
+			head := "def IsSafe (n : Nat) : Prop :=\n  open Nat in\n  True\n" + tc.footer
+			changes := detectFromSingleFile(t, "Main.lean", base, head)
+			if len(changes) != 1 || changes[0].Kind != "modified" || changes[0].DeclKind != "def" || changes[0].QualifiedName != "IsSafe" {
+				t.Fatalf("expected modified def IsSafe, got %+v", changes)
+			}
+		})
+	}
+
+	// Proof-only edits adding `open Nat in` inside `theorem a` above `#count_heartbeats in`
+	// or `unsuppress_compilation in`, and `#eval 1` -> `#eval 2` above `#count_heartbeats in`,
+	// emit zero model changes.
+	for _, tc := range []struct {
+		name string
+		base string
+		head string
+	}{
+		{
+			name: "proof open Nat in above #count_heartbeats in",
+			base: "theorem a : True := by\n  trivial\n#count_heartbeats in\ntheorem T : True := trivial\n",
+			head: "theorem a : True := by\n  open Nat in\n  trivial\n#count_heartbeats in\ntheorem T : True := trivial\n",
+		},
+		{
+			name: "proof open Nat in above unsuppress_compilation in",
+			base: "theorem a : True := by\n  trivial\nunsuppress_compilation in\ntheorem T : True := trivial\n",
+			head: "theorem a : True := by\n  open Nat in\n  trivial\nunsuppress_compilation in\ntheorem T : True := trivial\n",
+		},
+		{
+			name: "#eval edit above #count_heartbeats in",
+			base: "#eval 1\n#count_heartbeats in\ntheorem T : True := trivial\n",
+			head: "#eval 2\n#count_heartbeats in\ntheorem T : True := trivial\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if mcs := detectFromSingleFile(t, "Main.lean", tc.base, tc.head); len(mcs) != 0 {
+				t.Fatalf("expected 0 model changes for %s, got %+v", tc.name, mcs)
+			}
+		})
+	}
+}
+
+func TestExtractDeclarationsLinearHashCommands(t *testing.T) {
+	// 120 KB of repeated unknown `#a` lines must stay O(n) and complete well under 500ms.
+	src := []byte(strings.Repeat("#a\n", 40_000))
+	start := time.Now()
+	parsed, err := ExtractDeclarations("ManyHash.lean", src)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ExtractDeclarations(120KB #a): %v", err)
+	}
+	if len(parsed.Declarations) != 0 {
+		t.Fatalf("expected 0 declarations, got %d", len(parsed.Declarations))
+	}
+	t.Logf("120 KB repeated #a (%d bytes): elapsed=%v", len(src), elapsed)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("120 KB repeated #a took %v, expected < 500ms", elapsed)
+	}
 }
 
 func TestDetectModelChangesGlobalInPrefixesAndDanglingScopePrefixes(t *testing.T) {
@@ -1261,19 +1331,82 @@ func TestDetectModelChangesGlobalInPrefixesAndDanglingScopePrefixes(t *testing.T
 		})
 	}
 
-	// `local attribute [...] in` stays one-shot: moving it with its `example` does not affect T,
-	// while attaching it directly to `theorem T` is caught on T's theorem_context.
-	localBase := "local attribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n"
-	localMoved := "theorem T : True := trivial\nlocal attribute [instance] altLE in\nexample : True := trivial\n"
-	if mcs := detectFromSingleFile(t, "Main.lean", localBase, localMoved); len(mcs) != 0 {
-		t.Fatalf("expected local attribute in on example not to leak into T, got %+v", mcs)
+	// Preceding `open ... in` chains on persisted global `attribute`/`export ... in`
+	// prefixes are bound into the persisted entry so swapping or adding `open` is caught.
+	for _, tc := range []struct {
+		name     string
+		base     string
+		head     string
+		declKind string
+	}{
+		{
+			name:     "swap open before global attribute in example",
+			base:     "open Good in\nattribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n",
+			head:     "open Evil in\nattribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n",
+			declKind: "attribute",
+		},
+		{
+			name:     "add open before global attribute in example",
+			base:     "attribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n",
+			head:     "open Evil in\nattribute [instance] altLE in\nexample : True := trivial\ntheorem T : True := trivial\n",
+			declKind: "attribute",
+		},
+		{
+			name:     "swap open before export in #check",
+			base:     "open Good in\nexport Sub (IsSafe) in\n#check 1\ntheorem T : True := trivial\n",
+			head:     "open Evil in\nexport Sub (IsSafe) in\n#check 1\ntheorem T : True := trivial\n",
+			declKind: "export",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			changes := detectFromSingleFile(t, "Main.lean", tc.base, tc.head)
+			var sawMod bool
+			for _, mc := range changes {
+				if mc.DeclKind == tc.declKind && mc.Kind == "modified" {
+					sawMod = true
+					break
+				}
+			}
+			if !sawMod {
+				t.Fatalf("expected modified %q change for %s, got %+v", tc.declKind, tc.name, changes)
+			}
+		})
 	}
+
+	// Bracket-level scope inspection for `attribute [...] in`:
+	// - `attribute [local instance]` and `attribute [-instance]` are one-shot (moving with
+	//   `example` does not leak into `T`, while attaching directly to `T` reports `T`).
+	// - `attribute [local instance, simp]`, `attribute [scoped instance]`, and
+	//   `attribute [instance]` are globally persistent across `example`.
+	for _, tc := range []struct {
+		name           string
+		attrLine       string
+		wantPersistent bool
+	}{
+		{name: "local instance", attrLine: "attribute [local instance] altLE in", wantPersistent: false},
+		{name: "erasure -instance", attrLine: "attribute [-instance] altLE in", wantPersistent: false},
+		{name: "mixed local instance and simp", attrLine: "attribute [local instance, simp] altLE in", wantPersistent: true},
+		{name: "scoped instance", attrLine: "attribute [scoped instance] altLE in", wantPersistent: true},
+		{name: "plain instance", attrLine: "attribute [instance] altLE in", wantPersistent: true},
+	} {
+		t.Run("attribute bracket persistence "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := tc.attrLine + "\nexample : True := trivial\ntheorem T : True := trivial\n"
+			moved := "theorem T : True := trivial\n" + tc.attrLine + "\nexample : True := trivial\n"
+			mcs := detectFromSingleFile(t, "Main.lean", base, moved)
+			if gotPersistent := len(mcs) > 0; gotPersistent != tc.wantPersistent {
+				t.Fatalf("%s: got persistent=%t (mcs=%+v), want %t", tc.attrLine, gotPersistent, mcs, tc.wantPersistent)
+			}
+		})
+	}
+
 	localOnT := detectFromSingleFile(t, "Main.lean",
 		"theorem T : True := trivial\n",
-		"local attribute [instance] altLE in\ntheorem T : True := trivial\n",
+		"attribute [local instance] altLE in\ntheorem T : True := trivial\n",
 	)
 	if len(localOnT) != 1 || localOnT[0].QualifiedName != "T" || localOnT[0].DeclKind != "theorem_context" {
-		t.Fatalf("expected local attribute in directly before T to report T theorem_context, got %+v", localOnT)
+		t.Fatalf("expected attribute [local instance] in directly before T to report T theorem_context, got %+v", localOnT)
 	}
 
 	// Dangling `... in` prefix before `mutual`/`section`/`namespace` must STILL be reported

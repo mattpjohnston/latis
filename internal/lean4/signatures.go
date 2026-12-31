@@ -1241,13 +1241,56 @@ func isGloballyPersistentInPrefix(b *modelDeclBuilder) bool {
 	if b.kind != "attribute" {
 		return false
 	}
-	for j := 0; j < b.kwTokenIndex && j < len(b.rawTokens); j++ {
+	openIdx := b.kwTokenIndex + 1
+	if openIdx >= len(b.rawTokens) || b.rawTokens[openIdx].kind != tokPunct || b.rawTokens[openIdx].text != "[" {
+		return true
+	}
+	depth := 1
+	closeIdx := -1
+	for j := openIdx + 1; j < len(b.rawTokens); j++ {
 		t := b.rawTokens[j]
-		if t.kind == tokIdent && !t.isGuillemet && t.text == "local" {
-			return false
+		if isOpenDelim(t) {
+			depth++
+		} else if isCloseDelim(t) {
+			depth--
+			if depth == 0 {
+				if t.kind == tokPunct && t.text == "]" {
+					closeIdx = j
+				}
+				break
+			}
 		}
 	}
-	return true
+	if closeIdx <= openIdx+1 {
+		return true
+	}
+	entryCount := 0
+	entryStart := openIdx + 1
+	depth = 0
+	for j := openIdx + 1; j <= closeIdx; j++ {
+		isSep := j == closeIdx || (depth == 0 && b.rawTokens[j].kind == tokPunct && b.rawTokens[j].text == ",")
+		if isSep {
+			if entryStart >= j {
+				return true
+			}
+			entryCount++
+			first := b.rawTokens[entryStart]
+			isLocal := first.kind == tokIdent && !first.isGuillemet && first.text == "local"
+			isErase := !first.isGuillemet && (first.text == "-" || strings.HasPrefix(first.text, "-"))
+			if !isLocal && !isErase {
+				return true
+			}
+			entryStart = j + 1
+			continue
+		}
+		t := b.rawTokens[j]
+		if isOpenDelim(t) {
+			depth++
+		} else if isCloseDelim(t) && depth > 0 {
+			depth--
+		}
+	}
+	return entryCount == 0
 }
 
 type inPrefixItem struct {
@@ -1368,6 +1411,18 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 		}
 		pendingInChain = nil
 	}
+	prependInChain := func(bodyCanon, bodyDisp string) (string, string) {
+		if len(pendingInChain) == 0 {
+			return bodyCanon, bodyDisp
+		}
+		inCanons := make([]string, len(pendingInChain))
+		inDisps := make([]string, len(pendingInChain))
+		for idx, pi := range pendingInChain {
+			inCanons[idx] = pi.item.canonical
+			inDisps[idx] = pi.item.display
+		}
+		return strings.Join(inCanons, "\x1e") + "\x1d" + bodyCanon, strings.Join(inDisps, " ; ") + " ; " + bodyDisp
+	}
 	flushModel := func() {
 		if activeModel == nil {
 			return
@@ -1382,18 +1437,23 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				}
 				persisted := false
 				if isGloballyPersistentInPrefix(activeModel) {
+					persistedCanon, persistedDisp := prependInChain(bodyCanon, bodyDisp)
 					md := modelDecl{
 						file:          relPath,
 						kind:          activeModel.kind,
 						qualifiedName: activeModel.qualifiedName,
 						scopePrefix:   activeModel.scopePrefix,
 						anonymous:     activeModel.anonymous,
-						bodyCanonical: bodyCanon,
-						bodyDisplay:   bodyDisp,
+						bodyCanonical: persistedCanon,
+						bodyDisplay:   persistedDisp,
 					}
 					modelDecls = append(modelDecls, md)
 					markScopesNonEmpty()
-					appendSeqItem(seqIt)
+					appendSeqItem(seqItem{
+						key:       modelDeclSeqKey(md),
+						canonical: md.kind + "\x00" + md.scopePrefix + "\x00" + md.bodyCanonical,
+						display:   md.bodyDisplay,
+					})
 					persisted = true
 				}
 				pendingInChain = append(pendingInChain, inPrefixItem{
@@ -1408,14 +1468,7 @@ func parseDeclarations(relPath string, tokens []lexToken, lines []string) ([]Dec
 				return
 			}
 			if len(pendingInChain) > 0 {
-				inCanons := make([]string, len(pendingInChain))
-				inDisps := make([]string, len(pendingInChain))
-				for idx, pi := range pendingInChain {
-					inCanons[idx] = pi.item.canonical
-					inDisps[idx] = pi.item.display
-				}
-				bodyCanon = strings.Join(inCanons, "\x1e") + "\x1d" + bodyCanon
-				bodyDisp = strings.Join(inDisps, " ; ") + " ; " + bodyDisp
+				bodyCanon, bodyDisp = prependInChain(bodyCanon, bodyDisp)
 				pendingInChain = nil
 			}
 			md := modelDecl{
@@ -2405,13 +2458,20 @@ func findChainedPrefixInTokenBounded(tokens []lexToken, idx, depth int) int {
 	for j := startScan; j < len(tokens); j++ {
 		t := tokens[j]
 		if d == 0 {
-			if t.kind == tokIdent && !t.isGuillemet && t.text == "in" {
+			isInTok := t.kind == tokIdent && !t.isGuillemet && t.text == "in"
+			if t.line != tokens[j-1].line && t.col <= tok.col && !isInTok {
+				return -1
+			}
+			if isInTok {
 				if leadsToTopLevelCommand(tokens, j+1, depth+1) {
 					return j
 				}
 				return -1
 			}
 			if (t.kind == tokPunct && t.text == ":=") || (t.kind == tokIdent && !t.isGuillemet && t.text == "by") {
+				return -1
+			}
+			if t.kind == tokPunct && t.text == "#" && j+1 < len(tokens) && tokens[j+1].start == t.end && tokens[j+1].kind == tokIdent {
 				return -1
 			}
 			if j == idx+1 && tok.kind == tokIdent && tok.text == "open" && t.kind == tokIdent && !t.isGuillemet && t.text == "scoped" {
