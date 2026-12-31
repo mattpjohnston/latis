@@ -118,21 +118,25 @@ func reachableModules(proj *loadedProject, unionRoots map[string][]string, rootF
 	for fi := range proj.files {
 		f := &proj.files[fi]
 		present[f.relPath] = true
+		fp := f.relPath + "\x00"
+		fk := "f\x00" + f.relPath
 		mods := f.parsed.modules
 		if len(mods) == 0 {
 			mods = []string{""}
 		}
 		for _, mod := range mods {
-			mk := f.relPath + "\x00" + mod
+			mk := fp + mod
 			exists[mk] = true
-			idx["f\x00"+f.relPath] = append(idx["f\x00"+f.relPath], mk)
+			idx[fk] = append(idx[fk], mk)
 			if mod != "" {
-				idx["n\x00"+mod] = append(idx["n\x00"+mod], mk)
+				nk := "n\x00" + mod
+				idx[nk] = append(idx[nk], mk)
 			}
 		}
 		for rawIdx, raw := range f.parsed.rawImports {
 			owner, rest, _ := strings.Cut(raw, "\x00")
-			idx["i\x00"+f.relPath+"\x00"+owner] = append(idx["i\x00"+f.relPath+"\x00"+owner], strconv.Itoa(rawIdx)+"\x00"+rest)
+			ik := "i\x00" + fp + owner
+			idx[ik] = append(idx[ik], strconv.Itoa(rawIdx)+"\x00"+rest)
 		}
 	}
 	hasAmbiguousPathless := false
@@ -204,14 +208,15 @@ func reachableModules(proj *loadedProject, unionRoots map[string][]string, rootF
 		for head := 0; head < len(queue); head++ {
 			cur := queue[head]
 			curFile, owner, _ := strings.Cut(cur, "\x00")
+			cfp := curFile + "\x00"
 			if owner != "" {
 				for _, mk := range idx["f\x00"+curFile] {
 					if strings.HasPrefix(mk, cur+".") {
 						queue = pushUnique(queue, enqueued, allEnqueued, mk)
 					}
 				}
-				if rootMk := curFile + "\x00"; len(idx["i\x00"+rootMk]) > 0 {
-					queue = pushUnique(queue, enqueued, allEnqueued, rootMk)
+				if len(idx["i\x00"+cfp]) > 0 {
+					queue = pushUnique(queue, enqueued, allEnqueued, cfp)
 				}
 			}
 			aliases := make(map[string][]string)
@@ -259,7 +264,7 @@ func reachableModules(proj *loadedProject, unionRoots map[string][]string, rootF
 					for _, name := range names {
 						targets = appendUniqueStrings(targets, aliases[name])
 						if len(targets) == 0 {
-							if mk := curFile + "\x00" + name; exists[mk] {
+							if mk := cfp + name; exists[mk] {
 								targets = append(targets, mk)
 							}
 							if sub := cur + "." + name; owner != "" && exists[sub] {
@@ -374,13 +379,23 @@ func collectClosureEntries(
 					stmt += " -> " + rt
 				} else if fromPath == "" {
 					var parts []string
+					firstTarget, allSame := "", true
 					for _, rf := range sharedRootFiles {
 						if rt := resolved[rf+dirKey]; rt != "" {
+							if firstTarget == "" {
+								firstTarget = rt
+							} else if rt != firstTarget {
+								allSame = false
+							}
 							parts = append(parts, rf+"=>"+rt)
 						}
 					}
 					if len(parts) > 0 {
-						stmt += " -> " + strings.Join(parts, "; ")
+						if allSame {
+							stmt += " -> " + firstTarget
+						} else {
+							stmt += " -> " + strings.Join(parts, "; ")
+						}
 					} else {
 						for _, rf := range rootFiles {
 							if rt := resolved[rf+dirKey]; rt != "" {

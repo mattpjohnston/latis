@@ -1683,4 +1683,75 @@ module Q2 {
 			}
 		}
 	})
+
+	t.Run("ambiguous_uniform_shared_root_targets_collapse_without_spurious_modified", func(t *testing.T) {
+		t.Parallel()
+		sharedSrc := "module SharedTag {\n  pure val tag: int = 1\n}\nmodule Shared {\n  pure val k: int = 1\n}\n"
+		legacySrc := "module Shared {\n  pure val k: int = 99\n}\n"
+		xSrc := `module LoadShared {
+  import SharedTag from "./shared"
+}
+module X {
+  import Shared.*
+  pure val xVal: int = k
+}
+`
+		mainSrc := `module Main {
+  import X.* from "./x"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + xVal
+  val safetyInv = n >= 0
+}
+`
+		spec2WithoutX := `module Spec2 {
+  var m: int
+  action init = m' = 0
+  action step = m' = m + 1
+  val spec2Inv = m >= 0
+}
+`
+		spec2WithX := `module Spec2 {
+  import X.* from "./x"
+  var m: int
+  action init = m' = 0
+  action step = m' = m + xVal
+  val spec2Inv = m >= 0
+}
+`
+		// Case A: adding or deleting an unimported legacy.qnt with duplicate module Shared emits 0 changes.
+		withoutLegacy := map[string]string{"specs/shared.qnt": sharedSrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainSrc}
+		withLegacy := map[string]string{"specs/shared.qnt": sharedSrc, "specs/legacy.qnt": legacySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainSrc}
+		if res := runModelChangeCase(t, withoutLegacy, withLegacy, []string{"Main.safetyInv"}, ""); len(res.ModelChanges) != 0 {
+			t.Fatalf("Case A (add legacy): expected 0 model_changes, got %+v", res.ModelChanges)
+		}
+		if res := runModelChangeCase(t, withLegacy, withoutLegacy, []string{"Main.safetyInv"}, ""); len(res.ModelChanges) != 0 {
+			t.Fatalf("Case A (delete legacy): expected 0 model_changes, got %+v", res.ModelChanges)
+		}
+
+		// Case B: with legacy.qnt present on both sides, existing Spec2 adding or dropping
+		// `import X.* from "./x"` must report only Spec2, not unchanged X.
+		bWithout := map[string]string{
+			"specs/shared.qnt": sharedSrc, "specs/legacy.qnt": legacySrc,
+			"specs/x.qnt": xSrc, "specs/Main.qnt": mainSrc, "specs/Spec2.qnt": spec2WithoutX,
+		}
+		bWith := map[string]string{
+			"specs/shared.qnt": sharedSrc, "specs/legacy.qnt": legacySrc,
+			"specs/x.qnt": xSrc, "specs/Main.qnt": mainSrc, "specs/Spec2.qnt": spec2WithX,
+		}
+		for label, pair := range map[string][2]map[string]string{
+			"add_import_X":  {bWithout, bWith},
+			"drop_import_X": {bWith, bWithout},
+		} {
+			res := runModelChangeCase(t, pair[0], pair[1], []string{"Main.safetyInv", "Spec2.spec2Inv"}, "")
+			if len(res.ModelChanges) == 0 {
+				t.Fatalf("Case B (%s): expected Spec2 change, got 0 model_changes", label)
+			}
+			for _, mc := range res.ModelChanges {
+				if mc.QualifiedName != "Spec2" && !strings.HasPrefix(mc.QualifiedName, "Spec2.") {
+					t.Fatalf("Case B (%s): unchanged X/Shared/Main must not be marked changed, got %+v", label, res.ModelChanges)
+				}
+			}
+		}
+	})
 }
