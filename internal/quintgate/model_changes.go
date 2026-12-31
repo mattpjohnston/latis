@@ -12,7 +12,6 @@ package quintgate
 // CompareSpecDeclarations.
 
 import (
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,11 +22,18 @@ import (
 
 const maxModelSummaryBytes = 160
 
+func addUnique(dst []string, s string) []string {
+	for _, v := range dst {
+		if v == s {
+			return dst
+		}
+	}
+	return append(dst, s)
+}
+
 func appendUniqueStrings(dst, add []string) []string {
 	for _, s := range add {
-		if !slices.Contains(dst, s) {
-			dst = append(dst, s)
-		}
+		dst = addUnique(dst, s)
 	}
 	return dst
 }
@@ -53,29 +59,86 @@ func fileClosure(seed string, deps, cache map[string][]string) []string {
 	return files
 }
 
-func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bool) (map[string]bool, []string, map[string]string) {
+func fileClosureSet(seed string, deps, cache map[string][]string, setCache map[string]map[string]bool) map[string]bool {
+	if seed == "" {
+		return nil
+	}
+	if cached, ok := setCache[seed]; ok {
+		return cached
+	}
+	fc := fileClosure(seed, deps, cache)
+	s := make(map[string]bool, len(fc))
+	for _, ff := range fc {
+		s[ff] = true
+	}
+	setCache[seed] = s
+	return s
+}
+
+func pushUnique(queue []string, enqueued, allEnqueued map[string]bool, mks ...string) []string {
+	for _, mk := range mks {
+		if !enqueued[mk] {
+			enqueued[mk] = true
+			allEnqueued[mk] = true
+			queue = append(queue, mk)
+		}
+	}
+	return queue
+}
+
+func collectProjectRoots(proj *loadedProject, trackedReq []string, explicitProps bool) map[string][]string {
+	roots := make(map[string][]string)
+	for pass := range 2 {
+		for i := range proj.decls {
+			d := &proj.decls[i]
+			var sel bool
+			if pass == 0 {
+				sel = d.Kind == DeclInvariant || d.Kind == DeclTemporal || (d.Kind == DeclVal && IsInvariantNamedVal(d.Name))
+				if explicitProps {
+					sel = matchesRequestedInvariant(d, trackedReq)
+				}
+			} else {
+				sel = d.Name == "init" || d.Name == "step"
+			}
+			if sel {
+				roots[d.File] = addUnique(roots[d.File], d.File+"\x00"+d.Module)
+			}
+		}
+		if len(roots) > 0 {
+			break
+		}
+	}
+	return roots
+}
+
+func reachableModules(proj *loadedProject, unionRoots map[string][]string, rootFiles []string) (map[string]bool, map[string]bool, map[string]string) {
 	present := make(map[string]bool, len(proj.files))
 	idx := make(map[string][]string) // "f\x00file", "n\x00mod", "i\x00file\x00owner"
 	exists := make(map[string]bool)
-	hasPathlessImport := false
+	hasCrossFilePathless := false
 	for fi := range proj.files {
 		f := &proj.files[fi]
 		present[f.relPath] = true
-		for _, mod := range f.parsed.modules {
+		mods := f.parsed.modules
+		if len(mods) == 0 {
+			mods = []string{""}
+		}
+		for _, mod := range mods {
 			mk := f.relPath + "\x00" + mod
 			exists[mk] = true
 			idx["f\x00"+f.relPath] = append(idx["f\x00"+f.relPath], mk)
-			idx["n\x00"+mod] = append(idx["n\x00"+mod], mk)
-		}
-		if len(f.parsed.modules) == 0 {
-			mk := f.relPath + "\x00"
-			exists[mk] = true
-			idx["f\x00"+f.relPath] = append(idx["f\x00"+f.relPath], mk)
+			if mod != "" {
+				idx["n\x00"+mod] = append(idx["n\x00"+mod], mk)
+			}
 		}
 		for rawIdx, raw := range f.parsed.rawImports {
 			owner, rest, _ := strings.Cut(raw, "\x00")
-			if fromPath, _, _ := strings.Cut(rest, "\x00"); fromPath == "" {
-				hasPathlessImport = true
+			fromPath, r1, _ := strings.Cut(rest, "\x00")
+			if fromPath == "" {
+				src, _, _ := strings.Cut(r1, "\x00")
+				if src != "" && !exists[f.relPath+"\x00"+src] && (owner == "" || !exists[f.relPath+"\x00"+owner+"."+src]) {
+					hasCrossFilePathless = true
+				}
 			}
 			idx["i\x00"+f.relPath+"\x00"+owner] = append(idx["i\x00"+f.relPath+"\x00"+owner], strconv.Itoa(rawIdx)+"\x00"+rest)
 		}
@@ -85,39 +148,33 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 		f := &proj.files[fi]
 		for _, imp := range f.parsed.Imports {
 			if tf, err := resolveSnapshotImportPath(f.relPath, imp, present); err == nil {
-				fileDeps[f.relPath] = appendUniqueStrings(fileDeps[f.relPath], []string{tf})
+				fileDeps[f.relPath] = addUnique(fileDeps[f.relPath], tf)
 			}
 		}
 	}
 	fileClosureCache := make(map[string][]string, len(proj.files))
+	fileClosureSetCache := make(map[string]map[string]bool, len(proj.files))
 	fromTargetsCache := make(map[string][]string)
 
-	rootsByFile := make(map[string][]string)
-	for i := range proj.decls {
-		d := &proj.decls[i]
-		sel := d.Kind == DeclInvariant || d.Kind == DeclTemporal || (d.Kind == DeclVal && IsInvariantNamedVal(d.Name))
-		if explicitProps {
-			sel = matchesRequestedInvariant(d, trackedReq)
-		}
-		if sel {
-			rootsByFile[d.File] = appendUniqueStrings(rootsByFile[d.File], []string{d.File + "\x00" + d.Module})
-		}
-	}
-	if len(rootsByFile) == 0 {
-		for i := range proj.decls {
-			if d := &proj.decls[i]; d.Name == "init" || d.Name == "step" {
-				rootsByFile[d.File] = appendUniqueStrings(rootsByFile[d.File], []string{d.File + "\x00" + d.Module})
+	activeRoots := make(map[string]bool, len(rootFiles))
+	var activeList []string
+	var activeSeeds [][]string
+	for _, rf := range rootFiles {
+		var existing []string
+		for _, mk := range unionRoots[rf] {
+			if exists[mk] {
+				existing = append(existing, mk)
 			}
 		}
+		if len(existing) > 0 {
+			activeRoots[rf] = true
+			activeList = append(activeList, rf)
+			activeSeeds = append(activeSeeds, existing)
+		}
 	}
-	rootFiles := make([]string, 0, len(rootsByFile))
-	for rf := range rootsByFile {
-		rootFiles = append(rootFiles, rf)
-	}
-	sort.Strings(rootFiles)
 
-	numPasses := len(rootFiles)
-	if !hasPathlessImport && numPasses > 0 {
+	numPasses := len(activeList)
+	if !hasCrossFilePathless && numPasses > 0 {
 		numPasses = 1
 	}
 	allEnqueued := make(map[string]bool)
@@ -126,22 +183,13 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 		var rootFile string
 		var queue []string
 		enqueued := make(map[string]bool)
-		enqueue := func(mks ...string) {
-			for _, mk := range mks {
-				if !enqueued[mk] {
-					enqueued[mk] = true
-					allEnqueued[mk] = true
-					queue = append(queue, mk)
-				}
-			}
-		}
-		if !hasPathlessImport {
-			for _, rf := range rootFiles {
-				enqueue(rootsByFile[rf]...)
+		if !hasCrossFilePathless {
+			for _, seeds := range activeSeeds {
+				queue = pushUnique(queue, enqueued, allEnqueued, seeds...)
 			}
 		} else {
-			rootFile = rootFiles[pass]
-			enqueue(rootsByFile[rootFile]...)
+			rootFile = activeList[pass]
+			queue = pushUnique(queue, enqueued, allEnqueued, activeSeeds[pass]...)
 		}
 
 		for head := 0; head < len(queue); head++ {
@@ -150,15 +198,13 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 			if owner != "" {
 				for _, mk := range idx["f\x00"+curFile] {
 					if strings.HasPrefix(mk, cur+".") {
-						enqueue(mk)
+						queue = pushUnique(queue, enqueued, allEnqueued, mk)
 					}
 				}
-				if len(idx["i\x00"+curFile+"\x00"]) > 0 {
-					enqueue(curFile + "\x00")
+				if rootMk := curFile + "\x00"; len(idx["i\x00"+rootMk]) > 0 {
+					queue = pushUnique(queue, enqueued, allEnqueued, rootMk)
 				}
 			}
-			var loadedFiles []string
-			loadedFilesComputed := false
 			aliases := make(map[string][]string)
 			for _, entry := range idx["i\x00"+cur] {
 				rawIdxStr, rest, _ := strings.Cut(entry, "\x00")
@@ -173,10 +219,11 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 				if hasQual {
 					names = append(names, first)
 				}
+				dirKey := "\x00" + cur + "\x00" + rawIdxStr
 				var targets []string
+				rootIndep := !hasCrossFilePathless || fromPath != ""
 				if fromPath != "" {
-					fromKey := cur + "\x00" + rawIdxStr
-					if cached, ok := fromTargetsCache[fromKey]; ok {
+					if cached, ok := fromTargetsCache[dirKey]; ok {
 						targets = cached
 					} else {
 						if tf, err := resolveSnapshotImportPath(curFile, fromPath, present); err == nil {
@@ -187,7 +234,7 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 								}
 								for _, ff := range fileClosure(tf, fileDeps, fileClosureCache) {
 									if exists[ff+"\x00"+name] {
-										targets = appendUniqueStrings(targets, []string{ff + "\x00" + name})
+										targets = addUnique(targets, ff+"\x00"+name)
 									}
 								}
 								if len(targets) > 0 {
@@ -200,16 +247,9 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 								}
 							}
 						}
-						fromTargetsCache[fromKey] = targets
+						fromTargetsCache[dirKey] = targets
 					}
 				} else {
-					if !loadedFilesComputed {
-						loadedFiles = fileClosure(curFile, fileDeps, fileClosureCache)
-						if rootFile != "" && rootFile != curFile {
-							loadedFiles = appendUniqueStrings(append([]string(nil), loadedFiles...), fileClosure(rootFile, fileDeps, fileClosureCache))
-						}
-						loadedFilesComputed = true
-					}
 					// Prefer explicit aliases, then same-file modules, then modules in this
 					// root's file-loader closure, before falling back to project-wide names.
 					for _, name := range names {
@@ -219,13 +259,24 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 								targets = append(targets, curFile+"\x00"+name)
 							}
 							if owner != "" && exists[cur+"."+name] {
-								targets = appendUniqueStrings(targets, []string{cur + "." + name})
+								targets = addUnique(targets, cur+"."+name)
+							}
+							if len(targets) > 0 {
+								rootIndep = true
 							}
 						}
 						if len(targets) == 0 {
-							for _, ff := range loadedFiles {
-								if exists[ff+"\x00"+name] {
-									targets = appendUniqueStrings(targets, []string{ff + "\x00" + name})
+							if cands := idx["n\x00"+name]; len(cands) > 0 {
+								curSet := fileClosureSet(curFile, fileDeps, fileClosureCache, fileClosureSetCache)
+								var rootSet map[string]bool
+								if rootFile != "" && rootFile != curFile {
+									rootSet = fileClosureSet(rootFile, fileDeps, fileClosureCache, fileClosureSetCache)
+								}
+								for _, cand := range cands {
+									cf, _, _ := strings.Cut(cand, "\x00")
+									if curSet[cf] || rootSet[cf] {
+										targets = addUnique(targets, cand)
+									}
 								}
 							}
 						}
@@ -247,56 +298,62 @@ func reachableModules(proj *loadedProject, trackedReq []string, explicitProps bo
 					if alias != "" {
 						aliases[alias] = appendUniqueStrings(aliases[alias], targets)
 					}
-					resKey := rootFile + "\x00" + cur + "\x00" + rawIdxStr
-					if fromPath != "" {
-						resKey = "\x00" + cur + "\x00" + rawIdxStr
+					resKey := dirKey
+					if !rootIndep {
+						resKey = rootFile + dirKey
 					}
 					if _, already := resolved[resKey]; !already {
-						fmtTargets := make([]string, len(targets))
-						for ti, tg := range targets {
-							fmtTargets[ti] = strings.ReplaceAll(tg, "\x00", ":")
+						if len(targets) == 1 {
+							resolved[resKey] = strings.ReplaceAll(targets[0], "\x00", ":")
+						} else {
+							fmtTargets := make([]string, len(targets))
+							for ti, tg := range targets {
+								fmtTargets[ti] = strings.ReplaceAll(tg, "\x00", ":")
+							}
+							sort.Strings(fmtTargets)
+							resolved[resKey] = strings.Join(fmtTargets, ",")
 						}
-						sort.Strings(fmtTargets)
-						resolved[resKey] = strings.Join(fmtTargets, ",")
 					}
-					enqueue(targets...)
+					queue = pushUnique(queue, enqueued, allEnqueued, targets...)
 				}
 			}
 		}
 	}
-	return allEnqueued, rootFiles, resolved
+	return allEnqueued, activeRoots, resolved
 }
 
 func collectClosureEntries(
 	proj *loadedProject,
-	closure, commonClosure map[string]bool,
-	commonRoots, sideRoots []string,
+	closure map[string]bool,
+	sharedRootFiles, rootFiles []string,
 	resolved map[string]string,
 	trackedReq []string,
 ) map[string][]string {
 	out := make(map[string][]string)
 	for i := range proj.decls {
 		d := &proj.decls[i]
-		if !closure[d.File+"\x00"+d.Module] || isTrackedSpecDecl(d, trackedReq) {
+		mk := d.File + "\x00" + d.Module
+		if !closure[mk] || isTrackedSpecDecl(d, trackedReq) {
 			continue
 		}
 		sig := d.SignatureNormalized
 		if d.Pure {
 			sig = "pure " + sig
 		}
-		k := d.File + "\x00" + d.Module + "\x00" + string(d.Kind) + "\x00" + d.Name
+		k := mk + "\x00" + string(d.Kind) + "\x00" + d.Name
 		out[k] = append(out[k], sig)
 	}
 	for fi := range proj.files {
 		f := &proj.files[fi]
 		for _, ex := range f.parsed.modelExtras {
 			mod, r1, _ := strings.Cut(ex, "\x00")
-			if !closure[f.relPath+"\x00"+mod] {
+			mk := f.relPath + "\x00" + mod
+			if !closure[mk] {
 				continue
 			}
 			kind, r2, _ := strings.Cut(r1, "\x00")
 			name, sig, _ := strings.Cut(r2, "\x00")
-			k := f.relPath + "\x00" + mod + "\x00" + kind + "\x00" + name
+			k := mk + "\x00" + kind + "\x00" + name
 			out[k] = append(out[k], sig)
 		}
 		for rawIdx, raw := range f.parsed.rawImports {
@@ -308,32 +365,28 @@ func collectClosureEntries(
 			fromPath, r1, _ := strings.Cut(rest, "\x00")
 			_, r2, _ := strings.Cut(r1, "\x00")
 			_, stmt, _ := strings.Cut(r2, "\x00")
-			if commonClosure[mk] {
-				rawIdxStr := strconv.Itoa(rawIdx)
-				if fromPath != "" {
-					if rt := resolved["\x00"+mk+"\x00"+rawIdxStr]; rt != "" {
-						stmt += " -> " + rt
+			dirKey := "\x00" + mk + "\x00" + strconv.Itoa(rawIdx)
+			if rt := resolved[dirKey]; rt != "" {
+				stmt += " -> " + rt
+			} else if fromPath == "" {
+				var resParts []string
+				for _, rf := range sharedRootFiles {
+					if rt := resolved[rf+dirKey]; rt != "" {
+						resParts = append(resParts, rf+"=>"+rt)
 					}
+				}
+				if len(resParts) > 0 {
+					stmt += " -> " + strings.Join(resParts, "; ")
 				} else {
-					var resParts []string
-					for _, rf := range commonRoots {
-						if rt := resolved[rf+"\x00"+mk+"\x00"+rawIdxStr]; rt != "" {
-							resParts = append(resParts, rf+"=>"+rt)
+					var unionTargets []string
+					for _, rf := range rootFiles {
+						if rt := resolved[rf+dirKey]; rt != "" {
+							unionTargets = appendUniqueStrings(unionTargets, strings.Split(rt, ","))
 						}
 					}
-					if len(resParts) > 0 {
-						stmt += " -> " + strings.Join(resParts, "; ")
-					} else {
-						var unionTargets []string
-						for _, rf := range sideRoots {
-							if rt := resolved[rf+"\x00"+mk+"\x00"+rawIdxStr]; rt != "" {
-								unionTargets = appendUniqueStrings(unionTargets, strings.Split(rt, ","))
-							}
-						}
-						if len(unionTargets) > 0 {
-							sort.Strings(unionTargets)
-							stmt += " -> " + strings.Join(unionTargets, ",")
-						}
+					if len(unionTargets) > 0 {
+						sort.Strings(unionTargets)
+						stmt += " -> " + strings.Join(unionTargets, ",")
 					}
 				}
 			}
@@ -348,33 +401,31 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 	trackedReq := normalizeNameList(append(append([]string(nil), invariants...), inductiveInv))
 	explicitProps := len(invariants) > 0 || inductiveInv != ""
 
-	baseClosure, baseRoots, baseResolved := reachableModules(baseProj, trackedReq, explicitProps)
-	headClosure, headRoots, headResolved := reachableModules(headProj, trackedReq, explicitProps)
-	closure := make(map[string]bool, len(baseClosure)+len(headClosure))
-	commonClosure := make(map[string]bool, len(baseClosure))
-	for mk := range baseClosure {
-		closure[mk] = true
-		if headClosure[mk] {
-			commonClosure[mk] = true
-		}
+	unionRoots := collectProjectRoots(baseProj, trackedReq, explicitProps)
+	for rf, mks := range collectProjectRoots(headProj, trackedReq, explicitProps) {
+		unionRoots[rf] = appendUniqueStrings(unionRoots[rf], mks)
 	}
+	rootFiles := make([]string, 0, len(unionRoots))
+	for rf, mks := range unionRoots {
+		sort.Strings(mks)
+		rootFiles = append(rootFiles, rf)
+	}
+	sort.Strings(rootFiles)
+
+	closure, baseActiveRoots, baseResolved := reachableModules(baseProj, unionRoots, rootFiles)
+	headClosure, headActiveRoots, headResolved := reachableModules(headProj, unionRoots, rootFiles)
 	for mk := range headClosure {
 		closure[mk] = true
 	}
-
-	headRootSet := make(map[string]bool, len(headRoots))
-	for _, rf := range headRoots {
-		headRootSet[rf] = true
-	}
-	var commonRoots []string
-	for _, rf := range baseRoots {
-		if headRootSet[rf] {
-			commonRoots = append(commonRoots, rf)
+	var sharedRootFiles []string
+	for _, rf := range rootFiles {
+		if baseActiveRoots[rf] && headActiveRoots[rf] {
+			sharedRootFiles = append(sharedRootFiles, rf)
 		}
 	}
 
-	baseEntries := collectClosureEntries(baseProj, closure, commonClosure, commonRoots, baseRoots, baseResolved, trackedReq)
-	headEntries := collectClosureEntries(headProj, closure, commonClosure, commonRoots, headRoots, headResolved, trackedReq)
+	baseEntries := collectClosureEntries(baseProj, closure, sharedRootFiles, rootFiles, baseResolved, trackedReq)
+	headEntries := collectClosureEntries(headProj, closure, sharedRootFiles, rootFiles, headResolved, trackedReq)
 	keys := make([]string, 0, len(baseEntries)+len(headEntries))
 	for k := range baseEntries {
 		keys = append(keys, k)
@@ -384,7 +435,6 @@ func detectModelChanges(baseProj, headProj *loadedProject, invariants []string, 
 			keys = append(keys, k)
 		}
 	}
-	sort.Strings(keys)
 
 	var changes []ModelChange
 	for _, k := range keys {

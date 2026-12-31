@@ -1479,4 +1479,132 @@ module Lib {
 			t.Fatalf("expected `observation x : observation = 1 -> 2` to extract cleanly as modified observation Main.x, got %+v", obsTypeRes.ModelChanges)
 		}
 	})
+
+	t.Run("adding_invariant_while_repointing_loader_or_swapping_first_invariants_caught", func(t *testing.T) {
+		t.Parallel()
+		libSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 2
+}
+`
+		otherSrc := `module B {
+  pure val tag: int = 1
+}
+module A {
+  pure val delta: int = 1
+}
+`
+		mainSrc := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  val safetyInv = n >= 0
+}
+`
+		// Reproducer #1: P1.qnt adds p1Inv while repointing LoadP1 from ./lib -> ./other.
+		p1Base := `module LoadP1 {
+  import B from "./lib"
+}
+module P1 {
+  import A.*
+  var m: int
+  action init = m' = 0
+  action step = m' = m + delta
+}
+`
+		p1Head := `module LoadP1 {
+  import B from "./other"
+}
+module P1 {
+  import A.*
+  var m: int
+  action init = m' = 0
+  action step = m' = m + delta
+  val p1Inv = m >= 0
+}
+`
+		base1 := map[string]string{
+			"specs/Main.qnt":  mainSrc,
+			"specs/lib.qnt":   libSrc,
+			"specs/other.qnt": otherSrc,
+			"specs/P1.qnt":    p1Base,
+		}
+		head1 := map[string]string{
+			"specs/Main.qnt":  mainSrc,
+			"specs/lib.qnt":   libSrc,
+			"specs/other.qnt": otherSrc,
+			"specs/P1.qnt":    p1Head,
+		}
+		for _, invs := range [][]string{nil, {"Main.safetyInv", "P1.p1Inv"}} {
+			res := runModelChangeCase(t, base1, head1, invs, "")
+			if !hasModelChange(res.ModelChanges, "modified", "P1") {
+				t.Fatalf("reproducer #1 (invs=%v): expected modified P1 when adding p1Inv and repointing LoadP1, got %+v", invs, res.ModelChanges)
+			}
+			var sawRedirect bool
+			for _, mc := range res.ModelChanges {
+				if mc.QualifiedName == "P1" && strings.Contains(mc.BaseSummary, "lib.qnt:A") && strings.Contains(mc.HeadSummary, "other.qnt:A") {
+					sawRedirect = true
+				}
+			}
+			if !sawRedirect {
+				t.Fatalf("reproducer #1 (invs=%v): expected lib.qnt:A -> other.qnt:A in P1 change, got %+v", invs, res.ModelChanges)
+			}
+		}
+
+		// Reproducer #2: existing Q1.qnt and Q2.qnt gain their first invariants while
+		// performing opposing loader swaps (./lib <-> ./other) — no union cancellation.
+		q1Base := `module LoadQ1 {
+  import B from "./lib"
+}
+module Q1 {
+  import A.*
+  var m: int
+  action init = m' = 0
+  action step = m' = m + delta
+}
+`
+		q2Base := `module LoadQ2 {
+  import B from "./other"
+}
+module Q2 {
+  import A.*
+  var k: int
+  action init = k' = 0
+  action step = k' = k + delta
+}
+`
+		q1Head := `module LoadQ1 {
+  import B from "./other"
+}
+module Q1 {
+  import A.*
+  var m: int
+  action init = m' = 0
+  action step = m' = m + delta
+  val q1Inv = m >= 0
+}
+`
+		q2Head := `module LoadQ2 {
+  import B from "./lib"
+}
+module Q2 {
+  import A.*
+  var k: int
+  action init = k' = 0
+  action step = k' = k + delta
+  val q2Inv = k >= 0
+}
+`
+		resSwap := runModelChangeCase(t,
+			map[string]string{"specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Q1.qnt": q1Base, "specs/Q2.qnt": q2Base},
+			map[string]string{"specs/lib.qnt": libSrc, "specs/other.qnt": otherSrc, "specs/Q1.qnt": q1Head, "specs/Q2.qnt": q2Head},
+			nil,
+			"",
+		)
+		if !hasModelChange(resSwap.ModelChanges, "modified", "Q1") || !hasModelChange(resSwap.ModelChanges, "modified", "Q2") {
+			t.Fatalf("reproducer #2: expected modified Q1 and Q2 when gaining first invariants with opposing loader swap, got %+v", resSwap.ModelChanges)
+		}
+	})
 }
