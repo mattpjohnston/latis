@@ -1180,7 +1180,7 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 		})
 	}
 
-	// Standalone #check still clears pendingInChain and stays quiet on proof-only edits.
+	// Standalone #check flushes the pending chain and stays quiet on proof-only edits.
 	checkBase := defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by decide\n"
 	checkHead := defs + "open Evil in\n#check 1\ntheorem T : IsSafe 5 := by omega\n"
 	if mcs := detectFromSingleFile(t, "Main.lean", checkBase, checkHead); len(mcs) != 0 {
@@ -1368,7 +1368,7 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 	// chains exceeding the 32-level recursion cap flush into modelDecls rather than
 	// being silently dropped, while unchanged `open X in #check 1` stays quiet and
 	// dropping `#check 1` is still detected.
-	deepChain := "open Evil in\n#guard_msgs in\n" + strings.Repeat("set_option pp.all true in\n", 31)
+	deepChainTail := "#guard_msgs in\n" + strings.Repeat("set_option pp.all true in\n", 31)
 	for _, tc := range []struct {
 		name string
 		base string
@@ -1396,8 +1396,8 @@ func TestDetectModelChangesHashPrefixesAndChainedCommands(t *testing.T) {
 		},
 		{
 			name: "open Evil in #guard_msgs in plus 31 set_option in lines",
-			base: defs + "theorem T : IsSafe 5 := by decide\n",
-			head: defs + deepChain + "theorem T : IsSafe 5 := trivial\n",
+			base: defs + deepChainTail + "theorem T : IsSafe 5 := by decide\n",
+			head: defs + "open Evil in\n" + deepChainTail + "theorem T : IsSafe 5 := trivial\n",
 		},
 		{
 			name: "dropping #check between open Evil in and theorem T",
