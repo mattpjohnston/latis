@@ -1607,4 +1607,80 @@ module Q2 {
 			t.Fatalf("reproducer #2: expected modified Q1 and Q2 when gaining first invariants with opposing loader swap, got %+v", resSwap.ModelChanges)
 		}
 	})
+
+	t.Run("unchanged_newly_reachable_or_dropped_module_not_marked_modified", func(t *testing.T) {
+		t.Parallel()
+		ySrc := "module Y {\n  pure val k: int = 1\n}\n"
+		xSrc := "module X {\n  import Y.* from \"./y\"\n  pure val xVal: int = k\n}\n"
+		mainWithoutX := `module Main {
+  var n: int
+  action init = n' = 0
+  action step = n' = n + 1
+  val safetyInv = n >= 0
+}
+`
+		mainWithX := `module Main {
+  import X.* from "./x"
+  var n: int
+  action init = n' = 0
+  action step = n' = n + xVal
+  val safetyInv = n >= 0
+}
+`
+		spec2WithX := `module Spec2 {
+  import X.* from "./x"
+  var m: int
+  action init = m' = 0
+  action step = m' = m + xVal
+  val spec2Inv = m >= 0
+}
+`
+		// (a) Main adds `import X.* from "./x"`: only Main changes; unchanged X is not marked modified.
+		resAdd := runModelChangeCase(t,
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithoutX},
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithX},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resAdd.ModelChanges, "added", "Main") && !hasModelChange(resAdd.ModelChanges, "modified", "Main") {
+			t.Fatalf("(a) expected Main change when adding import X, got %+v", resAdd.ModelChanges)
+		}
+		for _, mc := range resAdd.ModelChanges {
+			if mc.QualifiedName == "X" || strings.HasPrefix(mc.QualifiedName, "X.") || mc.QualifiedName == "Y" || strings.HasPrefix(mc.QualifiedName, "Y.") {
+				t.Fatalf("(a) unchanged newly reachable X/Y must not be marked changed, got %+v", resAdd.ModelChanges)
+			}
+		}
+
+		// (b) Main drops `import X.* from "./x"`: only Main changes; unchanged X is not marked modified.
+		resDrop := runModelChangeCase(t,
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithX},
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithoutX},
+			[]string{"Main.safetyInv"},
+			"",
+		)
+		if !hasModelChange(resDrop.ModelChanges, "deleted", "Main") && !hasModelChange(resDrop.ModelChanges, "modified", "Main") {
+			t.Fatalf("(b) expected Main change when dropping import X, got %+v", resDrop.ModelChanges)
+		}
+		for _, mc := range resDrop.ModelChanges {
+			if mc.QualifiedName == "X" || strings.HasPrefix(mc.QualifiedName, "X.") || mc.QualifiedName == "Y" || strings.HasPrefix(mc.QualifiedName, "Y.") {
+				t.Fatalf("(b) unchanged dropped X/Y must not be marked changed, got %+v", resDrop.ModelChanges)
+			}
+		}
+
+		// (c) New Spec2 imports previously unreachable X: only Spec2 changes; unchanged X is not marked modified.
+		resNewSpec := runModelChangeCase(t,
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithoutX},
+			map[string]string{"specs/y.qnt": ySrc, "specs/x.qnt": xSrc, "specs/Main.qnt": mainWithoutX, "specs/Spec2.qnt": spec2WithX},
+			nil,
+			"",
+		)
+		if !hasModelChange(resNewSpec.ModelChanges, "added", "Spec2") {
+			t.Fatalf("(c) expected added Spec2, got %+v", resNewSpec.ModelChanges)
+		}
+		for _, mc := range resNewSpec.ModelChanges {
+			if mc.QualifiedName != "Spec2" && !strings.HasPrefix(mc.QualifiedName, "Spec2.") {
+				t.Fatalf("(c) adding Spec2 importing unchanged X must not mark X/Y/Main changed, got %+v", resNewSpec.ModelChanges)
+			}
+		}
+	})
 }

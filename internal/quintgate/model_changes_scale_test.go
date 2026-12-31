@@ -201,27 +201,14 @@ func TestDetectModelChangesRandomizedRootAndLoaderInvariants(t *testing.T) {
 			t.Fatalf("iter %d: invariant-only addition emitted %d spurious model_changes: %+v", iter, len(ch), ch)
 		}
 
-		// Property 2: adding a brand-new spec file importing an already-reachable module
-		// must not mark any pre-existing module S0..Sn-1 as modified.
-		baseRoots := collectProjectRoots(&baseProj, nil, false)
-		baseRootFiles := make([]string, 0, len(baseRoots))
-		for rf := range baseRoots {
-			baseRootFiles = append(baseRootFiles, rf)
-		}
-		baseClosure, _, _ := reachableModules(&baseProj, baseRoots, baseRootFiles)
-		var reachableIdx []int
-		for i := range n {
-			if baseClosure[fmt.Sprintf("S%d.qnt\x00S%d", i, i)] {
-				reachableIdx = append(reachableIdx, i)
-			}
-		}
-		if len(reachableIdx) > 0 {
-			target := reachableIdx[rng.IntN(len(reachableIdx))]
-			newSpecHead := buildProj(t, baseSpecs, target)
-			for _, mc := range detectModelChanges(&baseProj, &newSpecHead, nil, "") {
-				if mc.QualifiedName != "NewSpec" && !strings.HasPrefix(mc.QualifiedName, "NewSpec.") {
-					t.Fatalf("iter %d: adding NewSpec importing S%d spuriously flagged %+v", iter, target, mc)
-				}
+		// Property 2: adding a brand-new spec file importing ANY pre-existing module S0..Sn-1
+		// (whether previously reachable or previously unreachable / one-sided) must not mark
+		// any unchanged pre-existing module S0..Sn-1 as modified.
+		target := rng.IntN(n)
+		newSpecHead := buildProj(t, baseSpecs, target)
+		for _, mc := range detectModelChanges(&baseProj, &newSpecHead, nil, "") {
+			if mc.QualifiedName != "NewSpec" && !strings.HasPrefix(mc.QualifiedName, "NewSpec.") {
+				t.Fatalf("iter %d: adding NewSpec importing S%d spuriously flagged %+v", iter, target, mc)
 			}
 		}
 
