@@ -154,7 +154,7 @@ func TestFleetRedactsGHErrorCredentials(t *testing.T) {
 				t.Parallel()
 				root := t.TempDir()
 				stateDir, reportPath := filepath.Join(root, "state"), filepath.Join(root, "report.json")
-				bareOrigin := filepath.Join(root, "origin.git")
+				bareOrigin := filepath.Join(root, "forbidden.git")
 				initBareOriginDir(t, bareOrigin)
 				repo := initGitRepo(t, filepath.Join(root, "svc"), map[string]string{"nginx/legacy.conf": vulnNginx})
 				mustGit(t, repo, "remote", "add", "origin", bareOrigin)

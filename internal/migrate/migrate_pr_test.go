@@ -378,7 +378,7 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 		{"gh_pr_create_failure", failingScript, "connection refused", "connection refused", false, false},
 		{"gh_pr_list_resume_failure", failingScript, "connection refused", "connection refused", true, false},
 		{"install_gate_gh_pr_create_failure", failingScript, "", "connection refused", false, true},
-		{"unrecognized_gh_error", unknownScript, `unrecognized error; run \"gh pr create --base main --head pqc/w2-tls-proxy\" to see full output`, `unrecognized error; run "gh pr create --base main --head pqc/w2-tls-proxy" to see full output`, false, false},
+		{"unrecognized_gh_error", unknownScript, `gh pr create for w2-tls-proxy (pqc/w2-tls-proxy -\u003e main) failed: exit status 1 (helper output omitted because it can contain credentials; run \"gh auth status\" to inspect)`, `gh pr create for w2-tls-proxy (pqc/w2-tls-proxy -> main) failed: exit status 1 (helper output omitted because it can contain credentials; run "gh auth status" to inspect)`, false, false},
 		{"malformed_pr_url", badURLScript, "returned malformed PR URL", "returned malformed PR URL", false, false},
 	}
 	for _, tc := range ghCases {
@@ -425,7 +425,7 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 	t.Run("local_git_push_hook_rejection_drops_remote_secret", func(t *testing.T) {
 		t.Parallel()
 		repo := newVulnRepo(t)
-		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		bareOrigin := filepath.Join(t.TempDir(), "forbidden.git")
 		mustGit(t, t.TempDir(), "init", "--bare", bareOrigin)
 		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
 		mustGit(t, repo, "push", "-u", "origin", "main")
@@ -456,5 +456,32 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 		}
 		assertSanitized(t, "hook JSON", string(rawJSON), "blocked by a hook or branch rule")
 		assertSanitized(t, "hook Markdown", migrate.RenderMarkdown(rep), "blocked by a hook or branch rule")
+		if strings.Contains(string(rawJSON), "no permission") {
+			t.Fatalf("forbidden.git remote path misclassified hook rejection as no permission:\n%s", string(rawJSON))
+		}
+	})
+
+	t.Run("local_ref_lock_conflict", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		// Branch "pqc" conflicts with creating worktree branch "pqc/w2-tls-proxy".
+		mustGit(t, repo, "branch", "pqc")
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(ref lock): %v", err)
+		}
+		if !rep.HasFailures() {
+			t.Fatal("expected failed step on local ref lock conflict")
+		}
+		md := migrate.RenderMarkdown(rep)
+		if !strings.Contains(md, "ref lock conflict") || strings.Contains(md, "rejected as not up to date") {
+			t.Fatalf("unexpected ref lock diagnosis:\n%s", md)
+		}
 	})
 }

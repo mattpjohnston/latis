@@ -11,7 +11,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
-func TestFormatHelperErrorAndSafeCommands(t *testing.T) {
+func TestFormatHelperErrorClassifiesCauses(t *testing.T) {
 	t.Parallel()
 
 	baseErr := errors.New("exit status 1")
@@ -19,26 +19,29 @@ func TestFormatHelperErrorAndSafeCommands(t *testing.T) {
 	secrets := []string{"demoHeader123", "demoBasic123", "demoPush123", "demoSigned123", "demoTree123", ghToken}
 
 	cases := []struct {
-		name, op, raw, manualCmd, wantReason string
-		wantSentinel                         error
+		name, op, raw, readOnlyHint, wantReason, forbid string
+		wantSentinel                                    error
 	}{
-		{"pr_exists", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\na pull request for branch \"a\" into branch \"main\" already exists: https://github.com/o/r/pull/1?%6Bey=demoSigned123", "gh pr create --base main --head a", "pull request already exists", gitutil.ErrPRAlreadyExists},
-		{"worktree_race", "git worktree add --detach wt abc123", "fatal: failed to read '/repo/.git/worktrees/other/commondir': No such file or directory", "git worktree add --detach wt abc123", "concurrent worktree metadata race", gitutil.ErrWorktreeMetadataRace},
-		{"not_signed_in", "gh pr create for w2 failed", "gh: Authorization: Basic demoBasic123\nHTTP 401: Bad credentials " + ghToken, "gh pr create", "not signed in", nil},
-		{"no_permission", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\nGraphQL: Resource not accessible by integration", "gh pr create", "no permission", nil},
-		{"rate_limited", "gh pr list failed", "HTTP 403: API rate limit exceeded\ngh: X-API-Key: demoHeader123", "gh pr list", "rate limited", nil},
-		{"not_found_ls_tree", "git ls-tree abc123456789 docs/pypi-publishing-guide.md", "X-API-Key: demoTree123\nfatal: Not a valid object name abc123456789", "git ls-tree --full-tree abc123456789 -- docs/pypi-publishing-guide.md", "not found", nil},
-		{"not_up_to_date", "git push -u origin fix/sk-token-rotation", "remote: X-API-Key: demoPush123\n! [rejected] fix/sk-token-rotation -> fix/sk-token-rotation (non-fast-forward)", "git push -u origin fix/sk-token-rotation", "rejected as not up to date", nil},
-		{"hook_blocked", "git push -u origin pqc/w2", "remote: X-API-Key: demoPush123\nremote: docs/pypi-publishing-guide.md requires approval\n! [remote rejected] pqc/w2 -> pqc/w2 (pre-receive hook declined)", "git push -u origin pqc/w2", "blocked by a hook or branch rule", nil},
-		{"host_unreachable", "git ls-remote origin refs/heads/main", "fatal: unable to access 'https://uploads.example.invalid/x?%6Bey=demoSigned123': Could not resolve host: github.com", "git ls-remote --heads origin refs/heads/main", "host not reachable", nil},
-		{"conn_refused", "gh pr view failed", "Post https://uploads.example.invalid/asset?%6Bey=demoSigned123: dial tcp 127.0.0.1:443: connect: connection refused\ngh: X-API-Key: demoHeader123", "gh pr view https://github.com/o/r/pull/1", "connection refused", nil},
-		{"unrecognized", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\nremote: X-API-Key: demoPush123\n?%6Bey=demoSigned123 " + ghToken, "gh pr create --base main --head pqc/w2", `unrecognized error; run "gh pr create --base main --head pqc/w2" to see full output`, nil},
+		{"pr_exists", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\na pull request for branch \"a\" into branch \"main\" already exists: https://github.com/o/r/pull/1?%6Bey=demoSigned123", "gh auth status", "pull request already exists", "", gitutil.ErrPRAlreadyExists},
+		{"worktree_race", "git worktree add", "fatal: failed to read '/repo/.git/worktrees/other/commondir': No such file or directory", "git status", "concurrent worktree metadata race", "", gitutil.ErrWorktreeMetadataRace},
+		{"not_signed_in", "gh pr create for w2 failed", "gh: Authorization: Basic demoBasic123\nHTTP 401: Bad credentials " + ghToken, "gh auth status", "not signed in", "", nil},
+		{"no_permission", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\nHTTP 403 Forbidden: Resource not accessible by integration", "gh auth status", "no permission", "", nil},
+		{"rate_limited", "gh pr list failed", "HTTP 403: API rate limit exceeded\ngh: X-API-Key: demoHeader123", "gh auth status", "rate limited", "", nil},
+		{"not_found_ls_tree", "git ls-tree abc123456789 docs/pypi-publishing-guide.md", "X-API-Key: demoTree123\nfatal: Not a valid object name abc123456789", "", "not found", "", nil},
+		{"not_up_to_date", "git push", "remote: X-API-Key: demoPush123\n! [rejected] fix/sk-token-rotation -> fix/sk-token-rotation (non-fast-forward)", "git status", "rejected as not up to date", "", nil},
+		{"ref_lock_stale_file", "git worktree add", "fatal: cannot lock ref 'refs/heads/main': Unable to create '/repo/.git/refs/heads/main.lock': File exists.", "git status", "ref lock conflict", "rejected as not up to date", nil},
+		{"ref_lock_child_conflict", "git worktree add", "fatal: cannot lock ref 'refs/heads/pqc/w2': 'refs/heads/pqc' exists; cannot create 'refs/heads/pqc/w2'", "git status", "ref lock conflict", "rejected as not up to date", nil},
+		{"hook_blocked_forbidden_dir", "git push", "remote: X-API-Key: demoPush123\nremote: docs/pypi-publishing-guide.md requires approval\n! [remote rejected] pqc/w2 -> pqc/w2 (pre-receive hook declined)\nerror: failed to push some refs to '/tmp/forbidden.git'", "git status", "blocked by a hook or branch rule", "no permission", nil},
+		{"host_unreachable", "git ls-remote origin refs/heads/main", "fatal: unable to access 'https://uploads.example.invalid/x?%6Bey=demoSigned123': Could not resolve host: github.com", "", "host not reachable", "", nil},
+		{"conn_refused", "gh pr view failed", "Post https://uploads.example.invalid/asset?%6Bey=demoSigned123: dial tcp 127.0.0.1:443: connect: connection refused\ngh: X-API-Key: demoHeader123", "gh auth status", "connection refused", "", nil},
+		{"unrecognized_with_hint", "gh pr create for w2 failed", "gh: X-API-Key: demoHeader123\nremote: X-API-Key: demoPush123\n?%6Bey=demoSigned123 " + ghToken, "gh auth status", `helper output omitted because it can contain credentials; run "gh auth status" to inspect`, "", nil},
+		{"unrecognized_no_hint", "git ls-tree abc123 docs/a.md", "X-API-Key: demoTree123\nunknown helper text", "", "helper output omitted because it can contain credentials", `run "`, nil},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := gitutil.FormatHelperError(tc.op, baseErr, tc.raw, tc.manualCmd)
+			got := gitutil.FormatHelperError(tc.op, baseErr, tc.raw, tc.readOnlyHint)
 			if !errors.Is(got, baseErr) {
 				t.Fatalf("did not wrap base error: %v", got)
 			}
@@ -52,6 +55,9 @@ func TestFormatHelperErrorAndSafeCommands(t *testing.T) {
 			if !strings.Contains(msg, tc.op) || !strings.Contains(msg, tc.wantReason) {
 				t.Errorf("error %q missing op %q or reason %q", msg, tc.op, tc.wantReason)
 			}
+			if tc.forbid != "" && strings.Contains(msg, tc.forbid) {
+				t.Errorf("error %q unexpectedly contained %q", msg, tc.forbid)
+			}
 			for _, secret := range secrets {
 				if strings.Contains(msg, secret) {
 					t.Errorf("error leaked secret %q: %s", secret, msg)
@@ -59,17 +65,9 @@ func TestFormatHelperErrorAndSafeCommands(t *testing.T) {
 			}
 		})
 	}
-
-	cmd := gitutil.SafeGitCommand("-c", "http.extraHeader=Authorization: Bearer supersecret", "push", "-u", "https://u:ghs_secret999@github.com/org/repo.git?%6Bey=demoSigned123", "fix/sk-token-rotation")
-	if cmd != "git push -u https://github.com/org/repo.git fix/sk-token-rotation" {
-		t.Fatalf("SafeGitCommand(push) = %q", cmd)
-	}
-	if tree := gitutil.SafeGitCommand("ls-tree", "--full-tree", "abc123", "--", "docs/pypi-publishing-guide.md"); tree != "git ls-tree --full-tree abc123 -- docs/pypi-publishing-guide.md" {
-		t.Fatalf("SafeGitCommand(ls-tree) = %q", tree)
-	}
 }
 
-func TestRunGHClassifiesErrorsAndBuildsSafeHint(t *testing.T) {
+func TestRunGHClassifiesErrorsAndOmitsRawOutput(t *testing.T) {
 	binDir := t.TempDir()
 	workDir := t.TempDir()
 	token := "ghp" + "_RunGHFallbackSecret0123456789"
@@ -96,16 +94,16 @@ func TestRunGHClassifiesErrorsAndBuildsSafeHint(t *testing.T) {
 	if _, err := gitutil.RunGH(t.Context(), workDir, "stdout-fail"); err == nil || strings.Contains(err.Error(), "out-secret-1") || strings.Contains(err.Error(), token) || !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("RunGH(stdout-fail) = %v", err)
 	}
-	_, err := gitutil.RunGH(t.Context(), workDir, "unknown", "--repo", "github.com/org/repo", "--body", "secret-body", "https://u:urlpass@github.com/org/repo/pull/7?%6Bey=urlkey")
+	_, err := gitutil.RunGH(t.Context(), workDir, "unknown", "--base", "bug#123", "--head", "team's-patch", "--body", "secret-body", "https://u:urlpass@github.com/org/repo/pull/7?%6Bey=urlkey")
 	if err == nil {
 		t.Fatal("expected unknown failure")
 	}
-	for _, secret := range []string{"hdr-secret-2", "gateway glitch", "secret-body", "urlpass", "urlkey"} {
-		if strings.Contains(err.Error(), secret) {
-			t.Fatalf("RunGH(unknown) leaked %q: %s", secret, err)
+	for _, forbidden := range []string{"hdr-secret-2", "gateway glitch", "secret-body", "urlpass", "urlkey", "bug#123", "team's-patch", "gh unknown"} {
+		if strings.Contains(err.Error(), forbidden) {
+			t.Fatalf("RunGH(unknown) unexpectedly contained %q: %s", forbidden, err)
 		}
 	}
-	if !strings.Contains(err.Error(), `unrecognized error; run "gh unknown --repo github.com/org/repo https://github.com/org/repo/pull/7" to see full output`) {
-		t.Fatalf("RunGH(unknown) missing safe manual hint: %s", err)
+	if !strings.Contains(err.Error(), `helper output omitted because it can contain credentials; run "gh auth status" to inspect`) {
+		t.Fatalf("RunGH(unknown) missing fixed read-only hint: %s", err)
 	}
 }

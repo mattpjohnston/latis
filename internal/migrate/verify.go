@@ -2464,7 +2464,7 @@ func readGitBoundedRegularBlob(ctx context.Context, repoRoot, ref, relPath strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, false, gitutil.FormatHelperError(fmt.Sprintf("git ls-tree %s %s", gitutil.ShortSHA(ref), norm), err, stderr.String(), gitutil.SafeGitCommand("ls-tree", "--full-tree", ref, "--", norm))
+		return nil, false, gitutil.FormatHelperError(fmt.Sprintf("git ls-tree %s %s", gitutil.ShortSHA(ref), norm), err, stderr.String(), "")
 	}
 	out := stdout.Bytes()
 	if len(out) == 0 {

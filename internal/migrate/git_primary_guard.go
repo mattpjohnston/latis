@@ -199,7 +199,7 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 	writeTreeCmd.Env = append(writeTreeCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
 	treeOut, treeErr := writeTreeCmd.CombinedOutput()
 	if treeErr != nil {
-		return gitutil.FormatHelperError("refused to clean untracked primary files: write-tree", treeErr, string(treeOut), "git write-tree").Error()
+		return gitutil.FormatHelperError("refused to clean untracked primary files: write-tree", treeErr, string(treeOut), "git status").Error()
 	}
 	treeSHA := strings.TrimSpace(string(treeOut))
 

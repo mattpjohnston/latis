@@ -1903,7 +1903,7 @@ func queryRemotePRsForBranch(ctx context.Context, workDir, originURL, headBranch
 	)
 	stdout, err := gitutil.RunGH(ctx, workDir, args...)
 	if err != nil {
-		return nil, fmt.Errorf("gh pr list failed: %w", err)
+		return nil, fmt.Errorf("gh pr list for %s failed: %w", headBranch, err)
 	}
 	out := bytes.TrimSpace(stdout)
 	var items []remotePRView
@@ -3177,7 +3177,7 @@ func gitLSRemoteOriginBranch(ctx context.Context, repoRoot, branch string) (stri
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		// Never echo raw git stderr (which under GIT_TRACE=1 can contain credential-bearing remote URLs).
-		return "", false, gitutil.FormatHelperError(fmt.Sprintf("git ls-remote origin %s", ref), err, stderr.String(), gitutil.SafeGitCommand("ls-remote", "--heads", "origin", ref))
+		return "", false, gitutil.FormatHelperError(fmt.Sprintf("git ls-remote origin %s", ref), err, stderr.String(), "")
 	}
 	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		fields := strings.Fields(line)
@@ -3525,7 +3525,7 @@ func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, b
 		if latestErr == nil && latestExists && latestSHA == wantSHA {
 			return nil
 		}
-		return gitutil.FormatHelperError(fmt.Sprintf("update remote-tracking ref %s", ref), err, string(out), gitutil.SafeGitCommand("update-ref", ref, wantSHA, oldSHA))
+		return gitutil.FormatHelperError(fmt.Sprintf("update remote-tracking ref %s", ref), err, string(out), "")
 	}
 	return nil
 }
@@ -3682,7 +3682,7 @@ func gitCompareAndSwapBranchRef(ctx context.Context, repoRoot, branch, wantSHA, 
 	}
 	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "refs/heads/"+branch, wantSHA, oldSHA).CombinedOutput()
 	if err != nil {
-		return gitutil.FormatHelperError(fmt.Sprintf("restore local branch %s to %s", branch, gitutil.ShortSHA(wantSHA)), err, string(out), gitutil.SafeGitCommand("update-ref", "refs/heads/"+branch, wantSHA, oldSHA))
+		return gitutil.FormatHelperError(fmt.Sprintf("restore local branch %s to %s", branch, gitutil.ShortSHA(wantSHA)), err, string(out), "git status")
 	}
 	return nil
 }
@@ -3715,7 +3715,7 @@ func gitCompareAndDeleteBranchRef(ctx context.Context, repoRoot, branch, oldSHA 
 	}
 	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch, oldSHA).CombinedOutput()
 	if err != nil {
-		return gitutil.FormatHelperError(fmt.Sprintf("delete local branch %s at %s", branch, gitutil.ShortSHA(oldSHA)), err, string(out), gitutil.SafeGitCommand("update-ref", "-d", "refs/heads/"+branch, oldSHA))
+		return gitutil.FormatHelperError(fmt.Sprintf("delete local branch %s at %s", branch, gitutil.ShortSHA(oldSHA)), err, string(out), "git status")
 	}
 	return nil
 }
@@ -3736,7 +3736,7 @@ func gitPushForceWithLease(ctx context.Context, repoRoot, remote, branch, expect
 	refspec := fmt.Sprintf("%s:refs/heads/%s", newCommitSHA, branch)
 	out, err := gitutil.Command(ctx, repoRoot, "push", "-u", leaseArg, remote, refspec).CombinedOutput()
 	if err != nil {
-		return gitutil.FormatHelperError(fmt.Sprintf("push updated branch %s to %s with lease", branch, remote), err, string(out), gitutil.SafeGitCommand("push", "-u", leaseArg, remote, refspec))
+		return gitutil.FormatHelperError(fmt.Sprintf("push updated branch %s to %s with lease", branch, remote), err, string(out), "git status")
 	}
 	return nil
 }

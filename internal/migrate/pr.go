@@ -324,7 +324,10 @@ func runGHPRCreate(ctx context.Context, repoRoot, originURL, base, head, title, 
 	)
 	stdout, err := gitutil.RunGH(ctx, repoRoot, args...)
 	if err != nil {
-		return "", fmt.Errorf("gh pr create for %s failed: %w", label, err)
+		if label == head {
+			return "", fmt.Errorf("gh pr create for %s -> %s failed: %w", head, base, err)
+		}
+		return "", fmt.Errorf("gh pr create for %s (%s -> %s) failed: %w", label, head, base, err)
 	}
 	prURL := strings.TrimSpace(string(stdout))
 	if prURL == "" || strings.ContainsAny(prURL, " \t\r\n") {
