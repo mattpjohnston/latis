@@ -484,4 +484,41 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 			t.Fatalf("unexpected ref lock diagnosis:\n%s", md)
 		}
 	})
+
+	t.Run("remote_ref_lock_conflict", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		mustGit(t, t.TempDir(), "init", "--bare", bareOrigin)
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		mustGit(t, repo, "push", "origin", "HEAD:refs/heads/pqc")
+		installFakeGH(t, repo)
+		reportFile := filepath.Join(t.TempDir(), "remote-ref-lock.json")
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			ReportPath: reportFile,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(remote ref lock): %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected failed step on remote ref lock conflict, got summary=%+v", rep.Summary)
+		}
+		rawJSON, err := os.ReadFile(reportFile)
+		if err != nil {
+			t.Fatalf("read remote ref lock JSON report: %v", err)
+		}
+		md := migrate.RenderMarkdown(rep)
+		for label, text := range map[string]string{"JSON": string(rawJSON), "Markdown": md} {
+			if !strings.Contains(text, "ref lock conflict") || strings.Contains(text, "blocked by a hook or branch rule") {
+				t.Fatalf("unexpected remote ref lock diagnosis in %s:\n%s", label, text)
+			}
+		}
+	})
 }

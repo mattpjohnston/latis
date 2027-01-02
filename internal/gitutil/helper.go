@@ -24,10 +24,10 @@ var knownHelperCauses = []struct {
 	{"rate limited", []string{"rate limit", "http 429", "too many requests", "abuse detection"}},
 	{"not signed in", []string{"not logged into", "gh auth login", "http 401", "bad credentials", "requires authentication", "authentication failed", "could not read username", "could not read password", "terminal prompts disabled"}},
 	{"no permission", []string{"http 403", "403 forbidden", "permission denied", "resource not accessible", "must have push access", "not authorized", "insufficient permissions", "returned error: 403", "write access to repository not granted"}},
-	{"blocked by a hook or branch rule", []string{"hook declined", "remote rejected", "protected branch", "branch protection", "repository rule violations", "gh006:", "gh013:", "push declined"}},
+	{"blocked by a hook or branch rule", []string{"hook declined", "protected branch", "branch protection", "repository rule violations", "gh006:", "gh013:", "push declined"}},
 	{"rejected as not up to date", []string{"(non-fast-forward)", "(fetch first)", "(stale info)", "updates were rejected"}},
 	{"ref lock conflict", []string{"cannot lock ref"}},
-	{"connection refused", []string{"connection refused"}},
+	{"connection refused", []string{"connection refused", "could not connect to server"}},
 	{"host not reachable", []string{"could not resolve host", "no such host", "name or service not known", "temporary failure in name resolution", "network is unreachable", "no route to host", "i/o timeout", "timed out", "tls handshake timeout", "error connecting to", "dial tcp"}},
 	{"not found", []string{"http 404", "repository not found", "could not resolve to a", "no pull requests found", "not a git repository", "does not appear to be a git repository", "couldn't find remote ref", "unknown revision", "needed a single revision", "does not match any", "no such remote", "not a valid object name", "not found"}},
 }
@@ -82,9 +82,9 @@ func classifyHelperFailure(raw string) (string, error) {
 	if strings.Contains(lower, "pull request") && strings.Contains(lower, "already exists") {
 		return ErrPRAlreadyExists.Error(), ErrPRAlreadyExists
 	}
-	if strings.Contains(lower, "worktrees/") && strings.Contains(lower, "no such file or directory") &&
-		((strings.Contains(lower, "failed to read") && strings.Contains(lower, "commondir")) ||
-			strings.Contains(lower, "could not create directory of")) {
+	if strings.Contains(lower, "worktrees/") &&
+		(strings.Contains(lower, "commondir") ||
+			(strings.Contains(lower, "could not create directory of") && strings.Contains(lower, "no such file or directory"))) {
 		return ErrWorktreeMetadataRace.Error(), ErrWorktreeMetadataRace
 	}
 	for _, c := range knownHelperCauses {
