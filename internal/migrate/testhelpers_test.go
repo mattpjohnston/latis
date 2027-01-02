@@ -293,6 +293,12 @@ func installFakeGH(t *testing.T, repo string) string {
 	ghLog := filepath.Join(t.TempDir(), "gh.log")
 	escapedLog := strings.ReplaceAll(ghLog, "'", "'\\''")
 	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> '%s'\necho 'https://github.com/example/repo/pull/101'\n", escapedLog)
+	installFakeGHScript(t, repo, script)
+	return ghLog
+}
+
+func installFakeGHScript(t *testing.T, repo, script string) {
+	t.Helper()
 	realRoot, err := filepath.EvalSymlinks(repo)
 	if err != nil {
 		realRoot, err = filepath.Abs(repo)
@@ -317,7 +323,6 @@ func installFakeGH(t *testing.T, repo string) string {
 		_ = os.Remove(rootFile)
 		_ = os.Remove(hookScript)
 	})
-	return ghLog
 }
 
 func writeRepoFile(t *testing.T, repo, rel, content string) {

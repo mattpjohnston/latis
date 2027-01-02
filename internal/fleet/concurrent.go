@@ -539,7 +539,7 @@ func createTempRepoWorktree(ctx context.Context, repoPath, headSHA string) (tmpR
 	cmd := gitutil.Command(ctx, repoPath, "worktree", "add", "--detach", wtDir, headSHA)
 	if out, addErr := cmd.CombinedOutput(); addErr != nil {
 		cleanupTempRepoWorktree(repoPath, tmpRoot, wtDir)
-		return "", "", fmt.Errorf("git worktree add --detach %s: %w (%s)", headSHA, addErr, compactReason(string(out)))
+		return "", "", fmt.Errorf("git worktree add --detach %s: %w (%s)", headSHA, addErr, compactReason(gitutil.RedactHelperOutput(string(out))))
 	}
 	return tmpRoot, wtDir, nil
 }

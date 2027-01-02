@@ -326,3 +326,122 @@ func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
 		t.Fatalf("origin must contain only main (no unverified ancestry leaked), got:\n%s", originRefs)
 	}
 }
+
+func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
+	t.Parallel()
+
+	apiKeySecret := "synth-hdr-987654"
+	urlKeySecret := "signed-url-012345"
+	ghTokenSecret := "ghp" + "_SynthToken012345"
+	secrets := []string{apiKeySecret, urlKeySecret, ghTokenSecret}
+	failingScript := "#!/bin/sh\n" +
+		"printf '%s\\n' " +
+		"'Post https://api.example.invalid/up?key=" + urlKeySecret + "&exp=1: connection refused' " +
+		"'X-API-Key: " + apiKeySecret + "' " +
+		"'auth " + ghTokenSecret + "' >&2\n" +
+		"exit 1\n"
+
+	assertRedacted := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s leaked credential %q:\n%s", label, secret, text)
+			}
+		}
+		if !strings.Contains(text, "connection refused") {
+			t.Errorf("%s lost readable error context 'connection refused':\n%s", label, text)
+		}
+	}
+
+	fixNginxRunner := funcRunner{
+		name: "fix-ok",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "fixed"}, nil
+		},
+	}
+
+	t.Run("gh_pr_create_failure", func(t *testing.T) {
+		t.Parallel()
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		installFakeGHScript(t, repo, failingScript)
+		reportFile := filepath.Join(t.TempDir(), "migrate-report.json")
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			ReportPath: reportFile,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected failed step with 0 PRs opened, got summary=%+v", rep.Summary)
+		}
+		rawJSON, err := os.ReadFile(reportFile)
+		if err != nil {
+			t.Fatalf("read JSON report: %v", err)
+		}
+		assertRedacted(t, "migrate JSON report", string(rawJSON))
+		assertRedacted(t, "migrate Markdown report", migrate.RenderMarkdown(rep))
+	})
+
+	t.Run("gh_pr_list_resume_failure", func(t *testing.T) {
+		t.Parallel()
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		installFakeGHScript(t, repo, failingScript)
+		reportFile := filepath.Join(t.TempDir(), "migrate-resume-report.json")
+
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Resume:     true,
+			OpenPRs:    true,
+			ReportPath: reportFile,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run resume: %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected failed step on gh pr list failure, got summary=%+v", rep.Summary)
+		}
+		rawJSON, err := os.ReadFile(reportFile)
+		if err != nil {
+			t.Fatalf("read JSON report: %v", err)
+		}
+		assertRedacted(t, "migrate resume JSON report", string(rawJSON))
+		assertRedacted(t, "migrate resume Markdown report", migrate.RenderMarkdown(rep))
+	})
+
+	t.Run("install_gate_gh_pr_create_failure", func(t *testing.T) {
+		t.Parallel()
+		repo := initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+		installFakeGHScript(t, repo, failingScript)
+
+		_, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:        repo,
+			Policy:          defaultPolicy(t),
+			BaseBranch:      "main",
+			InstallGate:     true,
+			InstallGateOnly: true,
+			OpenPRs:         true,
+		})
+		if err == nil {
+			t.Fatal("expected install-gate gh pr create failure, got nil")
+		}
+		assertRedacted(t, "install-gate error", err.Error())
+	})
+}
