@@ -128,7 +128,7 @@ var (
 		title:         "Third-party agent transport, credentials, and permissions",
 		pack:          model.PackAgentSec,
 		rules:         []model.RuleID{"LATIS-AGENT-001", "LATIS-AGENT-002", "LATIS-AGENT-003", "LATIS-AGENT-004", "LATIS-AGENT-005", "LATIS-AGENT-006"},
-		obligationIDs: []string{"agent.policy.non_expansion", "policydiff.containment"},
+		obligationIDs: []string{"agent.policy.non_expansion"},
 	}
 )
 

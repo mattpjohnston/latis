@@ -96,23 +96,6 @@ linters:
             - github.com/mattpjohnston/latis/internal/policy
             - github.com/mattpjohnston/latis/internal/probe
             - github.com/mattpjohnston/latis/internal/scanner
-        lrat-boundary:
-          files:
-            - "**/internal/lrat/*.go"
-            - "!**/*_test.go"
-          allow:
-            - $gostd
-            - github.com/mattpjohnston/latis/internal/model
-            - github.com/mattpjohnston/latis/internal/receipt
-        lean4-boundary:
-          files:
-            - "**/internal/lean4/*.go"
-            - "!**/*_test.go"
-          allow:
-            - $gostd
-            - github.com/mattpjohnston/latis/internal/gitutil
-            - github.com/mattpjohnston/latis/internal/model
-            - github.com/mattpjohnston/latis/internal/receipt
         sshdiff-boundary:
           files:
             - "**/internal/sshdiff/*.go"

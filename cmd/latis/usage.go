@@ -44,7 +44,7 @@ func printTopLevelUsage(w io.Writer) {
 		{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
 		{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
 		{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, export, map)"},
-		{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
+		{"latis proof <subcommand>", "Check sshd -T and OpenTofu plan non-regression proofs"},
 		{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 		{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
 		{"latis init [path] [flags]", "Generate CI and coding-agent adapters"},
@@ -90,7 +90,7 @@ var (
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
 		"receipt":  {"keygen": true, "sign": true, "export": true, "verify": true, "map": true},
-		"proof":    {"lrat": true, "lean": true, "sshd-diff": true, "tofu-diff": true, "smt-cert": true, "quint": true, "verus": true, "kani": true, "policy-diff": true},
+		"proof":    {"sshd-diff": true, "tofu-diff": true},
 	}
 )
 

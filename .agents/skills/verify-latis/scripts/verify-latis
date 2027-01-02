@@ -13,8 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 STATE_FILE = "state.json"
 REQUIRED_FIXTURE_KEYS = (
     "repo-app", "repo-waiver", "repo-edge", "repo-live", "repo-agent", "repo-proof",
-    "lean-repo", "quint-repo", "rustproof-repo", "policy-repo",
-    "proof-fixtures", "tofu-fixtures", "configs",
+    "tofu-fixtures", "configs",
 )
 SSH_BANNER = "SSH-2.0-OpenSSH_9.9p1-LatisFixture"
 BUILD_TAGS = (
@@ -330,18 +329,6 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     init_fixture_repo(repo_waiver, app_base, "initial waiver fixture")
     init_fixture_repo(repo_edge, {".gitignore": ".latis/\n", "go.mod": "module example.com/latisedge\n\ngo 1.24\n", "server.go": tls_pqc.replace("latisapp", "latisedge"), "nginx/portal.conf": nginx_rl.replace("api.example.com", "portal.example.com")}, "initial pqc-ready edge fixture")
     write_tree(configs, {"sshd_config.pqc": "KexAlgorithms mlkem768x25519-sha256\nHostKeyAlgorithms ssh-ed25519\n", "sshd_config.classical": "KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\n"})
-    proof_fixtures = scratch / "proof-fixtures"
-    unsat_cnf = "c Minimal unsatisfiable 2-variable formula\np cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n"
-    unsat_lrat = "5 2 0 1 2 0\n6 0 5 3 4 0\n"
-    forged_lrat = "5 0 0\n"
-    unsat_smt = "(declare-const p Bool)\n(assert p)\n(assert (not p))\n(check-sat)\n"
-    unsat_smt_drift = "(declare-const p Bool)\n(assert p)\n(check-sat)\n"
-    unsat_alethe = "(assume a1 p)\n(assume a2 (not p))\n(step t1 (cl) :rule resolution :premises (a1 a2))\n"
-    hole_alethe = "(assume a1 p)\n(step t1 (cl) :rule hole :premises (a1))\n"
-    write_tree(proof_fixtures, {
-        "unsat.cnf": unsat_cnf, "unsat.lrat": unsat_lrat, "forged.lrat": forged_lrat,
-        "unsat.smt2": unsat_smt, "unsat.alethe": unsat_alethe, "hole.alethe": hole_alethe,
-    })
     tofu_fixtures = scratch / "tofu-fixtures"
     tofu_narrow = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after": {"ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
     tofu_widen = json.dumps({"format_version": "1.2", "terraform_version": "1.13.13", "resource_changes": [{"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "change": {"actions": ["update"], "before": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["10.0.0.0/8"]}]}, "after": {"ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}]}, "after_unknown": {}}}]}, indent=2) + "\n"
@@ -361,96 +348,15 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     sshd_root_regress = sshd_base.replace("PermitRootLogin no", "PermitRootLogin yes")
     sshd_match_bob = sshd_base + "Match User bob\n  X11Forwarding yes\n"
     repo_proof = fixtures / "repo-proof"
-    init_fixture_repo(repo_proof, {".gitignore": ".latis/\n", "etc/ssh/sshd_config": sshd_base, "proof/unsat.smt2": unsat_smt, "proof/unsat.alethe": unsat_alethe}, "initial proof and sshd baseline")
+    init_fixture_repo(repo_proof, {".gitignore": ".latis/\n", "etc/ssh/sshd_config": sshd_base}, "initial sshd and tofu proof baseline")
     for name, base, updates, msg in [
-        ("proof/lrat-valid", "main", {"proof/unsat.cnf": unsat_cnf, "proof/unsat.lrat": unsat_lrat}, "add valid committed lrat proof"),
-        ("proof/smt-drift", "main", {"proof/unsat.smt2": unsat_smt_drift}, "weaken base smt assertion"),
+        ("proof/tofu-valid", "main", {"infra/plan.json": tofu_narrow}, "add valid committed narrowed tofu plan"),
         ("sshd/pqc-upgrade", "main", {"etc/ssh/sshd_config": sshd_pqc}, "upgrade sshd kex to mlkem768"),
         ("sshd/root-regress", "main", {"etc/ssh/sshd_config": sshd_root_regress}, "weaken permitrootlogin to yes"),
         ("sshd/match-bob", "main", {"etc/ssh/sshd_config": sshd_match_bob}, "add conditional Match User bob"),
     ]:
         run_git(repo_proof, "checkout", "-b", name, base); write_tree(repo_proof, updates); run_git(repo_proof, "add", "."); run_git(repo_proof, "commit", "-m", msg)
     run_git(repo_proof, "checkout", "main")
-    lean_repo = fixtures / "lean-repo"
-    init_fixture_repo(
-        lean_repo,
-        {
-            "lean-toolchain": "leanprover/lean4:v4.14.0\n",
-            "lakefile.lean": "import Lake\nopen Lake DSL\npackage demo\n",
-            "Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  simp\nend Spec\n",
-        },
-        "initial lean4 spec baseline",
-    )
-    for name, base, updates, msg in [
-        ("lean/proof-edit", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  omega\nend Spec\n"}, "edit proof body without changing signature"),
-        ("lean/weaken-sig", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : True := trivial\nend Spec\n"}, "weaken theorem signature"),
-        ("lean/has-sorry", "main", {"Spec.lean": "namespace Spec\ntheorem safety (n : Nat) : n + 0 = n := by\n  sorry\nend Spec\n"}, "introduce forbidden sorry"),
-    ]:
-        run_git(lean_repo, "checkout", "-b", name, base); write_tree(lean_repo, updates); run_git(lean_repo, "add", "."); run_git(lean_repo, "commit", "-m", msg)
-    run_git(lean_repo, "checkout", "main")
-    quint_repo = fixtures / "quint-repo"
-    init_fixture_repo(
-        quint_repo,
-        {
-            "Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 1\n}\n",
-        },
-        "initial quint spec baseline",
-    )
-    for name, base, updates, msg in [
-        ("quint/action-edit", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  action step = count' = count + 2\n}\n"}, "edit action body without changing invariant"),
-        ("quint/weaken-inv", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= -1\n  action step = count' = count + 1\n}\n"}, "weaken quint invariant"),
-        ("quint/vacuous-true", "main", {"Spec.qnt": "module Spec {\n  var count: int\n  val safetyInv = count >= 0\n  val extraInv = (true)\n  action step = count' = count + 1\n}\n"}, "add newly introduced vacuous true invariant"),
-    ]:
-        run_git(quint_repo, "checkout", "-b", name, base); write_tree(quint_repo, updates); run_git(quint_repo, "add", "."); run_git(quint_repo, "commit", "-m", msg)
-    run_git(quint_repo, "checkout", "main")
-    verus_base = "verus! {\npub open spec fn is_safe(x: int) -> bool {\n    x >= 0\n}\npub proof fn lemma_safe(x: int)\n    requires x >= 0\n    ensures is_safe(x)\n{\n    assert(x >= 0);\n}\n}\n"
-    kani_base = "pub fn safe_id(x: u8) -> u8 { x.wrapping_add(0) }\n#[kani::proof]\n#[kani::unwind(8)]\nfn check_add() {\n    let x: u8 = kani::any();\n    let y = safe_id(x);\n    kani::assert(y == x, \"identity\");\n}\n"
-    rustproof_repo = fixtures / "rustproof-repo"
-    init_fixture_repo(rustproof_repo, {"verus/src/lib.rs": verus_base, "kani/src/lib.rs": kani_base}, "initial verus and kani proof baseline")
-    for name, base, updates, msg in [
-        ("verus/weaken-ensures", "main", {"verus/src/lib.rs": verus_base.replace("ensures is_safe(x)", "ensures true")}, "weaken verus ensures clause"),
-        ("verus/has-admit", "main", {"verus/src/lib.rs": verus_base.replace("assert(x >= 0);", "admit();")}, "introduce verus admit bypass"),
-        ("verus/body-edit", "main", {"verus/src/lib.rs": verus_base.replace("assert(x >= 0);", "assert(x + 0 >= 0);")}, "edit verus proof body without changing spec"),
-        ("kani/weaken-harness", "main", {"kani/src/lib.rs": kani_base.replace("#[kani::unwind(8)]", "#[kani::unwind(4)]")}, "lower kani unwind bound"),
-        ("kani/has-stub", "main", {"kani/src/lib.rs": "#[kani::stub(helper, fake_helper)]\n" + kani_base}, "introduce kani stub bypass"),
-        ("kani/body-edit", "main", {"kani/src/lib.rs": kani_base.replace("x.wrapping_add(0)", "x + 0u8")}, "edit kani system-under-test body without changing harness"),
-    ]:
-        run_git(rustproof_repo, "checkout", "-b", name, base); write_tree(rustproof_repo, updates); run_git(rustproof_repo, "add", "."); run_git(rustproof_repo, "commit", "-m", msg)
-    run_git(rustproof_repo, "checkout", "main")
-    policy_repo = fixtures / "policy-repo"
-    cedar_base = (
-        '@id("allow-eng")\n'
-        'permit(principal in Group::"eng", action == Action::"read", resource == Doc::"1");\n'
-        '@id("forbid-bob")\n'
-        'forbid(principal == User::"bob", action == Action::"read", resource == Doc::"1");\n'
-    )
-    rego_base = (
-        "package authz\n"
-        "import rego.v1\n"
-        "default allow := false\n"
-        "allow if {\n"
-        '  input.role == "eng"\n'
-        "}\n"
-    )
-    init_fixture_repo(
-        policy_repo,
-        {
-            ".gitignore": ".latis/\n",
-            "policies/authz.cedar": cedar_base,
-            "policies/authz.rego": rego_base,
-        },
-        "initial cedar and rego policy baseline",
-    )
-    for name, base, updates, msg in [
-        ("policy/cedar-narrow", "main", {"policies/authz.cedar": '@id("allow-eng")\npermit(principal in Group::"eng", action == Action::"read", resource == Doc::"1") when { principal.mfa == true };\n@id("forbid-bob")\nforbid(principal == User::"bob", action == Action::"read", resource == Doc::"1");\n'}, "narrow cedar permit with mfa"),
-        ("policy/cedar-drop-forbid", "main", {"policies/authz.cedar": '@id("allow-eng")\npermit(principal in Group::"eng", action == Action::"read", resource == Doc::"1");\n'}, "drop cedar forbid override"),
-        ("policy/cedar-unsupported-like", "main", {"policies/authz.cedar": cedar_base + '@id("like-rule")\npermit(principal, action == Action::"read", resource == Doc::"1") when { principal.name like "admin*" };\n'}, "add unsupported cedar like pattern"),
-        ("policy/rego-narrow", "main", {"policies/authz.rego": 'package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  input.role == "eng"\n  input.mfa == true\n}\n'}, "narrow rego allow with mfa"),
-        ("policy/rego-default-allow", "main", {"policies/authz.rego": 'package authz\nimport rego.v1\ndefault allow := true\nallow if {\n  input.role == "eng"\n}\n'}, "change rego default allow to true"),
-        ("policy/rego-dynamic-data", "main", {"policies/authz.rego": 'package authz\nimport rego.v1\ndefault allow := false\nallow if {\n  data.admins[input.user]\n}\n'}, "add dynamic data reference in rego"),
-    ]:
-        run_git(policy_repo, "checkout", "-b", name, base); write_tree(policy_repo, updates); run_git(policy_repo, "add", "."); run_git(policy_repo, "commit", "-m", msg)
-    run_git(policy_repo, "checkout", "main")
     repo_live = fixtures / "repo-live"
     init_fixture_repo(repo_live, {".gitignore": ".latis/\n", "nginx/live.conf": "http {\n  server {\n    listen 443 ssl;\n    server_name live.example.invalid;\n    location / {\n      return 200 \"ok\";\n    }\n  }\n}\n"}, "initial live rollout fixture")
     repo_agent = fixtures / "repo-agent"
@@ -473,10 +379,7 @@ def seed_fixtures(scratch: Path) -> dict[str, str]:
     run_git(repo_agent, "checkout", "main")
     return {
         "repo-app": str(repo_app), "repo-waiver": str(repo_waiver), "repo-edge": str(repo_edge), "repo-live": str(repo_live), "repo-agent": str(repo_agent),
-        "repo-proof": str(repo_proof), "lean-repo": str(lean_repo), "quint-repo": str(quint_repo),
-        "rustproof-repo": str(rustproof_repo),
-        "policy-repo": str(policy_repo),
-        "proof-fixtures": str(proof_fixtures),
+        "repo-proof": str(repo_proof),
         "tofu-fixtures": str(tofu_fixtures), "configs": str(configs),
     }
 
@@ -539,10 +442,6 @@ def substitute_token(raw: str, state: dict[str, Any]) -> str:
         "{run_dir}": state["run_dir"], "{scratch}": str(Path(state["run_dir"]) / "scratch"),
         "{repo-app}": state["fixtures"]["repo-app"], "{repo-waiver}": state["fixtures"]["repo-waiver"],
         "{repo-edge}": state["fixtures"]["repo-edge"], "{repo-live}": state["fixtures"]["repo-live"], "{repo-agent}": state["fixtures"]["repo-agent"], "{repo-proof}": state["fixtures"]["repo-proof"],
-        "{lean-repo}": state["fixtures"]["lean-repo"], "{quint-repo}": state["fixtures"]["quint-repo"],
-        "{rustproof-repo}": state["fixtures"]["rustproof-repo"],
-        "{policy-repo}": state["fixtures"]["policy-repo"],
-        "{proof-fixtures}": state["fixtures"]["proof-fixtures"],
         "{tofu-fixtures}": state["fixtures"]["tofu-fixtures"], "{configs}": state["fixtures"]["configs"],
         "{http_port}": str(state["http_port"]), "{ssh_port}": str(state["ssh_port"]),
     }
@@ -639,15 +538,8 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     req_paths = [
         Path(state["fixtures"]["repo-app"]) / ".git", Path(state["fixtures"]["repo-waiver"]) / ".git",
         Path(state["fixtures"]["repo-edge"]) / ".git", Path(state["fixtures"]["repo-proof"]) / ".git",
-        Path(state["fixtures"]["lean-repo"]) / ".git", Path(state["fixtures"]["quint-repo"]) / ".git",
-        Path(state["fixtures"]["rustproof-repo"]) / ".git",
-        Path(state["fixtures"]["policy-repo"]) / ".git",
-        Path(state["fixtures"]["proof-fixtures"]) / "unsat.cnf",
-        Path(state["fixtures"]["proof-fixtures"]) / "unsat.lrat", Path(state["fixtures"]["proof-fixtures"]) / "forged.lrat",
         Path(state["fixtures"]["tofu-fixtures"]) / "narrow.json", Path(state["fixtures"]["tofu-fixtures"]) / "widen.json",
         Path(state["fixtures"]["tofu-fixtures"]) / "unknown.json",
-        Path(state["fixtures"]["proof-fixtures"]) / "unsat.smt2", Path(state["fixtures"]["proof-fixtures"]) / "unsat.alethe",
-        Path(state["fixtures"]["proof-fixtures"]) / "hole.alethe",
         Path(state["fixtures"]["repo-live"]) / ".git",
         Path(state["fixtures"]["repo-agent"]) / ".git",
         Path(state["fixtures"]["configs"]) / "sshd_config.pqc", Path(state["fixtures"]["configs"]) / "sshd_config.classical",

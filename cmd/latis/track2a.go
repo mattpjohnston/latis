@@ -78,35 +78,14 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	targetsCSV := fs.String("targets", "", "comma-separated target file paths or globs")
 	rulesCSV := fs.String("rules", "", "comma-separated expected rule IDs")
 	noExec := fs.Bool("no-exec", false, "skip working-dir build/test/custom verify commands (emits unknown with reason_code exec_disabled)")
-	approveModelChanges := fs.Bool("approve-model-changes", false, "explicitly approve disclosed proof model changes since base for this verification")
 	receiptPath := fs.String("receipt", "", "optional path to write a canonical latis-receipt/v1 verification receipt")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
-	lratCNF := fs.String("lrat-cnf", "", "optional path to DIMACS CNF formula paired with --lrat-proof")
-	lratProof := fs.String("lrat-proof", "", "optional path to ASCII LRAT proof paired with --lrat-cnf")
-	lratObligationID := fs.String("lrat-obligation-id", "", "optional receipt obligation ID for LRAT verification")
-	smtProblem := fs.String("smt-problem", "", "optional path to SMT-LIB2 problem paired with --smt-proof")
-	smtProof := fs.String("smt-proof", "", "optional path to Alethe or CPC proof paired with --smt-problem")
-	smtFormat := fs.String("smt-format", "", "optional SMT proof format (auto | alethe | cpc)")
-	smtObligationID := fs.String("smt-obligation-id", "", "optional receipt obligation ID for SMT proof verification")
-	leanDir := fs.String("lean-dir", "", "optional repository-relative Lean 4 project directory (use '.' for repo root)")
-	leanAxiomsCSV := fs.String("lean-axioms", "", "optional comma-separated approved Lean 4 axioms")
-	quintDir := fs.String("quint-dir", "", "optional repository-relative Quint spec directory (use '.' for repo root)")
-	quintInvariantsCSV := fs.String("quint-invariants", "", "optional comma-separated Quint invariant names to guard and verify")
-	quintMaxSteps := fs.Int("quint-max-steps", 0, "optional maximum trace steps passed to quint verify (0 uses quint default)")
-	quintInductiveInv := fs.String("quint-inductive-invariant", "", "optional Quint inductive invariant name passed to quint verify")
-	verusDir := fs.String("verus-dir", "", "optional repository-relative Verus crate directory (use '.' for repo root)")
-	verusEntriesCSV := fs.String("verus-entries", "", "optional comma-separated .rs entry files relative to --verus-dir")
-	kaniDir := fs.String("kani-dir", "", "optional repository-relative Kani crate directory (use '.' for repo root)")
-	kaniHarnessesCSV := fs.String("kani-harnesses", "", "optional comma-separated Kani harness names to guard and verify")
 	sshdSemanticDiff := fs.Bool("sshd-semantic-diff", false, "evaluate sshd -T semantic non-regression (H ⊆ B) on changed sshd_config files")
 	sshdMatchContext := fs.String("sshd-match-context", "", "optional sshd -T -C match context for --sshd-semantic-diff")
 	sshdStrictAlgSubset := fs.Bool("sshd-strict-alg-subset", false, "require strict algorithm subset without policy-aware PQC additions in --sshd-semantic-diff")
 	tofuPlan := fs.String("tofu-plan", "", "optional path to rendered OpenTofu/Terraform JSON plan or binary .tfplan")
 	tofuBasePlan := fs.String("tofu-base-plan", "", "optional path to baseline rendered OpenTofu/Terraform JSON plan or state paired with --tofu-plan")
 	tofuObligationID := fs.String("tofu-obligation-id", "", "optional receipt obligation ID for OpenTofu plan non-regression")
-	policyDiffPath := fs.String("policy-diff-path", "", "optional repository-relative .cedar/.rego file or directory for policy containment diff (H ⊆ B)")
-	policyDiffFormat := fs.String("policy-diff-format", "", "optional policy format for --policy-diff-path (auto | cedar | rego)")
-	policyDiffObligationID := fs.String("policy-diff-obligation-id", "", "optional receipt obligation ID for policy containment diff")
 	jsonOut := fs.Bool("json", true, "print structured latis-verify-step/v1 JSON to stdout (false prints Markdown)")
 
 	repo, err := parseRepoFlags(fs, args)
@@ -127,24 +106,12 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 	packExplicit := false
 	rulesExplicit := false
-	leanAxiomsExplicit := false
-	quintInvariantsExplicit := false
-	verusEntriesExplicit := false
-	kaniHarnessesExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pack":
 			packExplicit = true
 		case "rules":
 			rulesExplicit = true
-		case "lean-axioms":
-			leanAxiomsExplicit = true
-		case "quint-invariants":
-			quintInvariantsExplicit = true
-		case "verus-entries":
-			verusEntriesExplicit = true
-		case "kani-harnesses":
-			kaniHarnessesExplicit = true
 		}
 	})
 	if *planPath != "" && !packExplicit {
@@ -165,38 +132,6 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 			rules = append(rules, model.RuleID(tok))
 		}
 	}
-	var leanAxioms []string
-	if leanAxiomsExplicit {
-		var axErr error
-		leanAxioms, axErr = parseCommaListStrict("--lean-axioms", *leanAxiomsCSV)
-		if axErr != nil {
-			return 2, axErr
-		}
-	}
-	var quintInvariants []string
-	if quintInvariantsExplicit {
-		var invErr error
-		quintInvariants, invErr = parseCommaListStrict("--quint-invariants", *quintInvariantsCSV)
-		if invErr != nil {
-			return 2, invErr
-		}
-	}
-	var verusEntries []string
-	if verusEntriesExplicit {
-		var veErr error
-		verusEntries, veErr = parseCommaListStrict("--verus-entries", *verusEntriesCSV)
-		if veErr != nil {
-			return 2, veErr
-		}
-	}
-	var kaniHarnesses []string
-	if kaniHarnessesExplicit {
-		var khErr error
-		kaniHarnesses, khErr = parseCommaListStrict("--kani-harnesses", *kaniHarnessesCSV)
-		if khErr != nil {
-			return 2, khErr
-		}
-	}
 
 	if dirErr := requireDirectory("verify-step path", repo); dirErr != nil {
 		return 2, dirErr
@@ -210,46 +145,25 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 
 	rep, err := migrate.RunVerifyStep(ctx, migrate.VerifyStepOptions{
-		RepoRoot:                repo,
-		Policy:                  pol,
-		PlanPath:                *planPath,
-		LoadedPlan:              loadedPlan,
-		StepID:                  *stepID,
-		BaseRef:                 *baseRef,
-		HeadRef:                 *headRef,
-		Targets:                 targets,
-		Rules:                   rules,
-		NoExec:                  *noExec,
-		ApproveModelChanges:     *approveModelChanges,
-		RequiredManifestPath:    *requiredManifest,
-		ReceiptPath:             *receiptPath,
-		LatisVersion:            version,
-		LRATCNFPath:             *lratCNF,
-		LRATProofPath:           *lratProof,
-		LRATObligationID:        *lratObligationID,
-		SMTProblemPath:          *smtProblem,
-		SMTProofPath:            *smtProof,
-		SMTFormat:               *smtFormat,
-		SMTObligationID:         *smtObligationID,
-		LeanDir:                 *leanDir,
-		LeanApprovedAxioms:      leanAxioms,
-		QuintDir:                *quintDir,
-		QuintInvariants:         quintInvariants,
-		QuintMaxSteps:           *quintMaxSteps,
-		QuintInductiveInvariant: *quintInductiveInv,
-		VerusDir:                *verusDir,
-		VerusEntries:            verusEntries,
-		KaniDir:                 *kaniDir,
-		KaniHarnesses:           kaniHarnesses,
-		SSHDSemanticDiff:        *sshdSemanticDiff,
-		SSHDMatchContext:        *sshdMatchContext,
-		SSHDStrictAlgSubset:     *sshdStrictAlgSubset,
-		TofuPlanPath:            *tofuPlan,
-		TofuBasePlanPath:        *tofuBasePlan,
-		TofuObligationID:        *tofuObligationID,
-		PolicyDiffPath:          *policyDiffPath,
-		PolicyDiffFormat:        *policyDiffFormat,
-		PolicyDiffObligationID:  *policyDiffObligationID,
+		RepoRoot:             repo,
+		Policy:               pol,
+		PlanPath:             *planPath,
+		LoadedPlan:           loadedPlan,
+		StepID:               *stepID,
+		BaseRef:              *baseRef,
+		HeadRef:              *headRef,
+		Targets:              targets,
+		Rules:                rules,
+		NoExec:               *noExec,
+		RequiredManifestPath: *requiredManifest,
+		ReceiptPath:          *receiptPath,
+		LatisVersion:         version,
+		SSHDSemanticDiff:     *sshdSemanticDiff,
+		SSHDMatchContext:     *sshdMatchContext,
+		SSHDStrictAlgSubset:  *sshdStrictAlgSubset,
+		TofuPlanPath:         *tofuPlan,
+		TofuBasePlanPath:     *tofuBasePlan,
+		TofuObligationID:     *tofuObligationID,
 	})
 	if err != nil {
 		if isGitRefError(err) {

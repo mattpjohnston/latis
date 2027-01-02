@@ -3163,14 +3163,28 @@ func TestPolicyDiffReceiptBindingAndFailClosedGuards(t *testing.T) {
 		t.Fatalf("expected environmental skip rejected for policy-diff receipt, got %+v", skipped)
 	}
 
-	// Changed .rego file without policy_diff_path fails closed.
+	// Unbound receipt touching a .rego file is not blocked now that policy-diff is retired,
+	// whereas a legacy receipt declaring a policy-diff check without proof_config still fails closed.
+	plainRego := makeValidSealedReceipt(t)
+	plainRego.ChangedFiles = []string{"policies/authz.rego"}
+	if err := receipt.NormalizeAndSeal(plainRego); err != nil {
+		t.Fatal(err)
+	}
+	if scope, reasons := receipt.EvaluateScopeCompleteness(plainRego, nil); scope != receipt.ScopeComplete {
+		t.Fatalf("expected unbound .rego change without policy-diff config to keep complete scope, got %s (%v)", scope, reasons)
+	}
 	missingCfg := makeValidSealedReceipt(t)
-	missingCfg.ChangedFiles = []string{"policies/authz.rego"}
+	missingCfg.Checks = append(missingCfg.Checks, receipt.CheckEntry{
+		Name:           "policy-diff",
+		Passed:         true,
+		Outcome:        model.OutcomeProven,
+		EvidenceMethod: model.MethodSymbolicContainment,
+	})
 	if err := receipt.NormalizeAndSeal(missingCfg); err != nil {
 		t.Fatal(err)
 	}
 	if scope, _ := receipt.EvaluateScopeCompleteness(missingCfg, nil); scope == receipt.ScopeComplete {
-		t.Fatal("expected changed .rego without proof_config.policy_diff_path to fail scope completeness")
+		t.Fatal("expected policy-diff check without proof_config.policy_diff_path to fail scope completeness")
 	}
 
 	// Uncovered second file fails closed.
@@ -3435,7 +3449,7 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 	}
 
 	// 8. Verify next-step hints: passing receipt recommends receipt verify --approve-model-changes;
-	// review_required or unsatisfied-obligation receipt recommends regenerating via verify-step.
+	// review_required or unsatisfied-obligation legacy receipt explains it cannot be accepted with --approve-model-changes alone.
 	if !strings.Contains(rendered, "review model_changes and re-run with --approve-model-changes if authorized") {
 		t.Fatalf("expected passing-verdict next hint for signed receipt:\n%s", rendered)
 	}
@@ -3447,7 +3461,7 @@ func TestReceiptModelChangesGatingAndOwnerApproval(t *testing.T) {
 	}
 	reviewReqRes := receipt.EvaluateAcceptance(reviewReq)
 	reviewReqText := receipt.RenderVerifyText(&reviewReqRes)
-	wantRegenHint := "review model_changes and regenerate the receipt with latis verify-step --approve-model-changes if authorized"
+	wantRegenHint := "review model_changes; this legacy receipt did not complete model-change verification and cannot be accepted with --approve-model-changes alone"
 	if !strings.Contains(reviewReqText, wantRegenHint) {
 		t.Fatalf("expected regenerate hint for review_required receipt, got:\n%s", reviewReqText)
 	}
