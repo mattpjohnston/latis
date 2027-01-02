@@ -1879,13 +1879,13 @@ func queryRemotePRView(ctx context.Context, workDir, prURL string) (remotePRView
 	out := bytes.TrimSpace(stdout)
 	var payload remotePRView
 	if unmarshalErr := json.Unmarshal(out, &payload); unmarshalErr != nil {
-		return remotePRView{}, fmt.Errorf("parse gh pr view JSON: %w (%s)", unmarshalErr, gitutil.RedactHelperOutput(string(out)))
+		return remotePRView{}, errors.New("gh pr view returned invalid JSON")
 	}
 	payload.State = strings.ToUpper(strings.TrimSpace(payload.State))
 	payload.BaseRefName = strings.TrimSpace(payload.BaseRefName)
 	payload.HeadRefName = strings.TrimSpace(payload.HeadRefName)
 	if payload.State == "" {
-		return remotePRView{}, fmt.Errorf("empty PR state from gh pr view (%s)", gitutil.RedactHelperOutput(string(out)))
+		return remotePRView{}, errors.New("gh pr view returned empty PR state")
 	}
 	return payload, nil
 }
@@ -1908,7 +1908,7 @@ func queryRemotePRsForBranch(ctx context.Context, workDir, originURL, headBranch
 	out := bytes.TrimSpace(stdout)
 	var items []remotePRView
 	if unmarshalErr := json.Unmarshal(out, &items); unmarshalErr != nil {
-		return nil, fmt.Errorf("parse gh pr list JSON: %w (%s)", unmarshalErr, gitutil.RedactHelperOutput(string(out)))
+		return nil, errors.New("gh pr list returned invalid JSON")
 	}
 	for i := range items {
 		items[i].State = strings.ToUpper(strings.TrimSpace(items[i].State))
@@ -3177,7 +3177,7 @@ func gitLSRemoteOriginBranch(ctx context.Context, repoRoot, branch string) (stri
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		// Never echo raw git stderr (which under GIT_TRACE=1 can contain credential-bearing remote URLs).
-		return "", false, fmt.Errorf("git ls-remote origin %s: %w", ref, err)
+		return "", false, gitutil.FormatHelperError(fmt.Sprintf("git ls-remote origin %s", ref), err, stderr.String(), gitutil.SafeGitCommand("ls-remote", "--heads", "origin", ref))
 	}
 	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		fields := strings.Fields(line)
@@ -3525,7 +3525,7 @@ func gitCompareAndSwapRemoteTrackingRef(ctx context.Context, repoRoot, remote, b
 		if latestErr == nil && latestExists && latestSHA == wantSHA {
 			return nil
 		}
-		return fmt.Errorf("update remote-tracking ref %s: %w (%s)", ref, err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		return gitutil.FormatHelperError(fmt.Sprintf("update remote-tracking ref %s", ref), err, string(out), gitutil.SafeGitCommand("update-ref", ref, wantSHA, oldSHA))
 	}
 	return nil
 }
@@ -3682,7 +3682,7 @@ func gitCompareAndSwapBranchRef(ctx context.Context, repoRoot, branch, wantSHA, 
 	}
 	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "refs/heads/"+branch, wantSHA, oldSHA).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("restore local branch %s to %s: %w (%s)", branch, gitutil.ShortSHA(wantSHA), err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		return gitutil.FormatHelperError(fmt.Sprintf("restore local branch %s to %s", branch, gitutil.ShortSHA(wantSHA)), err, string(out), gitutil.SafeGitCommand("update-ref", "refs/heads/"+branch, wantSHA, oldSHA))
 	}
 	return nil
 }
@@ -3715,7 +3715,7 @@ func gitCompareAndDeleteBranchRef(ctx context.Context, repoRoot, branch, oldSHA 
 	}
 	out, err := gitutil.Command(ctx, repoRoot, "update-ref", "-d", "refs/heads/"+branch, oldSHA).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("delete local branch %s at %s: %w (%s)", branch, gitutil.ShortSHA(oldSHA), err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		return gitutil.FormatHelperError(fmt.Sprintf("delete local branch %s at %s", branch, gitutil.ShortSHA(oldSHA)), err, string(out), gitutil.SafeGitCommand("update-ref", "-d", "refs/heads/"+branch, oldSHA))
 	}
 	return nil
 }
@@ -3736,7 +3736,7 @@ func gitPushForceWithLease(ctx context.Context, repoRoot, remote, branch, expect
 	refspec := fmt.Sprintf("%s:refs/heads/%s", newCommitSHA, branch)
 	out, err := gitutil.Command(ctx, repoRoot, "push", "-u", leaseArg, remote, refspec).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("push updated branch %s to %s with lease: %w (%s)", branch, remote, err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		return gitutil.FormatHelperError(fmt.Sprintf("push updated branch %s to %s with lease", branch, remote), err, string(out), gitutil.SafeGitCommand("push", "-u", leaseArg, remote, refspec))
 	}
 	return nil
 }

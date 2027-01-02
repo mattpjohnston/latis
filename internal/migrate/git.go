@@ -29,7 +29,8 @@ func runGitWithEnv(ctx context.Context, repoRoot string, extraEnv []string, args
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		safeCmd := gitutil.SafeGitCommand(args...)
+		return "", gitutil.FormatHelperError(safeCmd, err, string(out), safeCmd)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -65,7 +66,8 @@ func runGitStdout(ctx context.Context, repoRoot string, args ...string) (string,
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return strings.TrimSpace(stdout.String()), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, gitutil.RedactHelperOutput(strings.TrimSpace(stderr.String())))
+		safeCmd := gitutil.SafeGitCommand(args...)
+		return "", gitutil.FormatHelperError(safeCmd, err, stderr.String(), safeCmd)
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
@@ -165,7 +167,7 @@ func gitHashObjectBytes(ctx context.Context, repoRoot string, data []byte) (stri
 	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git hash-object: %w (%s)", err, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+		return "", gitutil.FormatHelperError("git hash-object", err, string(out), "git hash-object -w --stdin")
 	}
 	return strings.TrimSpace(string(out)), nil
 }

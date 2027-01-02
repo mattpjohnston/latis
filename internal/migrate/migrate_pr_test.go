@@ -11,6 +11,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
@@ -330,29 +331,38 @@ func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
 func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 	t.Parallel()
 
-	apiKeySecret := "synth-hdr-987654"
+	apiKeySecret := "demoHeader123"
+	basicSecret := "demoBasic123"
 	urlKeySecret := "signed-url-012345"
+	pctKeySecret := "demoSigned123"
 	ghTokenSecret := "ghp" + "_SynthToken012345"
-	secrets := []string{apiKeySecret, urlKeySecret, ghTokenSecret}
-	failingScript := "#!/bin/sh\n" +
-		"printf '%s\\n' " +
-		"'Post https://api.example.invalid/up?key=" + urlKeySecret + "&exp=1: connection refused' " +
-		"'X-API-Key: " + apiKeySecret + "' " +
-		"'auth " + ghTokenSecret + "' >&2\n" +
-		"exit 1\n"
+	hookSecret := "demoPush123"
+	badURLSecret := "bad-url-secret-999"
+	secrets := []string{apiKeySecret, basicSecret, urlKeySecret, pctKeySecret, ghTokenSecret, hookSecret, badURLSecret}
 
-	assertRedacted := func(t *testing.T, label, text string) {
+	failingScript := "#!/bin/sh\nprintf '%s\\n' " +
+		"'Post https://api.example.invalid/up?key=" + urlKeySecret + "&%6Bey=" + pctKeySecret + "&exp=1: connection refused' " +
+		"'gh: X-API-Key: " + apiKeySecret + "' 'gh: Authorization: Basic " + basicSecret + "' 'auth " + ghTokenSecret + "' >&2\nexit 1\n"
+	unknownScript := "#!/bin/sh\nprintf 'gh: X-API-Key: " + apiKeySecret + "\\nproxy rejected payload\\n' >&2\nexit 1\n"
+	badURLScript := "#!/bin/sh\necho 'not-a-url?%6Bey=" + badURLSecret + "'\n"
+
+	assertSanitized := func(t *testing.T, label, text, wantReason string) {
 		t.Helper()
 		for _, secret := range secrets {
 			if strings.Contains(text, secret) {
 				t.Errorf("%s leaked credential %q:\n%s", label, secret, text)
 			}
 		}
-		if !strings.Contains(text, "connection refused") {
-			t.Errorf("%s lost readable error context 'connection refused':\n%s", label, text)
+		if wantReason != "" && !strings.Contains(text, wantReason) {
+			t.Errorf("%s lost expected reason %q:\n%s", label, wantReason, text)
 		}
 	}
-
+	newVulnRepo := func(t *testing.T) string {
+		t.Helper()
+		return initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+	}
 	fixNginxRunner := funcRunner{
 		name: "fix-ok",
 		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
@@ -361,14 +371,70 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 		},
 	}
 
-	t.Run("gh_pr_create_failure", func(t *testing.T) {
-		t.Parallel()
-		repo := initGitRepo(t, map[string]string{
-			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+	ghCases := []struct {
+		name, script, wantJSON, wantMD string
+		resume, installGateOnly        bool
+	}{
+		{"gh_pr_create_failure", failingScript, "connection refused", "connection refused", false, false},
+		{"gh_pr_list_resume_failure", failingScript, "connection refused", "connection refused", true, false},
+		{"install_gate_gh_pr_create_failure", failingScript, "", "connection refused", false, true},
+		{"unrecognized_gh_error", unknownScript, `unrecognized error; run \"gh pr create --base main --head pqc/w2-tls-proxy\" to see full output`, `unrecognized error; run "gh pr create --base main --head pqc/w2-tls-proxy" to see full output`, false, false},
+		{"malformed_pr_url", badURLScript, "returned malformed PR URL", "returned malformed PR URL", false, false},
+	}
+	for _, tc := range ghCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := newVulnRepo(t)
+			installFakeGHScript(t, repo, tc.script)
+			reportFile := filepath.Join(t.TempDir(), "report.json")
+			opts := migrate.Options{
+				RepoRoot:        repo,
+				Policy:          defaultPolicy(t),
+				BaseBranch:      "main",
+				MaxRetries:      0,
+				Resume:          tc.resume,
+				InstallGate:     tc.installGateOnly,
+				InstallGateOnly: tc.installGateOnly,
+				OpenPRs:         true,
+				ReportPath:      reportFile,
+				Runner:          fixNginxRunner,
+			}
+			rep, err := migrate.Run(t.Context(), opts)
+			if tc.installGateOnly {
+				if err == nil {
+					t.Fatal("expected install-gate gh pr create failure, got nil")
+				}
+				assertSanitized(t, "install-gate error", err.Error(), tc.wantMD)
+				return
+			}
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+				t.Fatalf("expected failed step with 0 PRs opened, got summary=%+v", rep.Summary)
+			}
+			rawJSON, err := os.ReadFile(reportFile)
+			if err != nil {
+				t.Fatalf("read JSON report: %v", err)
+			}
+			assertSanitized(t, tc.name+" JSON", string(rawJSON), tc.wantJSON)
+			assertSanitized(t, tc.name+" Markdown", migrate.RenderMarkdown(rep), tc.wantMD)
 		})
-		installFakeGHScript(t, repo, failingScript)
-		reportFile := filepath.Join(t.TempDir(), "migrate-report.json")
+	}
 
+	t.Run("local_git_push_hook_rejection_drops_remote_secret", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		mustGit(t, t.TempDir(), "init", "--bare", bareOrigin)
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		hookScript := "#!/bin/sh\necho 'X-API-Key: " + hookSecret + "' >&2\necho 'docs/pypi-publishing-guide.md requires approval' >&2\nexit 1\n"
+		if err := testutil.WriteExecutableFile(filepath.Join(bareOrigin, "hooks", "pre-receive"), []byte(hookScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		installFakeGH(t, repo)
+		reportFile := filepath.Join(t.TempDir(), "hook-report.json")
 		rep, err := migrate.Run(t.Context(), migrate.Options{
 			RepoRoot:   repo,
 			Policy:     defaultPolicy(t),
@@ -379,69 +445,16 @@ func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
 			Runner:     fixNginxRunner,
 		})
 		if err != nil {
-			t.Fatalf("migrate.Run: %v", err)
+			t.Fatalf("migrate.Run(hook): %v", err)
 		}
 		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
-			t.Fatalf("expected failed step with 0 PRs opened, got summary=%+v", rep.Summary)
+			t.Fatalf("expected failed step on hook rejection, got summary=%+v", rep.Summary)
 		}
 		rawJSON, err := os.ReadFile(reportFile)
 		if err != nil {
-			t.Fatalf("read JSON report: %v", err)
+			t.Fatalf("read hook JSON report: %v", err)
 		}
-		assertRedacted(t, "migrate JSON report", string(rawJSON))
-		assertRedacted(t, "migrate Markdown report", migrate.RenderMarkdown(rep))
-	})
-
-	t.Run("gh_pr_list_resume_failure", func(t *testing.T) {
-		t.Parallel()
-		repo := initGitRepo(t, map[string]string{
-			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
-		})
-		installFakeGHScript(t, repo, failingScript)
-		reportFile := filepath.Join(t.TempDir(), "migrate-resume-report.json")
-
-		rep, err := migrate.Run(t.Context(), migrate.Options{
-			RepoRoot:   repo,
-			Policy:     defaultPolicy(t),
-			BaseBranch: "main",
-			MaxRetries: 0,
-			Resume:     true,
-			OpenPRs:    true,
-			ReportPath: reportFile,
-			Runner:     fixNginxRunner,
-		})
-		if err != nil {
-			t.Fatalf("migrate.Run resume: %v", err)
-		}
-		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
-			t.Fatalf("expected failed step on gh pr list failure, got summary=%+v", rep.Summary)
-		}
-		rawJSON, err := os.ReadFile(reportFile)
-		if err != nil {
-			t.Fatalf("read JSON report: %v", err)
-		}
-		assertRedacted(t, "migrate resume JSON report", string(rawJSON))
-		assertRedacted(t, "migrate resume Markdown report", migrate.RenderMarkdown(rep))
-	})
-
-	t.Run("install_gate_gh_pr_create_failure", func(t *testing.T) {
-		t.Parallel()
-		repo := initGitRepo(t, map[string]string{
-			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
-		})
-		installFakeGHScript(t, repo, failingScript)
-
-		_, err := migrate.Run(t.Context(), migrate.Options{
-			RepoRoot:        repo,
-			Policy:          defaultPolicy(t),
-			BaseBranch:      "main",
-			InstallGate:     true,
-			InstallGateOnly: true,
-			OpenPRs:         true,
-		})
-		if err == nil {
-			t.Fatal("expected install-gate gh pr create failure, got nil")
-		}
-		assertRedacted(t, "install-gate error", err.Error())
+		assertSanitized(t, "hook JSON", string(rawJSON), "blocked by a hook or branch rule")
+		assertSanitized(t, "hook Markdown", migrate.RenderMarkdown(rep), "blocked by a hook or branch rule")
 	})
 }

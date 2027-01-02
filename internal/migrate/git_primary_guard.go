@@ -186,7 +186,7 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 		updCmd := gitutil.Command(ctx, repoRoot, "update-index", "--add", "--cacheinfo", mode, blobSHA, cleanRel)
 		updCmd.Env = append(updCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
 		if out, updErr := updCmd.CombinedOutput(); updErr != nil {
-			return fmt.Sprintf("refused to clean untracked primary files: index %s: %v (%s)", cleanRel, updErr, gitutil.RedactHelperOutput(strings.TrimSpace(string(out))))
+			return gitutil.FormatHelperError(fmt.Sprintf("refused to clean untracked primary files: index %s", cleanRel), updErr, string(out), "git status").Error()
 		}
 		preservedPaths = append(preservedPaths, cleanRel)
 	}
@@ -199,7 +199,7 @@ func gitPreserveAndCleanPrimaryUntracked(ctx context.Context, repoRoot string, w
 	writeTreeCmd.Env = append(writeTreeCmd.Env, "GIT_INDEX_FILE="+tmpIdxPath)
 	treeOut, treeErr := writeTreeCmd.CombinedOutput()
 	if treeErr != nil {
-		return fmt.Sprintf("refused to clean untracked primary files: write-tree: %v (%s)", treeErr, gitutil.RedactHelperOutput(strings.TrimSpace(string(treeOut))))
+		return gitutil.FormatHelperError("refused to clean untracked primary files: write-tree", treeErr, string(treeOut), "git write-tree").Error()
 	}
 	treeSHA := strings.TrimSpace(string(treeOut))
 

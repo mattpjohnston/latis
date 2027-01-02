@@ -3565,8 +3565,8 @@ func TestFleetRepoCheckpointRecordsFailureAndPlateauReasons(t *testing.T) {
 		if rc.Status != fleet.RepoFailed {
 			t.Fatalf("expected RepoFailed, got %+v", rc)
 		}
-		if !strings.Contains(rc.Error, "w1-harden-access") || !strings.Contains(rc.Error, "failed") || !strings.Contains(rc.Error, "simulated gh auth failure") {
-			t.Fatalf("expected concrete failure reason in RepoCheckpoint.Error, got %q", rc.Error)
+		if !strings.Contains(rc.Error, "w1-harden-access") || !strings.Contains(rc.Error, "gh pr create") || !strings.Contains(rc.Error, "exit status 1") || strings.Contains(rc.Error, "simulated gh auth failure") {
+			t.Fatalf("expected sanitized failure reason in RepoCheckpoint.Error, got %q", rc.Error)
 		}
 
 		ckpt, loadErr := fleet.LoadCheckpoint(stateDir)
