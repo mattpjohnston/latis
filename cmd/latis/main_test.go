@@ -896,3 +896,27 @@ func TestCLIAuditStateAndChallengerWorkflow(t *testing.T) {
 	assertExitCode(t, runLatis(t, outsideDir, "probe", "--discover", repo, "--discover-only", "--save-audit-state", repo), 2)
 	assertExitCode(t, runLatis(t, outsideDir, "probe", "tls://127.0.0.1:1", "--save-audit-state", filepath.Join(outsideDir, "does-not-exist")), 2)
 }
+
+func TestCLIDiffThreeDotUsesMergeBase(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	mustGit := initTestGitRepo(t, repo)
+	writeTestFile(t, repo, "nginx.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519;\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "fork base")
+
+	mustGit("checkout", "-b", "feat")
+	writeTestFile(t, repo, "README.md", "# docs\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "docs only")
+
+	mustGit("checkout", "main")
+	writeTestFile(t, repo, "nginx.conf", "server {\n  listen 443 ssl;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+	mustGit("add", ".")
+	mustGit("commit", "-m", "upgrade main to hybrid")
+
+	threeDot := runLatis(t, repo, "diff", ".", "--range", "main...feat")
+	assertExitCode(t, threeDot, 0)
+	twoDot := runLatis(t, repo, "diff", ".", "--range", "main..feat")
+	assertExitCode(t, twoDot, 1)
+}

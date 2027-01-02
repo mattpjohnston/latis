@@ -38,24 +38,44 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		return nil, err
 	}
 
-	baseRef, headRef, err := splitRange(gitRange)
+	baseRef, headRef, threeDot, err := splitRange(gitRange)
 	if err != nil {
 		return nil, err
 	}
 
-	baseSHA := resolveOptionalCommitSHA(ctx, absRoot, baseRef)
-	baseTreeTarget := baseRef
-	if baseSHA != "" {
+	var baseSHA, headSHA, baseTreeTarget, headTreeTarget string
+	if threeDot {
+		// Resolve both endpoints once to immutable commit SHAs before computing
+		// the merge base so a moving ref cannot produce an inconsistent pair.
+		baseEndpointSHA, baseErr := resolveCommitSHA(ctx, absRoot, baseRef)
+		if baseErr != nil {
+			return nil, fmt.Errorf("resolve base commit %q: %w", baseRef, baseErr)
+		}
+		headSHA, err = resolveCommitSHA(ctx, absRoot, headRef)
+		if err != nil {
+			return nil, fmt.Errorf("resolve head commit %q: %w", headRef, err)
+		}
+		baseSHA, err = resolveMergeBaseCommitSHA(ctx, absRoot, baseEndpointSHA, headSHA)
+		if err != nil {
+			return nil, fmt.Errorf("resolve merge-base for %q: %w", gitRange, err)
+		}
 		baseTreeTarget = baseSHA
+		headTreeTarget = headSHA
+	} else {
+		baseSHA = resolveOptionalCommitSHA(ctx, absRoot, baseRef)
+		baseTreeTarget = baseRef
+		if baseSHA != "" {
+			baseTreeTarget = baseSHA
+		}
+		headSHA = resolveOptionalCommitSHA(ctx, absRoot, headRef)
+		headTreeTarget = headRef
+		if headSHA != "" {
+			headTreeTarget = headSHA
+		}
 	}
 	baseTreeID, err := resolveImmutableTreeID(ctx, absRoot, baseTreeTarget)
 	if err != nil {
 		return nil, fmt.Errorf("resolve base tree %q: %w", baseRef, err)
-	}
-	headSHA := resolveOptionalCommitSHA(ctx, absRoot, headRef)
-	headTreeTarget := headRef
-	if headSHA != "" {
-		headTreeTarget = headSHA
 	}
 	headTreeID, err := resolveImmutableTreeID(ctx, absRoot, headTreeTarget)
 	if err != nil {
@@ -292,13 +312,19 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 			}
 		}
 
-		baseFPs := map[model.Fingerprint]bool{}
-		baseExemptedFPs := map[model.Fingerprint]bool{}
+		type findingLineKey struct {
+			fp   model.Fingerprint
+			line int
+		}
+		baseFPCounts := map[model.Fingerprint]int{}
+		baseExemptedCounts := map[model.Fingerprint]int{}
+		baseLocCounts := map[findingLineKey]int{}
+		baseExemptedLocCounts := map[findingLineKey]int{}
 		if isRenamedDest {
 			// Match only exact pre-existing findings from oldPath so newly exposed
 			// findings (e.g., an sshd_config directive previously overridden by a
 			// drop-in in oldPath's directory) sharing the same RuleID cannot be
-			// smuggled into baseFPs or baseExemptedFPs.
+			// smuggled into baseFPCounts or baseExemptedCounts.
 			type renamedFindingIdentity struct {
 				file    string
 				ruleID  model.RuleID
@@ -306,10 +332,10 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 				subkind model.FindingSubkind
 				message string
 			}
-			activeOnBase := map[renamedFindingIdentity]bool{}
-			exemptOnBase := map[renamedFindingIdentity]bool{}
+			activeOnBase := map[renamedFindingIdentity]int{}
+			exemptOnBase := map[renamedFindingIdentity]int{}
 			for _, f := range baseP.Findings {
-				if f.IsTest && !pol.FlagTestFiles {
+				if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
 					continue
 				}
 				fFile := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
@@ -328,46 +354,58 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 					message: f.Message,
 				}
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID) {
-						exemptOnBase[id] = true
-					}
+					exemptOnBase[id]++
 					continue
 				}
-				activeOnBase[id] = true
+				activeOnBase[id]++
 			}
 			for _, f := range basePForFPs.Findings {
-				if f.IsTest && !pol.FlagTestFiles {
+				if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
 					continue
 				}
+				fFile := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
 				id := renamedFindingIdentity{
-					file:    strings.TrimPrefix(filepath.ToSlash(f.File), "./"),
+					file:    fFile,
 					ruleID:  f.RuleID,
 					line:    f.Line,
 					subkind: f.Subkind,
 					message: f.Message,
 				}
 				if f.Exempted {
-					if (isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID)) && exemptOnBase[id] {
-						baseExemptedFPs[f.Fingerprint] = true
+					if exemptOnBase[id] > 0 {
+						exemptOnBase[id]--
+						baseExemptedCounts[f.Fingerprint]++
+						if fFile == rel && f.Line > 0 {
+							baseExemptedLocCounts[findingLineKey{fp: f.Fingerprint, line: f.Line}]++
+						}
 					}
 					continue
 				}
-				if activeOnBase[id] {
-					baseFPs[f.Fingerprint] = true
+				if activeOnBase[id] > 0 {
+					activeOnBase[id]--
+					baseFPCounts[f.Fingerprint]++
+					if fFile == rel && f.Line > 0 {
+						baseLocCounts[findingLineKey{fp: f.Fingerprint, line: f.Line}]++
+					}
 				}
 			}
 		} else {
 			for _, f := range baseP.Findings {
-				if f.IsTest && !pol.FlagTestFiles {
+				if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
 					continue
 				}
+				fFile := strings.TrimPrefix(filepath.ToSlash(f.File), "./")
 				if f.Exempted {
-					if isHardeningRule(f.RuleID) || policy.IsAgentSecRule(f.RuleID) {
-						baseExemptedFPs[f.Fingerprint] = true
+					baseExemptedCounts[f.Fingerprint]++
+					if fFile == rel && f.Line > 0 {
+						baseExemptedLocCounts[findingLineKey{fp: f.Fingerprint, line: f.Line}]++
 					}
 					continue
 				}
-				baseFPs[f.Fingerprint] = true
+				baseFPCounts[f.Fingerprint]++
+				if fFile == rel && f.Line > 0 {
+					baseLocCounts[findingLineKey{fp: f.Fingerprint, line: f.Line}]++
+				}
 			}
 		}
 		if runSupplyChain && !headTestSuppressed {
@@ -378,16 +416,59 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 		}
 		alreadyGatedTLSOrSSH := runPQC && ((baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX) || (baseP.SSH.HasMLKEMKEX && !headP.SSH.HasMLKEMKEX))
 
-		for _, f := range headP.Findings {
-			if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
+		// Pass 1: consume baseline matches on unchanged source lines first so
+		// inserting or downgrading a duplicate finding earlier in the file
+		// reports the newly introduced occurrence instead of the unchanged one.
+		matchedHead := make([]bool, len(headP.Findings))
+		if baseExists && headExists && len(headP.Findings) > 0 && (len(baseLocCounts) > 0 || len(baseExemptedLocCounts) > 0) {
+			headToBaseLine := mapUnchangedHeadToBaseLines(baseBytes, headBytes)
+			for i, f := range headP.Findings {
+				if (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
+					continue
+				}
+				if strings.TrimPrefix(filepath.ToSlash(f.File), "./") != rel || f.Line <= 0 {
+					continue
+				}
+				baseLine, unchanged := headToBaseLine[f.Line]
+				if !unchanged {
+					continue
+				}
+				loc := findingLineKey{fp: f.Fingerprint, line: baseLine}
+				if f.Exempted {
+					if baseExemptedLocCounts[loc] > 0 && baseExemptedCounts[f.Fingerprint] > 0 {
+						baseExemptedLocCounts[loc]--
+						baseExemptedCounts[f.Fingerprint]--
+						matchedHead[i] = true
+					}
+					continue
+				}
+				if baseLocCounts[loc] > 0 && baseFPCounts[f.Fingerprint] > 0 {
+					baseLocCounts[loc]--
+					baseFPCounts[f.Fingerprint]--
+					matchedHead[i] = true
+				}
+			}
+		}
+
+		for i, f := range headP.Findings {
+			if matchedHead[i] || (f.IsTest && !pol.FlagTestFiles) || f.Severity == model.SeverityNote || policy.IsSupplyChainRule(f.RuleID) {
 				continue
 			}
 			if f.Exempted {
-				if runHardening && !tfPath && isHardeningRule(f.RuleID) && !baseExemptedFPs[f.Fingerprint] {
+				if baseExemptedCounts[f.Fingerprint] > 0 {
+					baseExemptedCounts[f.Fingerprint]--
+					continue
+				}
+				if runHardening && !tfPath && isHardeningRule(f.RuleID) {
 					regressions = append(regressions, newHardeningExemptionRegression(f))
 				}
-				if runAgentSec && policy.IsAgentSecRule(f.RuleID) && !baseExemptedFPs[f.Fingerprint] {
+				if runAgentSec && policy.IsAgentSecRule(f.RuleID) {
 					regressions = append(regressions, newAgentSecExemptionRegression(f))
+				}
+				if runPQC && !isHardeningRule(f.RuleID) && !policy.IsAgentSecRule(f.RuleID) {
+					if !alreadyGatedTLSOrSSH || !policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
+						regressions = append(regressions, newPQCExemptionRegression(rel, f))
+					}
 				}
 				continue
 			}
@@ -398,7 +479,11 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 				if f.RuleID == policy.RuleAgentSecPolicyInvalid && rel == agentpolicy.DefaultRelPath {
 					continue
 				}
-				if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
+				if baseFPCounts[f.Fingerprint] > 0 {
+					baseFPCounts[f.Fingerprint]--
+					continue
+				}
+				if isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 					continue
 				}
 				regressions = append(regressions, newAgentSecFindingRegression(f))
@@ -413,7 +498,11 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 				if isSuppressedByHardeningPostureRemoval(removedPillars[rel], f.RuleID) {
 					continue
 				}
-				if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
+				if baseFPCounts[f.Fingerprint] > 0 {
+					baseFPCounts[f.Fingerprint]--
+					continue
+				}
+				if isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 					continue
 				}
 				regressions = append(regressions, newHardeningFindingRegression(f))
@@ -425,7 +514,11 @@ func EvaluateRangeWithOptions(ctx context.Context, repoRoot, gitRange string, po
 			if alreadyGatedTLSOrSSH && policy.IsSuppressedByKEXDowngradeGate(f.RuleID, f.Subkind) {
 				continue
 			}
-			if baseFPs[f.Fingerprint] || isWaivedInLedger(baseLedger, f.Fingerprint, now) {
+			if baseFPCounts[f.Fingerprint] > 0 {
+				baseFPCounts[f.Fingerprint]--
+				continue
+			}
+			if isWaivedInLedger(baseLedger, f.Fingerprint, now) {
 				continue
 			}
 			regressions = append(regressions, model.Finding{
@@ -892,6 +985,19 @@ func newAgentSecExemptionRegression(f model.Finding) model.Finding {
 		"Remove the inline `latis-exempt:` marker and remediate the agent-security configuration (or commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
 		f,
 	)
+}
+
+func newPQCExemptionRegression(rel string, f model.Finding) model.Finding {
+	reg := newPackExemptionRegression(
+		policy.RuleGateNewClassical,
+		"pqc-new-exemption:",
+		"PQC",
+		"Remove the inline `# latis-exempt:` / `# pqc-exempt:` comment and remediate the classical cryptography finding (or remove the inline comment and commit a time-bounded waiver in `.latis/feedback.json` on the base branch).",
+		f,
+	)
+	reg.File = rel
+	reg.Fingerprint = policy.Fingerprint(policy.RuleGateNewClassical, rel, "pqc-new-exemption:"+string(f.Fingerprint))
+	return reg
 }
 
 func newAgentPolicyRegression(key, msg, remediation string) model.Finding {
@@ -1755,16 +1861,442 @@ func evaluateCrossFileDelta(changed []string, pol policy.Policy, baseTree, headT
 	return out
 }
 
-func splitRange(r string) (string, string, error) {
+func mapUnchangedHeadToBaseLines(baseBytes, headBytes []byte) map[int]int {
+	splitNorm := func(b []byte) []string {
+		s := strings.ReplaceAll(string(b), "\r\n", "\n")
+		return strings.Split(s, "\n")
+	}
+	baseLines := splitNorm(baseBytes)
+	headLines := splitNorm(headBytes)
+	mapping := make(map[int]int, min(len(baseLines), len(headLines)))
+	var hashIdx *lineHashIndex
+	budget := maxLongestBlockProbeOps
+	mapUnchangedRange(baseLines, headLines, 0, len(baseLines), 0, len(headLines), mapping, &hashIdx, &budget)
+	return mapping
+}
+
+// mapUnchangedRange aligns unchanged lines in baseLines[bStart:bEnd] and
+// headLines[hStart:hEnd] using prefix/suffix trimming, Patience unique-line LIS
+// anchors, a bounded Myers shortest-edit-script diff, and bounded recursive
+// longest-contiguous-block matching so large files with modified headers/footers
+// and high edit counts still attribute duplicate findings to the new line.
+func mapUnchangedRange(baseLines, headLines []string, bStart, bEnd, hStart, hEnd int, mapping map[int]int, hashIdx **lineHashIndex, budget *int) {
+	for bStart < bEnd && hStart < hEnd && baseLines[bStart] == headLines[hStart] {
+		mapping[hStart+1] = bStart + 1
+		bStart++
+		hStart++
+	}
+	for bEnd > bStart && hEnd > hStart && baseLines[bEnd-1] == headLines[hEnd-1] {
+		mapping[hEnd] = bEnd
+		bEnd--
+		hEnd--
+	}
+	if bStart >= bEnd || hStart >= hEnd {
+		return
+	}
+
+	if anchors := findPatienceAnchors(baseLines, headLines, bStart, bEnd, hStart, hEnd); len(anchors) > 0 {
+		prevB, prevH := bStart, hStart
+		for _, a := range anchors {
+			mapUnchangedRange(baseLines, headLines, prevB, a.baseIdx, prevH, a.headIdx, mapping, hashIdx, budget)
+			mapping[a.headIdx+1] = a.baseIdx + 1
+			prevB = a.baseIdx + 1
+			prevH = a.headIdx + 1
+		}
+		mapUnchangedRange(baseLines, headLines, prevB, bEnd, prevH, hEnd, mapping, hashIdx, budget)
+		return
+	}
+
+	if mapUnchangedMyers(baseLines[bStart:bEnd], headLines[hStart:hEnd], bStart, hStart, mapping) {
+		return
+	}
+
+	if *budget <= 0 {
+		return
+	}
+	if *hashIdx == nil {
+		*hashIdx = newLineHashIndex(baseLines, headLines)
+	}
+	bi, hj, blockLen := (*hashIdx).findLongestMatchingBlock(bStart, bEnd, hStart, hEnd, budget)
+	if blockLen < 2 {
+		return
+	}
+	for k := 0; k < blockLen; k++ {
+		mapping[hj+k+1] = bi + k + 1
+	}
+	mapUnchangedRange(baseLines, headLines, bStart, bi, hStart, hj, mapping, hashIdx, budget)
+	mapUnchangedRange(baseLines, headLines, bi+blockLen, bEnd, hj+blockLen, hEnd, mapping, hashIdx, budget)
+}
+
+const (
+	maxLongestBlockProbeOps        = 4_000_000
+	rollingLineHashBase1    uint64 = 0x9e3779b185ebca87
+	rollingLineHashBase2    uint64 = 0xc2b2ae3d27d4eb4f
+)
+
+type lineHashPair struct {
+	h1 uint64
+	h2 uint64
+}
+
+type lineHashIndex struct {
+	bIDs []uint64
+	hIDs []uint64
+	bH1  []uint64
+	bH2  []uint64
+	hH1  []uint64
+	hH2  []uint64
+	pow1 []uint64
+	pow2 []uint64
+}
+
+func newLineHashIndex(baseLines, headLines []string) *lineHashIndex {
+	intern := make(map[string]uint64, len(baseLines))
+	nextID := uint64(1)
+	idOf := func(s string) uint64 {
+		if id, ok := intern[s]; ok {
+			return id
+		}
+		id := nextID
+		nextID++
+		intern[s] = id
+		return id
+	}
+	mix2 := func(id uint64) uint64 {
+		return (id * 0xbf58476d1ce4e5b9) ^ (id >> 31) ^ 0x94d049bb133111eb
+	}
+
+	bIDs := make([]uint64, len(baseLines))
+	bH1 := make([]uint64, len(baseLines)+1)
+	bH2 := make([]uint64, len(baseLines)+1)
+	for i, line := range baseLines {
+		id := idOf(line)
+		bIDs[i] = id
+		bH1[i+1] = bH1[i]*rollingLineHashBase1 + id
+		bH2[i+1] = bH2[i]*rollingLineHashBase2 + mix2(id)
+	}
+
+	hIDs := make([]uint64, len(headLines))
+	hH1 := make([]uint64, len(headLines)+1)
+	hH2 := make([]uint64, len(headLines)+1)
+	for i, line := range headLines {
+		id := idOf(line)
+		hIDs[i] = id
+		hH1[i+1] = hH1[i]*rollingLineHashBase1 + id
+		hH2[i+1] = hH2[i]*rollingLineHashBase2 + mix2(id)
+	}
+
+	maxPow := min(len(baseLines), len(headLines))
+	pow1 := make([]uint64, maxPow+1)
+	pow2 := make([]uint64, maxPow+1)
+	pow1[0] = 1
+	pow2[0] = 1
+	for i := 1; i <= maxPow; i++ {
+		pow1[i] = pow1[i-1] * rollingLineHashBase1
+		pow2[i] = pow2[i-1] * rollingLineHashBase2
+	}
+
+	return &lineHashIndex{
+		bIDs: bIDs,
+		hIDs: hIDs,
+		bH1:  bH1,
+		bH2:  bH2,
+		hH1:  hH1,
+		hH2:  hH2,
+		pow1: pow1,
+		pow2: pow2,
+	}
+}
+
+func (idx *lineHashIndex) baseHash(start, length int) lineHashPair {
+	return lineHashPair{
+		h1: idx.bH1[start+length] - idx.bH1[start]*idx.pow1[length],
+		h2: idx.bH2[start+length] - idx.bH2[start]*idx.pow2[length],
+	}
+}
+
+func (idx *lineHashIndex) headHash(start, length int) lineHashPair {
+	return lineHashPair{
+		h1: idx.hH1[start+length] - idx.hH1[start]*idx.pow1[length],
+		h2: idx.hH2[start+length] - idx.hH2[start]*idx.pow2[length],
+	}
+}
+
+// findLongestMatchingBlock locates the longest contiguous identical line slice
+// shared between baseLines[bStart:bEnd] and headLines[hStart:hEnd] using binary
+// search over rolling 128-bit hashes with exact line-ID slice verification.
+func (idx *lineHashIndex) findLongestMatchingBlock(bStart, bEnd, hStart, hEnd int, budget *int) (int, int, int) {
+	maxL := min(bEnd-bStart, hEnd-hStart)
+	if maxL < 2 || *budget <= 0 {
+		return 0, 0, 0
+	}
+
+	hasMatch := func(length int) (int, int, bool, bool) {
+		bCount := bEnd - bStart - length + 1
+		hCount := hEnd - hStart - length + 1
+		if bCount <= 0 || hCount <= 0 {
+			return 0, 0, false, false
+		}
+		if bCount <= hCount {
+			if *budget < bCount {
+				*budget = 0
+				return 0, 0, false, true
+			}
+			*budget -= bCount
+			seen := make(map[lineHashPair]int, bCount)
+			for bi := bStart; bi <= bEnd-length; bi++ {
+				hp := idx.baseHash(bi, length)
+				if _, ok := seen[hp]; !ok {
+					seen[hp] = bi
+				}
+			}
+			for hj := hStart; hj <= hEnd-length; hj++ {
+				if *budget <= 0 {
+					return 0, 0, false, true
+				}
+				*budget--
+				if bi, ok := seen[idx.headHash(hj, length)]; ok && slices.Equal(idx.bIDs[bi:bi+length], idx.hIDs[hj:hj+length]) {
+					return bi, hj, true, false
+				}
+			}
+			return 0, 0, false, false
+		}
+
+		if *budget < hCount {
+			*budget = 0
+			return 0, 0, false, true
+		}
+		*budget -= hCount
+		seen := make(map[lineHashPair]int, hCount)
+		for hj := hStart; hj <= hEnd-length; hj++ {
+			hp := idx.headHash(hj, length)
+			if _, ok := seen[hp]; !ok {
+				seen[hp] = hj
+			}
+		}
+		for bi := bStart; bi <= bEnd-length; bi++ {
+			if *budget <= 0 {
+				return 0, 0, false, true
+			}
+			*budget--
+			if hj, ok := seen[idx.baseHash(bi, length)]; ok && slices.Equal(idx.bIDs[bi:bi+length], idx.hIDs[hj:hj+length]) {
+				return bi, hj, true, false
+			}
+		}
+		return 0, 0, false, false
+	}
+
+	lo, hi := 2, maxL
+	bestB, bestH, bestL := 0, 0, 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		bi, hj, ok, exhausted := hasMatch(mid)
+		if exhausted {
+			break
+		}
+		if ok {
+			bestB, bestH, bestL = bi, hj, mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return bestB, bestH, bestL
+}
+
+type lineAnchor struct {
+	baseIdx int
+	headIdx int
+}
+
+func findPatienceAnchors(baseLines, headLines []string, bStart, bEnd, hStart, hEnd int) []lineAnchor {
+	type occ struct {
+		idx   int
+		count int
+	}
+	bOcc := make(map[string]occ, bEnd-bStart)
+	for i := bStart; i < bEnd; i++ {
+		o := bOcc[baseLines[i]]
+		o.idx = i
+		o.count++
+		bOcc[baseLines[i]] = o
+	}
+	hOcc := make(map[string]occ, hEnd-hStart)
+	for j := hStart; j < hEnd; j++ {
+		o := hOcc[headLines[j]]
+		o.idx = j
+		o.count++
+		hOcc[headLines[j]] = o
+	}
+	var pairs []lineAnchor
+	for j := hStart; j < hEnd; j++ {
+		line := headLines[j]
+		if hOcc[line].count != 1 {
+			continue
+		}
+		if bo, ok := bOcc[line]; ok && bo.count == 1 {
+			pairs = append(pairs, lineAnchor{baseIdx: bo.idx, headIdx: j})
+		}
+	}
+	if len(pairs) <= 1 {
+		return pairs
+	}
+
+	// Longest Increasing Subsequence over baseIdx in O(k log k).
+	tails := make([]int, 0, len(pairs))
+	prev := make([]int, len(pairs))
+	for i, p := range pairs {
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if pairs[tails[mid]].baseIdx < p.baseIdx {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			prev[i] = tails[lo-1]
+		} else {
+			prev[i] = -1
+		}
+		if lo == len(tails) {
+			tails = append(tails, i)
+		} else {
+			tails[lo] = i
+		}
+	}
+	lisLen := len(tails)
+	out := make([]lineAnchor, lisLen)
+	for k, idx := lisLen-1, tails[lisLen-1]; idx >= 0; k, idx = k-1, prev[idx] {
+		out[k] = pairs[idx]
+	}
+	return out
+}
+
+// mapUnchangedMyers computes the exact shortest-edit-script unchanged line mapping
+// up to maxMyersEditDistance edits, keeping memory bounded even on large files.
+func mapUnchangedMyers(baseLines, headLines []string, bOffset, hOffset int, mapping map[int]int) bool {
+	const maxMyersEditDistance = 1024
+	n, m := len(baseLines), len(headLines)
+	if n-m > maxMyersEditDistance || m-n > maxMyersEditDistance {
+		return false
+	}
+	maxD := min(n+m, maxMyersEditDistance)
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	trace := make([][]int, 0, min(maxD+1, 64))
+
+	foundD := -1
+	for d := 0; d <= maxD; d++ {
+		snap := make([]int, 2*d+1)
+		copy(snap, v[offset-d:offset+d+1])
+		trace = append(trace, snap)
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
+			} else {
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && baseLines[x] == headLines[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x >= n && y >= m {
+				foundD = d
+				break
+			}
+		}
+		if foundD >= 0 {
+			break
+		}
+	}
+	if foundD < 0 {
+		return false
+	}
+
+	x, y := n, m
+	for d := foundD; d > 0; d-- {
+		snap := trace[d]
+		k := x - y
+		var prevK int
+		if k == -d || (k != d && snap[d+k-1] < snap[d+k+1]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := snap[d+prevK]
+		prevY := prevX - prevK
+		for x > prevX && y > prevY {
+			mapping[hOffset+y] = bOffset + x
+			x--
+			y--
+		}
+		x, y = prevX, prevY
+	}
+	for x > 0 && y > 0 {
+		mapping[hOffset+y] = bOffset + x
+		x--
+		y--
+	}
+	return true
+}
+
+func splitRange(r string) (string, string, bool, error) {
 	if strings.Contains(r, "...") {
 		parts := strings.SplitN(r, "...", 2)
-		return parts[0], parts[1], nil
+		return parts[0], parts[1], true, nil
 	}
 	if strings.Contains(r, "..") {
 		parts := strings.SplitN(r, "..", 2)
-		return parts[0], parts[1], nil
+		return parts[0], parts[1], false, nil
 	}
-	return "", "", fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
+	return "", "", false, fmt.Errorf("invalid git range %q (expected base..head or base...head)", r)
+}
+
+func resolveCommitSHA(ctx context.Context, repoRoot, ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid git ref %q", ref)
+	}
+	cmd := gitutil.Command(ctx, repoRoot, "rev-parse", "--verify", trimmed+"^{commit}")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", gitutil.FormatHelperError("git rev-parse", err, stderr.String(), "")
+	}
+	sha := strings.TrimSpace(stdout.String())
+	if sha == "" {
+		return "", fmt.Errorf("empty commit SHA for ref %q", ref)
+	}
+	return sha, nil
+}
+
+func resolveMergeBaseCommitSHA(ctx context.Context, repoRoot, baseSHA, headSHA string) (string, error) {
+	baseTrimmed := strings.TrimSpace(baseSHA)
+	headTrimmed := strings.TrimSpace(headSHA)
+	if baseTrimmed == "" || strings.HasPrefix(baseTrimmed, "-") {
+		return "", fmt.Errorf("invalid git ref %q", baseSHA)
+	}
+	if headTrimmed == "" || strings.HasPrefix(headTrimmed, "-") {
+		return "", fmt.Errorf("invalid git ref %q", headSHA)
+	}
+	cmd := gitutil.Command(ctx, repoRoot, "merge-base", baseTrimmed, headTrimmed)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", gitutil.FormatHelperError("git merge-base", err, stderr.String(), "")
+	}
+	sha := strings.TrimSpace(stdout.String())
+	if sha == "" {
+		return "", fmt.Errorf("empty merge-base commit for %s...%s", gitutil.ShortSHA(baseTrimmed), gitutil.ShortSHA(headTrimmed))
+	}
+	return sha, nil
 }
 
 func resolveOptionalCommitSHA(ctx context.Context, repoRoot, ref string) string {
