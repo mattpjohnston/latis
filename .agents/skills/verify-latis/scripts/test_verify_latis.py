@@ -156,7 +156,6 @@ class JsonComparisonHelpersTest(unittest.TestCase):
                 "repo-waiver": "/tmp/run/scratch/fixtures/repo-waiver",
                 "repo-edge": "/tmp/run/scratch/fixtures/repo-edge",
                 "configs": "/tmp/run/scratch/configs",
-                "fleet_manifest": "/tmp/run/scratch/fleet.json",
             },
         }
         stdout_buf = io.StringIO()

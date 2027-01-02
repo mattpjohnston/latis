@@ -76,8 +76,6 @@ func:internal/diffgate/hardening_loop5_test.go:TestDiffGateHardeningLoop5
 func:internal/diffgate/hardening_loop6_test.go:TestDiffGateHardeningLoop6
 func:internal/diffgate/hardening_loop7_test.go:TestDiffGateHardeningLoop7
 func:internal/diffgate/hardening_loop8_test.go:TestDiffGateHardeningLoop8
-func:internal/fleet/fleet_pack_test.go:TestLoop9_Nit4_BranchDeleteRefusesCheckedOutHEAD
-func:internal/fleet/fleet_test.go:TestFleetReviewHardeningRegressions
 func:internal/governance/naming_test.go:TestNoReviewRoundNames
 func:internal/governance/naming_test.go:TestReviewRoundNameChecker
 func:internal/migrate/verify_step_test.go:TestRunVerifyStepLoop10SymlinkDiscoveryOrderAndBackups

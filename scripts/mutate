@@ -386,14 +386,6 @@ run_mutant \
   "-run" "TestOpenSSH106CrossFileCompatAndDirectives"
 
 run_mutant \
-  "migrate-challenger-conflict-guard" \
-  "internal/migrate/challenger.go" \
-  "if sawConfirmed && sawRejected {" \
-  "if false && sawConfirmed && sawRejected {" \
-  "./internal/migrate" \
-  "-run" "TestParseChallengerVerdict|TestChallenger"
-
-run_mutant \
   "diffgate-tls-pqc-kex-removal-guard" \
   "internal/diffgate/diffgate.go" \
   "if baseP.TLS.HasHybridKEX && !headP.TLS.HasHybridKEX {" \
@@ -416,79 +408,6 @@ run_mutant \
   "if false && len(regressions) > 0 {" \
   "./internal/diffgate" \
   "-run" "TestDiffGateAllFourScenarios"
-
-# Mutate the fleet-wide MaxSteps reservation guard shared by sequential and concurrent runs.
-run_mutant \
-  "fleet-max-steps-budget-guard" \
-  "internal/fleet/concurrent.go" \
-  "if opts.Budget.MaxSteps > 0 {" \
-  "if false && opts.Budget.MaxSteps > 0 {" \
-  "./internal/fleet" \
-  "-run" "TestFleetWaveBudgetDeferralAndResumableCheckpoints"
-
-run_mutant \
-  "fleet-checkpoint-symlink-write-guard" \
-  "internal/fleet/checkpoint.go" \
-  "if !info.Mode().IsRegular() {" \
-  "if false && !info.Mode().IsRegular() {" \
-  "./internal/fleet" \
-  "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants"
-
-run_mutant_all \
-  "fleet-checkpoint-symlink-dir-guard" \
-  "internal/fleet/checkpoint.go" \
-  "info.Mode()&os.ModeSymlink != 0 || !info.IsDir()" \
-  "false && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir())" \
-  "./internal/fleet" \
-  "-run" "TestFleetCheckpointSymlinkConfinementAndInvariants|TestFleetReviewHardeningRegressions/symlinked_parent_dir"
-
-run_mutant \
-  "fleet-resume-worktree-clean-guard" \
-  "internal/fleet/checkpoint.go" \
-  "if k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest {" \
-  "if false && (k.ContentDigest == \"\" || k.ContentDigest != other.ContentDigest) {" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeRescansDirtyWorktree"
-
-run_mutant \
-  "fleet-non-resume-pr-preserve-guard" \
-  "internal/fleet/fleet.go" \
-  "for key, pr := range loaded.PRs {" \
-  "for key, pr := range map[string]TrackedPR{} {" \
-  "./internal/fleet" \
-  "-run" "TestFleetNonResumePreservesPRTrackerAndOpenPRBudget"
-
-run_mutant \
-  "fleet-completed-branch-verify-guard" \
-  "internal/fleet/fleet.go" \
-  "if !ok || !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true) {" \
-  "if !ok || (false && !trackedBranchVerified(ctx, tgt.Path, pr, wantBranch, opts.OpenPRs, true)) {" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeReverifiesResetRemediationBranch"
-
-run_mutant \
-  "fleet-resume-probe-timeout-vantage-guard" \
-  "internal/fleet/checkpoint.go" \
-  "if k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
-  "if false && k.ProbeLive && (k.ProbeTimeoutNS != other.ProbeTimeoutNS || k.ProbeVantage != other.ProbeVantage) {" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
-
-run_mutant \
-  "fleet-resume-probe-insecure-guard" \
-  "internal/fleet/checkpoint.go" \
-  "k.ProbeInsecure == other.ProbeInsecure" \
-  "(true || k.ProbeInsecure == other.ProbeInsecure)" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeIsolatedGuardsAndOptions/probe_insecure_and_probe_timeout_invalidate_cache"
-
-run_mutant \
-  "fleet-resume-challenger-guard" \
-  "internal/fleet/checkpoint.go" \
-  "if k.ChallengerKey != other.ChallengerKey {" \
-  "if false && k.ChallengerKey != other.ChallengerKey {" \
-  "./internal/fleet" \
-  "-run" "TestFleetNewlyEnabledChallengerNotBypassedOnResumeOrRerun"
 
 run_mutant \
   "diffgate-hardening-waf-removal-guard" \
@@ -537,38 +456,6 @@ run_mutant \
   "((false && tcpConnected && cleartextObserved) ||" \
   "./internal/probe" \
   "-run" "TestLiveLoopbackCleartextDetection"
-
-run_mutant \
-  "fleet-pr-receipt-legacy-pack-guard" \
-  "internal/fleet/fleet.go" \
-  "return pr.Pack != \"\" &&" \
-  "return (true || pr.Pack != \"\") &&" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/legacy_unset_pack_pr_receipt_not_trusted_under_pqc_resume"
-
-run_mutant \
-  "fleet-pr-receipt-pack-guard" \
-  "internal/fleet/fleet.go" \
-  "effectivePack(pr.Pack) == effectivePack(wantPack) &&" \
-  "(true || effectivePack(pr.Pack) == effectivePack(wantPack)) &&" \
-  "./internal/fleet" \
-  "-run" "TestFleetResumeLiveFreshnessAndPackBoundPRReceipts/hardening_verified_pr_receipt_not_trusted_under_pack_all_after_scan_only_pass"
-
-run_mutant \
-  "fleet-resume-cache-pack-guard" \
-  "internal/fleet/fleet.go" \
-  "if effectivePack(prev.Pack) != wantPack {" \
-  "if false && effectivePack(prev.Pack) != wantPack {" \
-  "./internal/fleet" \
-  "-run" "TestResumeCacheInvalidationOnPackSwitch"
-
-run_mutant \
-  "fleet-upsert-pr-pack-branch-guard" \
-  "internal/fleet/checkpoint.go" \
-  "sameBranch = headMatches && baseMatches" \
-  "sameBranch = true || (headMatches && baseMatches)" \
-  "./internal/fleet" \
-  "-run" "TestFleetGatePRPackIsolationAndBudgetAccounting"
 
 run_mutant \
   "mcp-passive-no-exec-guard" \
@@ -985,46 +872,6 @@ run_mutant \
   "if false && (baseDec.Allowed || !headDec.Allowed) {" \
   "./internal/policydiff" \
   "-run" "TestBuildVerifiedCERejectsModelMismatch"
-
-run_mutant \
-  "fleet-rollout-stale-observation-guard" \
-  "internal/fleet/rollout.go" \
-  "if age > maxAge {" \
-  "if false && age > maxAge {" \
-  "./internal/fleet" \
-  "-run" "TestVerifyRolloutFailClosedAndTransition"
-
-run_mutant \
-  "fleet-rollout-unreachable-probe-guard" \
-  "internal/fleet/rollout.go" \
-  "if pRep.Unreachable > 0 || pRep.Reachable < pRep.TargetsProbed {" \
-  "if false && (pRep.Unreachable > 0 || pRep.Reachable < pRep.TargetsProbed) {" \
-  "./internal/fleet" \
-  "-run" "TestVerifyRolloutFailClosedAndTransition"
-
-run_mutant \
-  "fleet-lease-stale-fencing-guard" \
-  "internal/fleet/lease.go" \
-  "if token == 0 || token != cur.FencingToken {" \
-  "if false && (token == 0 || token != cur.FencingToken) {" \
-  "./internal/fleet" \
-  "-run" "TestTaskLeaseLifecycleAndGuards|TestFleetConcurrencyModelDifferential"
-
-run_mutant \
-  "fleet-lease-mutual-exclusion-guard" \
-  "internal/fleet/lease.go" \
-  "if existing, ok := c.Leases[taskID]; ok && !existing.isExpiredAt(nowUTC) {" \
-  "if existing, ok := c.Leases[taskID]; false && ok && !existing.isExpiredAt(nowUTC) {" \
-  "./internal/fleet" \
-  "-run" "TestTaskLeaseLifecycleAndGuards|TestFleetConcurrencyModelDifferential"
-
-run_mutant \
-  "fleet-lease-budget-reservation-guard" \
-  "internal/fleet/lease.go" \
-  "if limit > 0 && addSumExceeds(used, reserved, add, limit) {" \
-  "if false && limit > 0 && addSumExceeds(used, reserved, add, limit) {" \
-  "./internal/fleet" \
-  "-run" "TestTaskLeaseLifecycleAndGuards|TestFleetConcurrencyModelDifferential"
 
 run_mutant \
   "supply-chain-isolation" \

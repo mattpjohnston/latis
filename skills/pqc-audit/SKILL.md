@@ -58,4 +58,4 @@ Check `latis scan` and `latis plan` cross-file runtime constraints before propos
 
 ## Step 4. Finalize the wave plan and pause
 
-Start from `latis plan` output (Wave 1 runtime floors, Wave 2 key exchange and IaC, Wave 3 certificates and asymmetric application code), attach only evidence-backed semantic findings from Step 2 with their `confirmed` or `needs_validation` provenance, and stop for human confirmation before running `latis migrate` or opening pull requests. If an audit check repeats an unresolved failure without new evidence, stop and escalate the factual trace.
+Start from `latis plan` output (Wave 1 runtime floors, Wave 2 key exchange and IaC, Wave 3 certificates and asymmetric application code), attach only evidence-backed semantic findings from Step 2 with their `confirmed` or `needs_validation` provenance, and stop for human confirmation before applying edits or opening pull requests. If an audit check repeats an unresolved failure without new evidence, stop and escalate the factual trace.

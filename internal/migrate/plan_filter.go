@@ -10,36 +10,37 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
-func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.ScanResult, error) {
-	if opts.LoadedPlan == nil && opts.PlanPath == "" {
-		scanRes, scanErr := scanner.ScanRepo(ctx, opts.RepoRoot, opts.Policy)
+func loadOrBuildPlan(ctx context.Context, repoRoot string, pol policy.Policy, baseBranch, planPath string, loadedIn *plan.Plan) (*plan.Plan, error) {
+	if loadedIn == nil && planPath == "" {
+		scanRes, scanErr := scanner.ScanRepo(ctx, repoRoot, pol)
 		if scanErr != nil {
-			return nil, nil, fmt.Errorf("scan repository: %w", scanErr)
+			return nil, fmt.Errorf("scan repository: %w", scanErr)
 		}
-		return plan.Build(scanRes, opts.BaseBranch), scanRes, nil
+		return plan.Build(scanRes, baseBranch), nil
 	}
 
 	var (
 		loadedPtr *plan.Plan
 		loadErr   error
 	)
-	if opts.LoadedPlan != nil {
-		loadedPtr, loadErr = validateLoadedPlan(opts.LoadedPlan, opts.PlanPath)
+	if loadedIn != nil {
+		loadedPtr, loadErr = validateLoadedPlan(loadedIn, planPath)
 	} else {
-		loadedPtr, loadErr = plan.LoadFile(opts.PlanPath)
+		loadedPtr, loadErr = plan.LoadFile(planPath)
 	}
 	if loadErr != nil {
 		if errors.Is(loadErr, plan.ErrInvalidPlan) {
-			return nil, nil, fmt.Errorf("%w: %w", ErrInvalidOption, loadErr)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidOption, loadErr)
 		}
-		return nil, nil, loadErr
+		return nil, loadErr
 	}
 	loaded := *loadedPtr
 	if strings.TrimSpace(loaded.BaseBranch) == "" {
-		loaded.BaseBranch = opts.BaseBranch
+		loaded.BaseBranch = baseBranch
 	}
 	for i := range loaded.Steps {
 		s := &loaded.Steps[i]
@@ -55,16 +56,11 @@ func loadOrBuildPlan(ctx context.Context, opts Options) (*plan.Plan, *model.Scan
 			s.DependsOn = []string{}
 		}
 		if ruleErr := normalizeAndValidateStepRules(s); ruleErr != nil {
-			return nil, nil, fmt.Errorf("plan file %s step %q: %w", planSourceLabel(opts.PlanPath), s.ID, ruleErr)
+			return nil, fmt.Errorf("plan file %s step %q: %w", planSourceLabel(planPath), s.ID, ruleErr)
 		}
 	}
 
-	scanPol := opts.Policy
-	if scanPol.Pack == "" && loaded.Pack != "" {
-		scanPol.Pack = loaded.Pack
-	}
-	scanRes, _ := scanner.ScanRepo(ctx, opts.RepoRoot, scanPol)
-	return &loaded, scanRes, nil
+	return &loaded, nil
 }
 
 func planSourceLabel(planPath string) string {
@@ -87,6 +83,39 @@ func validateLoadedPlan(src *plan.Plan, planPath string) (*plan.Plan, error) {
 		return nil, fmt.Errorf("%w: %s: %w", plan.ErrInvalidPlan, label, err)
 	}
 	return cloned, nil
+}
+
+func inferPlanPack(p *plan.Plan) model.PackID {
+	if p == nil {
+		return ""
+	}
+	if p.Pack != "" {
+		return p.Pack
+	}
+	required := make(map[model.PackID]bool)
+	for _, step := range p.Steps {
+		for pack := range stepRequiredPacks(step) {
+			required[pack] = true
+		}
+	}
+	return joinRequiredPacks(required)
+}
+
+func reconcilePolicyPackWithPlan(policyPack model.PackID, p *plan.Plan) (model.PackID, error) {
+	if p == nil {
+		return policyPack, nil
+	}
+	planPack := inferPlanPack(p)
+	if policyPack == "" {
+		return planPack, nil
+	}
+	if p.Pack != "" && !policyPack.Includes(p.Pack) {
+		return "", fmt.Errorf("policy pack %q conflicts with plan pack %q (omit --pack or pass --pack %s)", policyPack, p.Pack, p.Pack)
+	}
+	if p.Pack == "" && planPack != "" && !policyPack.Includes(planPack) {
+		return "", fmt.Errorf("policy pack %q conflicts with plan steps requiring pack %q (omit --pack or pass --pack %s)", policyPack, planPack, planPack)
+	}
+	return policyPack, nil
 }
 
 func defaultStepBranch(wave int, id string, scope plan.Scope) string {
@@ -169,49 +198,4 @@ func stepMatchesTargets(stepFiles, targets []string) bool {
 		}
 	}
 	return false
-}
-
-func hasExecutableRepoSteps(steps []plan.Step) bool {
-	for _, s := range steps {
-		if s.Scope != plan.ScopeLiveInfra && s.Branch != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func findUnmetDependency(deps []string, statusByID map[string]StepStatus) string {
-	for _, d := range deps {
-		st, seen := statusByID[d]
-		if seen && st != StatusVerified {
-			return d
-		}
-	}
-	return ""
-}
-
-func summarizeSteps(steps []StepReport) ReportSummary {
-	sum := ReportSummary{Total: len(steps)}
-	for _, s := range steps {
-		switch s.Status {
-		case StatusVerified:
-			sum.Verified++
-		case StatusDryRun:
-			sum.DryRun++
-		case StatusPlateau:
-			sum.Plateau++
-		case StatusFailed:
-			sum.Failed++
-		case StatusSkipped:
-			sum.Skipped++
-		case StatusAwaitingRollout:
-			sum.AwaitingRollout++
-		case StatusRuntimeVerified:
-			sum.RuntimeVerified++
-		}
-		if s.PRURL != "" && !s.PRReused {
-			sum.PRsOpened++
-		}
-	}
-	return sum
 }

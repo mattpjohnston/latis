@@ -938,10 +938,10 @@ func classifyWrongKindReceiptJSON(data []byte) string {
 		return "input is a diff gate report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
 	}
 	if hasAny("runner", "max_retries") && hasAny("steps") {
-		return "input is a migration report, not a latis-receipt/v1 receipt; pass --receipt-dir <dir> to 'latis migrate' to write receipts"
+		return "input is a migration report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
 	}
 	if hasAny("steps") && hasAny("total_steps", "base_branch", "repo") {
-		return "input is a remediation plan report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>' or 'latis migrate --receipt-dir <dir>'"
+		return "input is a remediation plan report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"
 	}
 	if hasAny("scan") || hasAny("findings", "assets", "files_scanned", "certs_inspected") {
 		return "input is a scan or probe report, not a latis-receipt/v1 receipt; generate a receipt with 'latis verify-step --receipt <path>'"

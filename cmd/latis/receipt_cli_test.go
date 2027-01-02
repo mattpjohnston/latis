@@ -12,7 +12,6 @@ import (
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/receipt"
-	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 const (
@@ -499,104 +498,6 @@ func TestCLIReceiptFlagValidationAndPlanInputRejection(t *testing.T) {
 				t.Fatalf("expected 'receipt bundle' recovery hint in stderr, got:\n%s", planRes.stderr)
 			}
 		})
-	}
-}
-
-func TestCLIMigrateReceiptDirWritesAndEmitsEvent(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	repo := filepath.Join(tmp, "migrate-repo")
-	mustGit := initTestGitRepo(t, repo)
-	writeTestFile(t, repo, "nginx.conf", cliReceiptBadNginx)
-	mustGit("add", "nginx.conf")
-	mustGit("commit", "-m", "initial unhardened nginx")
-
-	agentScript := filepath.Join(tmp, "fix-hardening.sh")
-	if err := testutil.WriteExecutableFile(agentScript, []byte("#!/bin/sh\ncat <<'EOF' > nginx.conf\n"+cliReceiptGoodNginx+"EOF\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	manifestPath := writeTestFile(t, tmp, "required-checks.json", `{
-  "schema": "latis-required-checks/v1",
-  "pack": "hardening",
-  "required_checks": ["latis-diff", "spec-anti-drift"]
-}
-`)
-	receiptDir := filepath.Join(tmp, "receipts")
-
-	migRes := runLatis(t, tmp,
-		"migrate", repo,
-		"--pack", "hardening",
-		"--base", "main",
-		"--agent-cmd", agentScript,
-		"--receipt-dir", receiptDir,
-		"--required-manifest", manifestPath,
-		"--events", "ndjson",
-	)
-	assertExitCode(t, migRes, 0)
-
-	var migReport struct {
-		Steps []struct {
-			ID       string `json:"id"`
-			Status   string `json:"status"`
-			Verified bool   `json:"verified"`
-		} `json:"steps"`
-		Summary struct {
-			Verified int `json:"verified"`
-		} `json:"summary"`
-	}
-	if err := json.Unmarshal([]byte(migRes.stdout), &migReport); err != nil {
-		t.Fatalf("parse migrate JSON: %v\n%s", err, migRes.stdout)
-	}
-	if migReport.Summary.Verified != 1 || len(migReport.Steps) != 1 || !migReport.Steps[0].Verified {
-		t.Fatalf("expected 1 verified step, got %+v", migReport)
-	}
-
-	stepID := migReport.Steps[0].ID
-	expectedReceipt := filepath.Join(receiptDir, stepID+".receipt.json")
-	if _, statErr := os.Stat(expectedReceipt); statErr != nil {
-		t.Fatalf("expected receipt written to %s: %v", expectedReceipt, statErr)
-	}
-
-	sawReceiptWritten := false
-	for _, line := range strings.Split(strings.TrimSpace(migRes.stderr), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("invalid NDJSON event line %q: %v", line, err)
-		}
-		if ev["event"] == "receipt_written" {
-			payload, _ := ev["payload"].(map[string]any)
-			rid, _ := payload["receipt_id"].(string)
-			if strings.HasPrefix(rid, "sha256:") &&
-				payload["path"] == expectedReceipt &&
-				payload["step_id"] == stepID &&
-				payload["verdict"] == "passed" {
-				sawReceiptWritten = true
-			}
-		}
-	}
-	if !sawReceiptWritten {
-		t.Fatalf("expected receipt_written NDJSON event for %s, got stderr:\n%s", expectedReceipt, migRes.stderr)
-	}
-
-	// Receipt written by latis migrate must pass independent replay verification via latis receipt verify.
-	rvRes := runLatis(t, tmp, "receipt", "verify", expectedReceipt, "--repo", repo, "--required-manifest", manifestPath, "--replay", "--require-verified")
-	assertExitCode(t, rvRes, 0)
-	if !strings.Contains(rvRes.stdout, "Change accepted:    yes") {
-		t.Fatalf("expected migrate receipt accepted via replay, got:\n%s", rvRes.stdout)
-	}
-
-	// Whitespace-only --receipt-dir and --required-manifest fail validation cleanly with exit 2 and NDJSON error event.
-	for _, badArgs := range [][]string{
-		{"migrate", repo, "--dry-run", "--events", "ndjson", "--receipt-dir", " "},
-		{"migrate", repo, "--dry-run", "--events", "ndjson", "--required-manifest", " "},
-	} {
-		badRes := runLatis(t, tmp, badArgs...)
-		assertExitCode(t, badRes, 2)
-		assertPureNDJSONError(t, badRes.stderr, "whitespace-only")
 	}
 }
 

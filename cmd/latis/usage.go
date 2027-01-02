@@ -18,16 +18,6 @@ type commandHelp struct {
 }
 
 var (
-	fleetCommands = []commandHelp{
-		{"latis fleet run [flags]", "Scan, probe, roll up, and optionally migrate repos"},
-		{"latis fleet status [flags]", "Show checkpoint, repo states, and readiness"},
-		{"latis fleet prs [flags]", "List tracked branches and pull requests"},
-		{"latis fleet verify-rollout [flags]", "Re-probe awaiting-rollout repos with fail-closed freshness and finding checks"},
-		{"latis fleet claim [flags]", "Acquire a fenced task lease with budget reservation"},
-		{"latis fleet renew [flags]", "Extend an active fenced task lease"},
-		{"latis fleet complete [flags]", "Complete an active fenced task lease and commit usage"},
-		{"latis fleet release [flags]", "Release an active fenced task lease"},
-	}
 	auditCommands = []commandHelp{
 		{"latis audit status [path] [flags]", "Show .latis/audit-state.json coverage"},
 		{"latis audit set [flags]", "Record a finding's verification state"},
@@ -45,21 +35,18 @@ var (
 )
 
 func printTopLevelUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, output.WrapText("latis: deterministic post-quantum cryptography, security hardening, agent-sec, and supply-chain scanner with a PR downgrade gate, planner, migration runner, live verifier, proofs, and receipts",
+	_, _ = fmt.Fprintln(w, output.WrapText("latis: deterministic post-quantum cryptography, security hardening, agent-sec, and supply-chain scanner with a PR downgrade gate, planner, live verifier, proofs, and receipts",
 		output.TextWidth, "", "  "))
 	_, _ = fmt.Fprintln(w)
 	printCommands(w, []commandHelp{
 		{"latis scan [path] [flags]", "Scan a repo into findings, CycloneDX CBOM, and SARIF"},
 		{"latis diff [path] [flags]", "Gate a PR range (base..head) for downgrades"},
 		{"latis plan [path] [flags]", "Build a dependency-ordered remediation plan"},
-		{"latis migrate [path] [flags]", "Run bounded, verified migration steps"},
 		{"latis verify-step [path] [flags]", "Verify a base..head change against git objects"},
 		{"latis receipt verify <path> [flags]", "Verify a receipt (see also receipt keygen, sign, export, map)"},
 		{"latis proof <subcommand>", "Check SAT, SMT, Lean 4, Quint, Verus, Kani, sshd, Tofu, and policy proofs"},
 		{"latis verify [flags]", "Check live TLS, loopback, and sshd -T posture"},
 		{"latis probe [targets...] [flags]", "Discover or probe TLS, SSH, and JWKS endpoints"},
-		{"latis fleet <subcommand>", "Scan, migrate, verify rollouts, and lease tasks across repos"},
-		{"latis rollup [files...] [flags]", "Aggregate CBOMs into estate reports and SQL"},
 		{"latis init [path] [flags]", "Generate CI and coding-agent adapters"},
 		{"latis skill [list|<name>]", "List embedded skills or print a SKILL.md file"},
 		{"latis mcp [flags]", "Serve passive tools over MCP stdio"},
@@ -92,17 +79,14 @@ var (
 		"scan":        true,
 		"diff":        true,
 		"plan":        true,
-		"migrate":     true,
 		"verify-step": true,
 		"verify":      true,
 		"probe":       true,
-		"rollup":      true,
 		"init":        true,
 		"skill":       true,
 		"mcp":         true,
 	}
 	twoLevelHelpCommands = map[string]map[string]bool{
-		"fleet":    {"run": true, "status": true, "prs": true, "verify-rollout": true, "claim": true, "renew": true, "complete": true, "release": true},
 		"audit":    {"status": true, "set": true},
 		"feedback": {"set": true},
 		"receipt":  {"keygen": true, "sign": true, "export": true, "verify": true, "map": true},

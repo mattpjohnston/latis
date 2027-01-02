@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -314,7 +313,7 @@ func TestCLIOpenSSH106PlanSteps(t *testing.T) {
 	})
 }
 
-func TestCLIOpenSSH106MigrateRejectsObsoleteTarget(t *testing.T) {
+func TestCLIOpenSSH106VerifyStepRejectsObsoleteTarget(t *testing.T) {
 	t.Parallel()
 	repo := t.TempDir()
 	mustGit := initTestGitRepo(t, repo)
@@ -327,21 +326,22 @@ func TestCLIOpenSSH106MigrateRejectsObsoleteTarget(t *testing.T) {
 	mustGit("add", "sshd_config")
 	mustGit("commit", "-m", "base weak sshd_config")
 
-	targetDir := t.TempDir()
-	targetCfg := filepath.Join(targetDir, "sshd_config.104")
-	writeTestFile(t, targetDir, "sshd_config.104", strings.Join([]string{
+	mustGit("checkout", "-b", "pqc/w3-ssh-auth")
+	writeTestFile(t, repo, "sshd_config", strings.Join([]string{
 		"KexAlgorithms mlkem768x25519-sha256",
 		"HostKeyAlgorithms ssh-mldsa44-ed25519@openssh.com",
 		"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519@openssh.com",
 		"",
 	}, "\n"))
+	mustGit("add", "sshd_config")
+	mustGit("commit", "-m", "obsolete @openssh.com target")
 
-	res := runLatis(t, repo, "migrate", ".", "--base", "main", "--step", "w3-ssh-auth", "--max-retries", "0", "--agent-cmd", "cp '"+targetCfg+"' sshd_config")
+	res := runLatis(t, repo, "verify-step", ".", "--base", "main", "--head", "HEAD", "--step", "w3-ssh-auth", "--no-exec")
 	if res.exitCode == 0 {
-		t.Fatalf("expected migrate with obsolete @openssh.com target to exit non-zero, got:\n%s", res.stdout)
+		t.Fatalf("expected verify-step with obsolete @openssh.com target to exit non-zero, got:\n%s", res.stdout)
 	}
-	if strings.Contains(res.stdout, `"status": "verified"`) || strings.Contains(res.stdout, `"verified": true`) {
-		t.Fatalf("migrate with obsolete @openssh.com target must not end verified:\n%s", res.stdout)
+	if strings.Contains(res.stdout, `"verdict": "passed"`) {
+		t.Fatalf("verify-step with obsolete @openssh.com target must not pass:\n%s", res.stdout)
 	}
 }
 
@@ -636,7 +636,7 @@ func TestCLIOpenSSH106ObsoleteCertSuffixFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("migrate_rejects_obsolete_cert_v01_target", func(t *testing.T) {
+	t.Run("verify_step_rejects_obsolete_cert_v01_target", func(t *testing.T) {
 		repo := t.TempDir()
 		mustGit := initTestGitRepo(t, repo)
 		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
@@ -648,21 +648,22 @@ func TestCLIOpenSSH106ObsoleteCertSuffixFailsClosed(t *testing.T) {
 		mustGit("add", "sshd_config")
 		mustGit("commit", "-m", "base weak sshd_config")
 
-		targetDir := t.TempDir()
-		targetCfg := filepath.Join(targetDir, "sshd_config.certv01")
-		writeTestFile(t, targetDir, "sshd_config.certv01", strings.Join([]string{
+		mustGit("checkout", "-b", "pqc/w3-ssh-auth")
+		writeTestFile(t, repo, "sshd_config", strings.Join([]string{
 			"KexAlgorithms mlkem768x25519-sha256",
 			"HostKeyAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
 			"PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519-cert-v01@openssh.com",
 			"",
 		}, "\n"))
+		mustGit("add", "sshd_config")
+		mustGit("commit", "-m", "obsolete cert-v01 target")
 
-		res := runLatis(t, repo, "migrate", ".", "--base", "main", "--step", "w3-ssh-auth", "--max-retries", "0", "--agent-cmd", "cp '"+targetCfg+"' sshd_config")
+		res := runLatis(t, repo, "verify-step", ".", "--base", "main", "--head", "HEAD", "--step", "w3-ssh-auth", "--no-exec")
 		if res.exitCode == 0 {
-			t.Fatalf("expected migrate with obsolete cert-v01 target to exit non-zero, got:\n%s", res.stdout)
+			t.Fatalf("expected verify-step with obsolete cert-v01 target to exit non-zero, got:\n%s", res.stdout)
 		}
-		if strings.Contains(res.stdout, `"status": "verified"`) || strings.Contains(res.stdout, `"verified": true`) {
-			t.Fatalf("migrate with obsolete cert-v01 target must not end verified:\n%s", res.stdout)
+		if strings.Contains(res.stdout, `"verdict": "passed"`) {
+			t.Fatalf("verify-step with obsolete cert-v01 target must not pass:\n%s", res.stdout)
 		}
 	})
 }

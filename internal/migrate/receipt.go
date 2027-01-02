@@ -256,24 +256,6 @@ func loadRequiredManifestFile(path string) (*receipt.RequiredManifest, string, e
 	return manifest, receipt.SHA256Digest(data), nil
 }
 
-func safeReceiptDestPath(receiptDir, stepID string) (string, error) {
-	dir := strings.TrimSpace(receiptDir)
-	if dir == "" || strings.ContainsRune(dir, 0) {
-		return "", errors.New("invalid receipt directory")
-	}
-	id := strings.TrimSpace(stepID)
-	if id == "" || strings.ContainsRune(id, 0) ||
-		strings.Contains(id, "/") || strings.Contains(id, `\`) ||
-		strings.Contains(id, "..") || id == "." {
-		return "", fmt.Errorf("unsafe step id %q for receipt filename", stepID)
-	}
-	filename := id + ".receipt.json"
-	if filepath.Base(filename) != filename {
-		return "", fmt.Errorf("unsafe step id %q for receipt filename", stepID)
-	}
-	return filepath.Join(dir, filename), nil
-}
-
 func sortedUniqueStrings(items []string) []string {
 	if len(items) == 0 {
 		return nil
@@ -602,21 +584,6 @@ func BuildReceiptFromVerifyStep(
 		execMode = "environmental_workdir"
 	}
 
-	var chalEntry *receipt.ChallengerEntry
-	if rep.Challenger != nil {
-		summarySHA := ""
-		if rep.Challenger.Summary != "" {
-			summarySHA = receipt.SHA256Digest([]byte(rep.Challenger.Summary))
-		}
-		chalEntry = &receipt.ChallengerEntry{
-			Authoritative: false,
-			Runner:        rep.Challenger.Runner,
-			Model:         rep.Challenger.Model,
-			Verdict:       string(rep.Challenger.Verdict),
-			SummarySHA256: summarySHA,
-		}
-	}
-
 	policyDigest := polForDigest.CanonicalDigest()
 	obligations, obErr := buildObligationsFromChecks(rep.Checks, policyDigest, latisVersion)
 	if obErr != nil {
@@ -686,7 +653,6 @@ func BuildReceiptFromVerifyStep(
 		Checks:       checks,
 		Obligations:  obligations,
 		FindingRefs:  findingRefs,
-		Challenger:   chalEntry,
 		AgentActions: agentActionsEntry,
 		Verdict:      verdict,
 		ModelChanges: modelChanges,
@@ -1075,7 +1041,7 @@ func replayReceiptChecks(
 	}
 	replayApproveModelChanges := sawProofOb && !sawUnapproved
 
-	replayedChecks, replayedChanged, _ := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
+	replayedChecks, replayedChanged := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
 		noExec:              !allowExec,
 		approveModelChanges: replayApproveModelChanges,
 		evalNow:             evalTS,

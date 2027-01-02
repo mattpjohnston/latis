@@ -1,15 +1,14 @@
 # Latis
 
-Latis checks security changes across a repository or fleet. It finds regressions, explains the affected requirement, builds dependency-ordered remediation plans, and verifies proposed steps against committed git objects and content-addressed receipts.
+Latis checks security changes across a repository. It finds regressions, explains the affected requirement, builds dependency-ordered remediation plans, and verifies proposed steps against committed git objects and content-addressed receipts.
 
 The default rule pack (`pqc`) covers post-quantum cryptography migration. Select `--pack hardening` for WAF and rate-limiting, access/mTLS/IAM, OpenAPI schema, and live exposure drift controls, `--pack agent-sec` for coding-agent, MCP, and CI workflow security boundaries plus `.latis/agent-policy.json` non-expansion verification, `--pack supply-chain` for CI and build dependencies, or `--pack all` to run all four packs together.
 
-Latis separates remediation and review into three tiers.
+Latis separates remediation and verification into two complementary parts.
 
-1. Deterministic factual tier. The core CLI compiles to a single static `CGO_ENABLED=0` Go binary using pure-Go permissively licensed parsers (`nginx-go-crossplane`, `gotreesitter` with `grammar_subset` tags, `go.yaml.in/yaml/v3`, and `golang.org/x/text`). It scans Go `crypto/tls` ASTs, Nginx, HAProxy, Envoy, and Traefik proxy configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Kotlin, and Rust code, AWS, Azure, and GCP Terraform and CloudFormation templates, Kubernetes and Helm manifests, OpenAPI/Swagger specs, coding-agent and MCP configs, CI agent workflows, and `.latis/agent-policy.json`. It also verifies DIMACS CNF + LRAT unsatisfiability certificates (`latis proof lrat`), SMT-LIB2 + Alethe/CPC proof-certificate hygiene and assertion/declaration anti-drift (`latis proof smt-cert`), Lean 4 base-ref theorem-signature anti-drift and `sorry`/`admit` hygiene, Quint (`.qnt`) base-ref invariant anti-drift and vacuity guards (`latis proof quint`), Verus and Kani Rust proof anti-drift and trust-hole/vacuity guards (`latis proof verus|kani`), rendered OpenTofu/Terraform JSON plan non-regression (`latis proof tofu-diff`), and Cedar/OPA-Rego authorization policy containment (`latis proof policy-diff`) in pure Go. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, gates pull requests for downgrades, cross-file runtime mismatches, and agent-policy expansions (`H ⊆ B`), discovers and probes live TLS, SSH, and JWKS/OIDC endpoints, verifies TLS 1.3 handshakes natively with Go `crypto/tls`, rolls up CBOMs for DuckDB, and tracks coverage in `.latis/audit-state.json`.
-   Optional external executables support specific commands. `git` powers `diff`, `verify-step`, `receipt verify`, `proof lrat|lean|sshd-diff|tofu-diff|smt-cert|quint|verus|kani|policy-diff`, `migrate`, and `fleet`. `carcara` and `ethos` power independent SMT proof checking for Alethe and CPC certificates (`latis proof smt-cert`, `--smt-problem`/`--smt-proof`), `sshd -T` powers offline OpenSSH validation and semantic effective-config non-regression diffing (`latis proof sshd-diff`, `--sshd-semantic-diff`), `lake`/`lean` power external Lean 4 proof builds and `#print axioms` verification (`latis proof lean`, `--lean-dir`), `quint` powers external Quint `typecheck`/`verify` model checking (`latis proof quint`, `--quint-dir`), `verus` and `cargo-kani`/`kani` power external Rust proof verification (`latis proof verus|kani`, `--verus-dir`/`--kani-dir`), and `tofu` powers optional binary `.tfplan` rendering (`latis proof tofu-diff`, `--tofu-plan`); all fail closed as `unknown` (`checker_unavailable`) when absent. Local coding-agent CLIs power `migrate` (with a built-in HTTP BYOK fallback). `gh` powers `--open-prs`. `z3` runs `./scripts/verify-formal`.
-2. Constrained agentic tier. `latis migrate`, embedded `agentskills.io` skills, and generated adapters plug into Claude Code, OpenAI Codex, OpenCode, Antigravity, Pi, GitHub Copilot, and Grok Build, plus a built-in stdlib HTTP BYOK fallback. Agents receive factual-tier step briefs and control cases and stay scoped to one wave step's target files. When `.latis/agent-policy.json` is configured (or synthesized from step defaults), the built-in BYOK tool dispatcher actively enforces tool allowlists, `read_only`, `write_globs`, `max_file_bytes`, and `max_tool_calls`, while reporting enforcement level explicitly (`declared`, `evaluated`, `actively_enforced`, or `externally_verified`).
-3. Independent validation and plateau stop. Every edit faces `latis scan`, `latis diff --fail-on-compat`, native `latis verify` checks, step verification commands, and an optional fresh-context read-only `--challenger`. Latis rejects out-of-scope edits, file deletions, and masking exemptions, and stops when retries repeat the same failure fingerprint or hit the retry budget. The same immutable git-object checks and receipt replays run standalone through `latis verify-step`, `latis receipt verify`, and `latis mcp`.
+1. Deterministic factual tier. The core CLI compiles to a single static `CGO_ENABLED=0` Go binary using pure-Go permissively licensed parsers (`nginx-go-crossplane`, `gotreesitter` with `grammar_subset` tags, `go.yaml.in/yaml/v3`, and `golang.org/x/text`). It scans Go `crypto/tls` ASTs, Nginx, HAProxy, Envoy, and Traefik proxy configs, OpenSSH configs, X.509 and ML-DSA certificates, container and runtime version floors, Python, Node, Java, Kotlin, and Rust code, AWS, Azure, and GCP Terraform and CloudFormation templates, Kubernetes and Helm manifests, OpenAPI/Swagger specs, coding-agent and MCP configs, CI agent workflows, and `.latis/agent-policy.json`. It also verifies DIMACS CNF + LRAT unsatisfiability certificates (`latis proof lrat`), SMT-LIB2 + Alethe/CPC proof-certificate hygiene and assertion/declaration anti-drift (`latis proof smt-cert`), Lean 4 base-ref theorem-signature anti-drift and `sorry`/`admit` hygiene, Quint (`.qnt`) base-ref invariant anti-drift and vacuity guards (`latis proof quint`), Verus and Kani Rust proof anti-drift and trust-hole/vacuity guards (`latis proof verus|kani`), rendered OpenTofu/Terraform JSON plan non-regression (`latis proof tofu-diff`), and Cedar/OPA-Rego authorization policy containment (`latis proof policy-diff`) in pure Go. It emits CycloneDX 1.7 CBOM and SARIF 2.1.0, gates pull requests for downgrades, cross-file runtime mismatches, and agent-policy expansions (`H ⊆ B`), discovers and probes live TLS, SSH, and JWKS/OIDC endpoints, verifies TLS 1.3 handshakes natively with Go `crypto/tls`, and tracks coverage in `.latis/audit-state.json`.
+   Optional external executables support specific commands. `git` powers `diff`, `verify-step`, `receipt verify`, and `proof lrat|lean|sshd-diff|tofu-diff|smt-cert|quint|verus|kani|policy-diff`. `carcara` and `ethos` power independent SMT proof checking for Alethe and CPC certificates (`latis proof smt-cert`, `--smt-problem`/`--smt-proof`), `sshd -T` powers offline OpenSSH validation and semantic effective-config non-regression diffing (`latis proof sshd-diff`, `--sshd-semantic-diff`), `lake`/`lean` power external Lean 4 proof builds and `#print axioms` verification (`latis proof lean`, `--lean-dir`), `quint` powers external Quint `typecheck`/`verify` model checking (`latis proof quint`, `--quint-dir`), `verus` and `cargo-kani`/`kani` power external Rust proof verification (`latis proof verus|kani`, `--verus-dir`/`--kani-dir`), and `tofu` powers optional binary `.tfplan` rendering (`latis proof tofu-diff`, `--tofu-plan`); all fail closed as `unknown` (`checker_unavailable`) when absent. `z3` runs `./scripts/verify-formal`.
+2. Independent verification, portable skills, and passive MCP. Embedded `agentskills.io` skills and generated CI/agent adapters (`latis init`) guide external coding agents, while immutable git-object checks, receipt signing and replays, and passive stdio MCP tooling (`latis verify-step`, `latis receipt verify`, `latis mcp`) reject out-of-scope edits, file deletions, and masking exemptions independently of the editor or agent that authored a change.
 
 ## Quickstart
 
@@ -45,7 +44,7 @@ latis diff . --pack supply-chain --range origin/main..HEAD --json=false
 
 # Build a dependency-ordered stacked-PR and infra remediation plan (or only claimable next steps)
 latis plan . --base main --markdown remediation-plan.md --json=false
-latis plan . --base main --next --completed w1-runtime-floors --state-dir .latis-fleet
+latis plan . --base main --next --completed w1-runtime-floors
 
 # Verify an independently authored commit range, emit a receipt, and replay verification
 latis plan . --base main > plan.json
@@ -75,27 +74,6 @@ latis probe --discover . --discover-only
 latis probe --discover . --cbom live-cbom.json --sarif live.sarif
 latis probe tls://api.example.com:443 ssh://bastion.example.com:22 --jwks https://auth.example.com/.well-known/jwks.json --cbom live-cbom.json --sarif live.sarif
 
-# Preview or execute bounded, adversarially verified remediation waves
-latis migrate . --dry-run --json=false
-latis migrate . --wave 1 --max-retries 2 --open-prs --install-gate --events ndjson
-latis migrate . --require-runtime-verified
-
-# Orchestrate multi-repo inventory, parallel migration, live rollout verification, and fenced task leases
-latis fleet run --manifest fleet.json --state-dir .latis-fleet --discover=true
-latis fleet run --manifest fleet.json --state-dir .latis-fleet --migrate --concurrency 2 --resume
-latis fleet run --manifest fleet.json --state-dir .latis-fleet --discover=true --probe-live
-latis fleet verify-rollout --state-dir .latis-fleet --max-age 15m
-TOKEN=$(latis fleet claim --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --ttl 5m | jq -r '.fencing_token')
-latis fleet renew --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN" --ttl 5m
-latis fleet complete --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN"
-# Or release without committing usage:
-latis fleet release --state-dir .latis-fleet --repo edge-gateway --step w1-runtime-floors --owner worker-1 --token "$TOKEN"
-latis fleet status --state-dir .latis-fleet --json=false
-latis fleet prs --state-dir .latis-fleet --json=false
-
-# Aggregate repo and live-endpoint CBOMs into an estate summary, NDJSON, and DuckDB SQL
-latis rollup --dir cboms/ --ndjson estate-assets.ndjson --sql estate-rollup.sql
-
 # Generate thin CI and coding-agent adapters (add --hooks for opt-in pre-commit hook and MCP snippet)
 latis init . --target all --hooks
 
@@ -112,7 +90,7 @@ Note that `latis diff` evaluates committed git objects for the specified range, 
 
 ## Callable verification, proof gates, receipts, and MCP (`latis verify-step`, `latis proof`, `latis receipt verify`, `latis mcp`)
 
-`latis verify-step` verifies a `base..head` commit range against immutable git objects without running `latis migrate`. It emits `latis-verify-step/v1` JSON (or Markdown with `--json=false`) with verdict `passed` (exit `0`), `failed` (exit `1`), or `review_required` (exit `1`). Invalid flags, plans, or refs exit `2`. Pass `--no-exec` to skip working-directory build, test, probe, and `sshd -T` checks, reporting them as `unknown` with `reason_code: exec_disabled`. Pass `--receipt <path>` to write a content-addressed `latis-receipt/v1` verification receipt and `--required-manifest <path>` to enforce a `latis-required-checks/v1` required-checks manifest. Optional proof-gate flags bind checked proof certificates and semantic effective-config obligations into step verification and receipts: `--lrat-cnf <path> --lrat-proof <path> [--lrat-obligation-id <id>]` (pure-Go LRAT refutation check; repo-relative committed files verify deterministically even under `--no-exec`), `--smt-problem <path> --smt-proof <path> [--smt-format auto|alethe|cpc] [--smt-obligation-id <id>]` (pure-Go SMT-LIB2/Alethe/CPC pre-checks, trust-hole rejection, and base-ref assertion/declaration anti-drift plus optional `carcara`/`ethos` execution), `--lean-dir <rel-dir> [--lean-axioms <csv>]` (pure-Go base-ref theorem-signature anti-drift and static `sorry`/`admit` check plus optional `lake build` and `#print axioms`), `--quint-dir <rel-dir> [--quint-invariants <csv>] [--quint-max-steps <n>] [--quint-inductive-invariant <name>]` (pure-Go base-ref invariant anti-drift and static vacuity check plus optional `quint typecheck`/`verify` reporting `solver_result` with explicit bounded/inductive assumptions), `--verus-dir <rel-dir> [--verus-entries <csv>]` and `--kani-dir <rel-dir> [--kani-harnesses <csv>]` (pure-Go base-ref anti-drift and static trust-hole/vacuity checks plus optional `verus` / `cargo-kani` / `kani` execution reporting `checked_proof_certificate` on clean exit `0` with non-zero verified count), `--sshd-semantic-diff [--sshd-match-context <ctx>] [--sshd-strict-alg-subset]` (`sshd -T` effective non-regression `H ⊆ B`), `--tofu-plan <path> [--tofu-base-plan <path>] [--tofu-obligation-id <id>]` (pure-Go rendered OpenTofu/Terraform JSON plan semantic non-regression `H ⊆ B`; binary `.tfplan` inputs invoke `tofu show -json` when `--no-exec` is false; obligations record `caller_supplied_rendered_plan` and fail closed as `unknown` whenever `.tf`/`.tofu`/`.tfvars` sources change alongside a committed plan), and `--policy-diff-path <rel-path-or-dir> [--policy-diff-format auto|cedar|rego] [--policy-diff-obligation-id <id>]` (pure-Go Cedar `.cedar` and OPA/Rego `.rego` semantic containment `H ⊆ B`; `verify-step` and receipts fail closed whenever changed `.cedar`/`.rego` files are not covered).
+`latis verify-step` verifies a `base..head` commit range against immutable git objects. It emits `latis-verify-step/v1` JSON (or Markdown with `--json=false`) with verdict `passed` (exit `0`), `failed` (exit `1`), or `review_required` (exit `1`). Invalid flags, plans, or refs exit `2`. Pass `--no-exec` to skip working-directory build, test, probe, and `sshd -T` checks, reporting them as `unknown` with `reason_code: exec_disabled`. Pass `--receipt <path>` to write a content-addressed `latis-receipt/v1` verification receipt and `--required-manifest <path>` to enforce a `latis-required-checks/v1` required-checks manifest. Optional proof-gate flags bind checked proof certificates and semantic effective-config obligations into step verification and receipts: `--lrat-cnf <path> --lrat-proof <path> [--lrat-obligation-id <id>]` (pure-Go LRAT refutation check; repo-relative committed files verify deterministically even under `--no-exec`), `--smt-problem <path> --smt-proof <path> [--smt-format auto|alethe|cpc] [--smt-obligation-id <id>]` (pure-Go SMT-LIB2/Alethe/CPC pre-checks, trust-hole rejection, and base-ref assertion/declaration anti-drift plus optional `carcara`/`ethos` execution), `--lean-dir <rel-dir> [--lean-axioms <csv>]` (pure-Go base-ref theorem-signature anti-drift and static `sorry`/`admit` check plus optional `lake build` and `#print axioms`), `--quint-dir <rel-dir> [--quint-invariants <csv>] [--quint-max-steps <n>] [--quint-inductive-invariant <name>]` (pure-Go base-ref invariant anti-drift and static vacuity check plus optional `quint typecheck`/`verify` reporting `solver_result` with explicit bounded/inductive assumptions), `--verus-dir <rel-dir> [--verus-entries <csv>]` and `--kani-dir <rel-dir> [--kani-harnesses <csv>]` (pure-Go base-ref anti-drift and static trust-hole/vacuity checks plus optional `verus` / `cargo-kani` / `kani` execution reporting `checked_proof_certificate` on clean exit `0` with non-zero verified count), `--sshd-semantic-diff [--sshd-match-context <ctx>] [--sshd-strict-alg-subset]` (`sshd -T` effective non-regression `H ⊆ B`), `--tofu-plan <path> [--tofu-base-plan <path>] [--tofu-obligation-id <id>]` (pure-Go rendered OpenTofu/Terraform JSON plan semantic non-regression `H ⊆ B`; binary `.tfplan` inputs invoke `tofu show -json` when `--no-exec` is false; obligations record `caller_supplied_rendered_plan` and fail closed as `unknown` whenever `.tf`/`.tofu`/`.tfvars` sources change alongside a committed plan), and `--policy-diff-path <rel-path-or-dir> [--policy-diff-format auto|cedar|rego] [--policy-diff-obligation-id <id>]` (pure-Go Cedar `.cedar` and OPA/Rego `.rego` semantic containment `H ⊆ B`; `verify-step` and receipts fail closed whenever changed `.cedar`/`.rego` files are not covered).
 
 `latis proof` runs the same proof-certificate and semantic effective-config verifiers directly (`latis proof lrat`, `latis proof lean`, `latis proof sshd-diff`, `latis proof tofu-diff`, `latis proof smt-cert`, `latis proof quint`, `latis proof verus`, `latis proof kani`, `latis proof policy-diff`), exiting `0` when `proven`, `1` when `failed`, `disproven`, `unknown`, or `error`, and `2` on invalid arguments or IO/git errors. `latis proof lrat`, SMT static pre-checks/anti-drift, Lean 4 base-ref theorem-signature anti-drift, Quint base-ref invariant anti-drift + vacuity guards, Verus/Kani base-ref anti-drift + static trust-hole/vacuity guards, rendered JSON `latis proof tofu-diff`, and `latis proof policy-diff` execute in pure Go; external `carcara`/`ethos` SMT checkers, Lean 4 `lake` builds, `quint` model checking, `verus` and `cargo-kani`/`kani` verification, `sshd -T` rendering, and binary `.tfplan` rendering via `tofu` are optional external tools that fail closed as `unknown` (`checker_unavailable`) when absent.
 
@@ -181,19 +159,9 @@ The JSON field `mcp_manifest_diff.relation` distinguishes `equivalent` reorderin
 }
 ```
 
-## Autonomous migration (`latis migrate`) and `.latis/agent-policy.json`
+## Agent policy file (`.latis/agent-policy.json`) and coverage ledger
 
-`latis migrate` executes bounded remediation steps from a wave plan on stacked git branches and verifies each edit before advancing or opening pull requests.
-
-- Agent runners. By default (`--agent auto`), Latis detects local coding-agent CLIs on `PATH` in order (`claude`, `codex`, `opencode`, `agy`, `pi`). Pass `--agent <name>` to pin one CLI, or pass `--agent-cmd "<template>"` with placeholders such as `{prompt_file}`, `{repo}`, `{step}`, `{branch}`, `{base}`, and `{model}` for a custom runner.
-- Adversarial challenger. Pass `--challenger <name>` (or `--challenger-cmd "<template>"` and optional `--challenger-model`) to run a fresh-context read-only review in a detached git worktree after deterministic checks pass.
-- Stdlib HTTP BYOK fallback and active policy enforcement. When no CLI is installed or `--agent byok|openai|anthropic` is selected, Latis runs a Go `net/http` file-edit loop using `OPENAI_API_KEY` (checked first) or `ANTHROPIC_API_KEY`. Override the endpoint or model with `LATIS_LLM_BASE_URL` and `LATIS_LLM_MODEL` (or `--model`). When `.latis/agent-policy.json` (`latis-agent-policy/v1`) is present—or synthesized from step defaults—the BYOK tool dispatcher actively enforces `read_only`, `allowed_tools`, `denied_tools`, confined `write_globs`, `require_approval_for`, `max_file_bytes`, and `max_tool_calls`, recording a secret-redacted action log and `actively_enforced` receipt summary. External CLI runners report `declared` or `evaluated` without claiming runtime sandboxing by Latis.
-- Prompt customization. Each step brief layers the embedded pack skill (`skills/pqc-remediate/SKILL.md`, `skills/hardening-remediate/SKILL.md`, `skills/agent-sec-remediate/SKILL.md`, or `skills/supply-chain-remediate/SKILL.md`), an optional `.latis/prompts/remediate.md` in the repository root, and an explicit `--prompt-file <path>`.
-- Events and flags. Scope runs with `--plan <file>`, `--wave <1|2|3>`, `--step <id>`, or `--targets <paths-or-globs>`. Use `--dry-run` to preview briefs, `--resume` to verify and reuse existing stacked step branches ahead of `--base` before invoking the agent, `--max-retries` (default `2`), `--agent-timeout` (default `5m`), `--report <path>`, `--events ndjson` (plus optional `--events-file <path>`), `--open-prs` (runs `gh pr create` for verified steps only), and `--install-gate` (installs the PR gate workflow on `pqc/install-gate`, `harden/install-gate`, `agent-sec/install-gate`, `supply-chain/install-gate`, or `security/install-gate`).
-
-### Agent policy file (`.latis/agent-policy.json`)
-
-The version key is `schema`, not `version` or `schema_version`. Unknown keys are rejected.
+The version key in `.latis/agent-policy.json` is `schema`, not `version` or `schema_version`. Unknown keys are rejected.
 
 ```json
 {
@@ -205,26 +173,6 @@ The version key is `schema`, not `version` or `schema_version`. Unknown keys are
   "require_approval_for": [],
   "max_file_bytes": 1048576,
   "max_tool_calls": 50
-}
-```
-
-## Fleet orchestration and coverage ledger
-
-`latis fleet run` scans, discovers or probes endpoints, merges live wire-evidenced findings into remediation plans (keeping static CBOM/SARIF clean and marking repos with unresolved live-infra steps `awaiting_rollout` instead of `completed`), builds DuckDB estate rollup SQL, and optionally runs wave-budgeted remediation (`--max-wave`, `--max-repos`, `--max-steps`, `--max-open-prs`, `--concurrency`) across multiple repositories. Both sequential (`--concurrency 1`) and concurrent (`--concurrency > 1`, using isolated temporary git worktrees) `latis fleet run --migrate` passes dispatch repositories in deterministic priority order under a bounded semaphore with checkpoint-locked repo-wide internal task leases, monotonic fencing tokens, shared budget reservations, per-step progress persistence, and atomic reconciliation under the checkpoint lock with deterministic sorted PR/repo key ordering (`latis fleet claim|renew|complete|release` expose the same atomic lease operations directly, and `latis plan --next` excludes leased steps). `latis fleet verify-rollout` re-probes awaiting-rollout repos and promotes `awaiting_rollout -> runtime_verified` with a SHA-256 observation digest and `rollout_verified` NDJSON event only when the observation is valid, fresh (`<= --max-age`, default `15m`), post-commit, fully reachable, and finding-free. `latis migrate` emits `awaiting_rollout` for `live-infra` plan steps (use `--require-runtime-verified` to fail CI/runs when rollout steps remain unverified). Checkpoints live under `--state-dir` (default `.latis-fleet`), remain backwards-compatible with checkpoints omitting `leases` and `next_fencing_token`, and record assessed `head_sha`, `stalled_head_sha`, `awaiting_rollout_steps`, `rollout_verification`, and `updated_at` timestamps so `latis fleet status` and `latis fleet prs` preserve provenance when resuming (`--resume`) or switching checkouts.
-
-A minimal `fleet.json`. Each repo needs a `path`, resolved from the manifest's directory when relative. `id` defaults to the directory name.
-
-```json
-{
-  "version": "1",
-  "name": "edge-fleet",
-  "policy": "nsa-hybrid-2026",
-  "pack": "pqc",
-  "base_branch": "main",
-  "repos": [
-    { "id": "edge-gateway", "path": "../edge-gateway", "tags": ["edge"] },
-    { "id": "payments-api", "path": "../payments-api" }
-  ]
 }
 ```
 
@@ -257,7 +205,7 @@ Run `./scripts/verify --fast` during iteration or `./scripts/verify` for the ful
 ./scripts/verify
 ```
 
-`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 54 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 92 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 and size checks, `latis verify --loopback`, and `latis scan . --pack all --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 21 fuzz targets) runs on demand via `workflow_dispatch`.
+`./scripts/verify` checks `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, `golangci-lint` (v2.16.0, configured in `.golangci.yml`), `go test -race -count=1 ./...`, Z3 formal proofs (`./scripts/verify-formal`, 40 named obligations; optional locally unless `LATIS_REQUIRE_Z3=1` and required in CI), security-invariant mutation testing (`./scripts/mutate`, 73 mutants), reproducible `CGO_ENABLED=0` static binary SHA-256 and size checks, `latis verify --loopback`, and `latis scan . --pack all --json=false --fail-on-error`. `.github/workflows/ci.yml` runs on pull requests and `workflow_dispatch`, and `.github/workflows/deep-verify.yml` (mutation testing and bounded fuzzing, `./scripts/fuzz`, 17 fuzz targets) runs on demand via `workflow_dispatch`.
 
 ### Gate 3
 

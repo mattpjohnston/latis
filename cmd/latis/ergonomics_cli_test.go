@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/agentpolicy"
-	"github.com/mattpjohnston/latis/internal/fleet"
 	"github.com/mattpjohnston/latis/internal/receipt"
 )
 
@@ -38,7 +37,6 @@ func TestCLIHelpGoesToStdoutForEveryCommand(t *testing.T) {
 	}{
 		{[]string{"help"}, "latis help [command]"},
 		{[]string{"help", "scan"}, "Usage: latis scan [path] [flags]"},
-		{[]string{"help", "fleet", "run"}, "Usage: latis fleet run [flags]"},
 		{[]string{"help", "audit"}, "latis audit set [flags]"},
 		{[]string{"help", "feedback"}, "latis feedback set [flags]"},
 		{[]string{"help", "proof", "lrat"}, "Usage: latis proof lrat --cnf"},
@@ -55,8 +53,6 @@ func TestCLIHelpGoesToStdoutForEveryCommand(t *testing.T) {
 		{[]string{"verify-step", "-h"}, "Usage: latis verify-step [path] [flags]"},
 		{[]string{"probe", "-h"}, "Usage: latis probe [targets...] [flags]"},
 		{[]string{"plan", "-h"}, "Usage: latis plan [path] [flags]"},
-		{[]string{"migrate", "-h"}, "Usage: latis migrate [path] [flags]"},
-		{[]string{"rollup", "-h"}, "Usage: latis rollup [files...] [flags]"},
 		{[]string{"init", "-h"}, "Usage: latis init [path] [flags]"},
 		{[]string{"mcp", "-h"}, "Usage: latis mcp [flags]"},
 	} {
@@ -73,7 +69,7 @@ func TestCLIHelpGoesToStdoutForEveryCommand(t *testing.T) {
 	}
 
 	t.Run("flag_type_names_are_not_replaced_by_command_examples", func(t *testing.T) {
-		for cmd, want := range map[string]string{"migrate": "  -open-prs\n", "plan": "  -input string\n", "verify-step": "  -plan string\n"} {
+		for cmd, want := range map[string]string{"plan": "  -input string\n", "verify-step": "  -plan string\n"} {
 			if res := runLatis(t, workDir, cmd, "--help"); !strings.Contains(res.stdout, want) {
 				t.Errorf("%s --help missing %q:\n%s", cmd, want, res.stdout)
 			}
@@ -230,36 +226,31 @@ func TestCLIPlanFileValidation(t *testing.T) {
 		"escape":      {`{"steps":[{"id":"a","files":["nginx/../../etc/passwd"]}]}`, "escapes the repository root"},
 	} {
 		planPath := writeTestFile(t, workDir, name+".json", tc.body)
-		for _, args := range [][]string{
-			{"migrate", repo, "--plan", planPath, "--dry-run"},
-			{"verify-step", repo, "--plan", planPath, "--step", "a", "--no-exec"},
-		} {
-			res := runLatis(t, workDir, args...)
-			assertExitCode(t, res, 2)
-			assertStderrContains(t, res, tc.want)
-		}
+		res := runLatis(t, workDir, "verify-step", repo, "--plan", planPath, "--step", "a", "--no-exec")
+		assertExitCode(t, res, 2)
+		assertStderrContains(t, res, tc.want)
 	}
 
 	planRes := runLatis(t, workDir, "plan", repo)
 	assertExitCode(t, planRes, 0)
 	planPath := writeTestFile(t, workDir, "plan.json", planRes.stdout)
-	fresh := runLatis(t, workDir, "migrate", repo, "--plan", planPath, "--dry-run")
-	assertExitCode(t, fresh, 0)
+	var pl struct {
+		Steps []struct {
+			ID string `json:"id"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(planRes.stdout), &pl); err != nil || len(pl.Steps) == 0 {
+		t.Fatalf("expected non-empty plan JSON, err=%v out=%s", err, planRes.stdout)
+	}
+	fresh := runLatis(t, workDir, "verify-step", repo, "--plan", planPath, "--step", pl.Steps[0].ID, "--base", "main", "--head", "HEAD", "--no-exec")
+	assertExitCode(t, fresh, 1)
 	if strings.Contains(fresh.stderr, "was built at commit") {
 		t.Fatalf("unexpected revision warning for a current plan:\n%s", fresh.stderr)
 	}
 	mustGit("commit", "--allow-empty", "-m", "move head")
-	stale := runLatis(t, workDir, "migrate", repo, "--plan", planPath, "--dry-run")
-	assertExitCode(t, stale, 0)
+	stale := runLatis(t, workDir, "verify-step", repo, "--plan", planPath, "--step", pl.Steps[0].ID, "--base", "main", "--head", "HEAD", "--no-exec")
+	assertExitCode(t, stale, 1)
 	assertStderrContains(t, stale, "was built at commit")
-
-	events := runLatis(t, workDir, "migrate", repo, "--plan", planPath, "--dry-run", "--events", "ndjson")
-	assertExitCode(t, events, 0)
-	for _, line := range strings.Split(strings.TrimSpace(events.stderr), "\n") {
-		if !json.Valid([]byte(line)) {
-			t.Errorf("--events ndjson stderr has a non-JSON line: %s", line)
-		}
-	}
 }
 
 func TestCLIHumanSummaries(t *testing.T) {
@@ -290,32 +281,6 @@ func TestCLIHumanSummaries(t *testing.T) {
 			t.Fatalf("unexpected empty discovery output: %q", res.stdout)
 		}
 	})
-
-	t.Run("rollup_counts_a_repeated_file_once", func(t *testing.T) {
-		repo := filepath.Join(workDir, "rollup-repo")
-		writeTestFile(t, repo, "nginx.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
-		dir := filepath.Join(workDir, "cboms")
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		cbom := filepath.Join(dir, "one.json")
-		assertExitCode(t, runLatis(t, workDir, "scan", repo, "--cbom", cbom), 0)
-
-		once := runLatis(t, workDir, "rollup", cbom)
-		repeated := runLatis(t, workDir, "rollup", cbom, "cboms/../cboms/one.json", "--dir", dir)
-		assertExitCode(t, repeated, 0)
-		if repeated.stdout != once.stdout {
-			t.Fatalf("repeated file changed the rollup:\n%s\nwant:\n%s", repeated.stdout, once.stdout)
-		}
-		if got := strings.Count(repeated.stderr, "already listed"); got != 2 {
-			t.Fatalf("expected 2 duplicate warnings, got %d:\n%s", got, repeated.stderr)
-		}
-		human := runLatis(t, workDir, "rollup", cbom, "--json=false")
-		assertExitCode(t, human, 0)
-		if !strings.HasPrefix(human.stdout, "latis rollup: ") {
-			t.Fatalf("expected human rollup summary:\n%s", human.stdout)
-		}
-	})
 }
 
 func TestREADMEConfigExamplesParse(t *testing.T) {
@@ -334,9 +299,6 @@ func TestREADMEConfigExamplesParse(t *testing.T) {
 		case strings.Contains(body, "latis-required-checks/v1"):
 			_, err = receipt.ParseRequiredManifest([]byte(body))
 			parsed["required-checks"]++
-		case strings.Contains(body, `"repos"`):
-			_, err = fleet.LoadManifest(writeTestFile(t, t.TempDir(), "fleet.json", body))
-			parsed["fleet"]++
 		default:
 			continue
 		}
@@ -344,7 +306,7 @@ func TestREADMEConfigExamplesParse(t *testing.T) {
 			t.Errorf("README example does not parse: %v\n%s", err, body)
 		}
 	}
-	for _, name := range []string{"agent-policy", "required-checks", "fleet"} {
+	for _, name := range []string{"agent-policy", "required-checks"} {
 		if parsed[name] != 1 {
 			t.Errorf("README has %d %s examples, want 1", parsed[name], name)
 		}
@@ -391,13 +353,6 @@ func TestCLIInitForceAndHooksAndMigrateFlags(t *testing.T) {
 	if !strings.Contains(string(gotAfter), "Latis") {
 		t.Fatalf("init --force did not write generated workflow:\n%s", string(gotAfter))
 	}
-
-	badAgent := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope")
-	assertExitCode(t, badAgent, 2)
-	assertStderrContains(t, badAgent, `unknown --agent "nope"`)
-
-	resumeDry := runLatis(t, workDir, "migrate", repo, "--dry-run", "--resume")
-	assertExitCode(t, resumeDry, 0)
 }
 
 func TestCLIHelpDispatchRejectsExtraArgs(t *testing.T) {
@@ -420,7 +375,6 @@ func TestCLIHelpDispatchRejectsExtraArgs(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"help", "fleet", "run"}, "Usage: latis fleet run"},
 		{[]string{"help", "receipt", "verify"}, "Usage: latis receipt verify"},
 		{[]string{"help", "proof", "lrat"}, "Usage: latis proof lrat"},
 		{[]string{"help", "version"}, "Usage: latis version"},
@@ -455,56 +409,7 @@ func TestCLIInitProtectedMCPAndHookMessages(t *testing.T) {
 	}
 }
 
-func countStreamCompleteEvents(t *testing.T, data string) int {
-	t.Helper()
-	count := 0
-	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
-		if line == "" {
-			continue
-		}
-		var ev struct {
-			Payload struct {
-				StreamComplete bool `json:"stream_complete"`
-			} `json:"payload"`
-		}
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("non-JSON NDJSON line %q: %v", line, err)
-		}
-		if ev.Payload.StreamComplete {
-			count++
-		}
-	}
-	return count
-}
-
-func TestCLIMigrateInvalidAgentSingleTerminalNDJSONEvent(t *testing.T) {
-	t.Parallel()
-	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "repo")
-	mustGit := initTestGitRepo(t, repo)
-	writeTestFile(t, repo, "nginx.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
-	mustGit("add", ".")
-	mustGit("commit", "-m", "base")
-
-	stderrRes := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope", "--events", "ndjson")
-	assertExitCode(t, stderrRes, 2)
-	if got := countStreamCompleteEvents(t, stderrRes.stderr); got != 1 {
-		t.Fatalf("stderr NDJSON stream_complete events = %d, want 1:\n%s", got, stderrRes.stderr)
-	}
-
-	evFile := filepath.Join(workDir, "events.ndjson")
-	fileRes := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope", "--events", "ndjson", "--events-file", evFile)
-	assertExitCode(t, fileRes, 2)
-	raw, err := os.ReadFile(evFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := countStreamCompleteEvents(t, string(raw)); got != 1 {
-		t.Fatalf("file NDJSON stream_complete events = %d, want 1:\n%s", got, string(raw))
-	}
-}
-
-func TestCLIPlanReadOnceSupportsStdinPipeAndSingleEvent(t *testing.T) {
+func TestCLIPlanReadOnceSupportsStdinPipe(t *testing.T) {
 	t.Parallel()
 	workDir := t.TempDir()
 	repo := filepath.Join(workDir, "repo")
@@ -512,16 +417,6 @@ func TestCLIPlanReadOnceSupportsStdinPipeAndSingleEvent(t *testing.T) {
 	writeTestFile(t, repo, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n")
 	mustGit("add", ".")
 	mustGit("commit", "-m", "base")
-
-	badAgentMissingPlan := runLatis(t, workDir, "migrate", repo, "--dry-run", "--agent", "nope", "--plan", filepath.Join(workDir, "missing.json"))
-	assertExitCode(t, badAgentMissingPlan, 2)
-	assertStderrContains(t, badAgentMissingPlan, `unknown --agent "nope"`)
-
-	missingRes := runLatis(t, workDir, "migrate", repo, "--dry-run", "--plan", filepath.Join(workDir, "missing.json"), "--events", "ndjson")
-	assertExitCode(t, missingRes, 1)
-	if got := countStreamCompleteEvents(t, missingRes.stderr); got != 1 {
-		t.Fatalf("missing plan NDJSON stream_complete events = %d, want 1:\n%s", got, missingRes.stderr)
-	}
 
 	if _, err := os.Stat("/dev/stdin"); err != nil {
 		t.Skipf("/dev/stdin unavailable: %v", err)
@@ -567,9 +462,6 @@ func TestCLIPlanReadOnceSupportsStdinPipeAndSingleEvent(t *testing.T) {
 		return cliResult{stdout: outBuf.String(), stderr: errBuf.String(), exitCode: code}
 	}
 
-	migPipe := runWithStdin(planRes.stdout, "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
-	assertExitCode(t, migPipe, 0)
-
 	vsPipe := runWithStdin(planRes.stdout, "verify-step", repo, "--plan", "/dev/stdin", "--step", pl.Steps[0].ID, "--base", "main", "--head", "HEAD", "--no-exec")
 	// Unchanged HEAD fails verification (exit 1), never EOF / parse error (exit 2).
 	assertExitCode(t, vsPipe, 1)
@@ -580,13 +472,13 @@ func TestCLIPlanReadOnceSupportsStdinPipeAndSingleEvent(t *testing.T) {
 		t.Fatalf("verify-step --plan /dev/stdin returned unexpected JSON: err=%v out=%s", err, vsPipe.stdout)
 	}
 
-	badJSON := runWithStdin("{bad", "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
-	assertExitCode(t, badJSON, 1)
+	badJSON := runWithStdin("{bad", "verify-step", repo, "--plan", "/dev/stdin", "--step", "a", "--no-exec")
+	assertExitCode(t, badJSON, 2)
 	if strings.Contains(badJSON.stderr, "unexpected end of JSON input") || !strings.Contains(badJSON.stderr, "parse --plan /dev/stdin") {
 		t.Fatalf("expected real JSON parse error on /dev/stdin, got:\n%s", badJSON.stderr)
 	}
 
-	dupPipe := runWithStdin(`{"steps":[{"id":"a","files":["nginx/legacy.conf"]},{"id":"a","files":["nginx/legacy.conf"]}]}`, "migrate", repo, "--dry-run", "--plan", "/dev/stdin")
+	dupPipe := runWithStdin(`{"steps":[{"id":"a","files":["nginx/legacy.conf"]},{"id":"a","files":["nginx/legacy.conf"]}]}`, "verify-step", repo, "--plan", "/dev/stdin", "--step", "a", "--no-exec")
 	assertExitCode(t, dupPipe, 2)
 	assertStderrContains(t, dupPipe, "duplicate step ID")
 }

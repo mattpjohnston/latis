@@ -85,8 +85,8 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 	specPath := filepath.Join(root, "formal", "policy_invariants.smt2")
 
 	obligations := loadFormalInventory(t, inventoryPath)
-	if len(obligations) < 41 {
-		t.Fatalf("expected at least 41 named formal obligations, got %d", len(obligations))
+	if len(obligations) < 40 {
+		t.Fatalf("expected at least 40 named formal obligations, got %d", len(obligations))
 	}
 
 	requiredKinds := map[string]string{
@@ -106,16 +106,6 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 		"proof_3c":                             "property",
 		"ctx_4_skip_witness":                   "context",
 		"proof_4":                              "property",
-		"ctx_5_challenger_witness":             "context",
-		"proof_5":                              "property",
-		"ctx_6_fleet_witnesses":                "context",
-		"proof_6a":                             "property",
-		"proof_6b":                             "property",
-		"proof_6c":                             "property",
-		"proof_6f":                             "property",
-		"proof_6g":                             "property",
-		"proof_6d":                             "property",
-		"proof_6e":                             "property",
 		"ctx_7_pack_hardening_witnesses":       "context",
 		"proof_7a":                             "property",
 		"proof_7b":                             "property",
@@ -152,8 +142,8 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 			}
 		}
 	}
-	if propCount < 28 || exclCount < 2 || ctxCount < 11 {
-		t.Fatalf("expected at least 28 property, 2 exclusion, 11 context obligations; got property=%d exclusion=%d context=%d", propCount, exclCount, ctxCount)
+	if propCount < 20 || exclCount < 2 || ctxCount < 9 {
+		t.Fatalf("expected at least 20 property, 2 exclusion, 9 context obligations; got property=%d exclusion=%d context=%d", propCount, exclCount, ctxCount)
 	}
 	for req, wantKind := range requiredKinds {
 		gotKind, ok := gotKinds[req]

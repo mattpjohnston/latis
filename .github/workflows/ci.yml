@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           race_pkgs=(
-            ./internal/policy ./internal/fleet ./internal/migrate
+            ./internal/policy ./internal/migrate
             ./internal/probe ./internal/mcp ./internal/verify
             ./internal/diffgate ./internal/governance ./internal/gitutil
           )

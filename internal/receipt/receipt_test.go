@@ -2941,6 +2941,9 @@ func TestParseReceiptDistinguishesWrongKindJSONDocuments(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantHint) {
 				t.Fatalf("ParseReceipt(%s) error = %q, want hint %q", tc.name, err.Error(), tc.wantHint)
 			}
+			if strings.Contains(err.Error(), "latis migrate") {
+				t.Fatalf("ParseReceipt(%s) error must not recommend retired 'latis migrate': %q", tc.name, err.Error())
+			}
 		})
 	}
 }

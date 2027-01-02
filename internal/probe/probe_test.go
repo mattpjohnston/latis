@@ -28,8 +28,6 @@ import (
 	"github.com/mattpjohnston/latis/internal/output"
 	"github.com/mattpjohnston/latis/internal/policy"
 	"github.com/mattpjohnston/latis/internal/probe"
-	"github.com/mattpjohnston/latis/internal/rollup"
-	"github.com/mattpjohnston/latis/internal/scanner"
 )
 
 func TestParseTargetAndLoadTargetsFile(t *testing.T) {
@@ -154,37 +152,6 @@ func TestLiveEstateProbeTLSAndSSHIntoUnifiedRollup(t *testing.T) {
 	}
 	if !strings.Contains(string(sarifBytes), "LATIS-SSH-001") || !strings.Contains(string(sarifBytes), "LATIS-TLS-002") {
 		t.Fatalf("expected live SARIF output to include TLS and SSH rules")
-	}
-
-	repoDir := filepath.Join(tmpDir, "source-repo")
-	if mkdirErr := os.MkdirAll(filepath.Join(repoDir, "nginx"), 0o750); mkdirErr != nil {
-		t.Fatal(mkdirErr)
-	}
-	if writeErr := os.WriteFile(filepath.Join(repoDir, "nginx", "nginx.conf"), []byte("ssl_protocols TLSv1.3;\nssl_ecdh_curve X25519MLKEM768;\n"), 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-	repoScan, err := scanner.ScanRepo(ctx, repoDir, pol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repoCBOMBytes, err := output.RenderCBOM(repoScan, "0.1.0-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	repoCBOMPath := filepath.Join(tmpDir, "source-repo.cdx.json")
-	if writeErr := os.WriteFile(repoCBOMPath, repoCBOMBytes, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	estate, err := rollup.AggregateFiles([]string{repoCBOMPath, liveCBOMPath})
-	if err != nil {
-		t.Fatalf("rollup.AggregateFiles(repo + live): %v", err)
-	}
-	if estate.TotalRepos != 2 {
-		t.Fatalf("expected 2 estate entries (source repo + live estate), got %d", estate.TotalRepos)
-	}
-	if estate.PQCReady == 0 || estate.QuantumVulnerable == 0 {
-		t.Fatalf("expected unified rollup to record both PQC-ready and quantum-vulnerable assets, got %+v", estate)
 	}
 }
 

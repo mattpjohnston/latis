@@ -41,10 +41,6 @@ type VerifyStepOptions struct {
 	Rules                   []model.RuleID
 	NoExec                  bool
 	ApproveModelChanges     bool
-	Challenger              string
-	ChallengerCmd           string
-	ChallengerModel         string
-	AgentTimeout            time.Duration
 	RequiredManifestPath    string
 	ReceiptPath             string
 	LatisVersion            string
@@ -77,9 +73,7 @@ type VerifyStepOptions struct {
 	PolicyDiffObligationID  string
 
 	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
-	ChallengerRunner AgentRunner
-	LookPath         func(file string) (string, error)
-	Getenv           func(key string) string
+	LookPath func(file string) (string, error)
 }
 
 // VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
@@ -109,30 +103,18 @@ type VerifyStepReport struct {
 	ProofConfig      *receipt.ProofConfig       `json:"proof_config,omitempty"`
 	ModelChanges     json.RawMessage            `json:"model_changes,omitempty"`
 	Checks           []CheckResult              `json:"checks"`
-	Challenger       *ChallengerResult          `json:"challenger,omitempty"`
 	AgentActions     *receipt.AgentActionsEntry `json:"agent_actions,omitempty"`
 	RetryCommand     string                     `json:"retry_command,omitempty"`
 	inMemoryPlan     bool
 	ElapsedMS        float64 `json:"elapsed_ms"`
 }
 
-// RunVerifyStep verifies base..head inside repoRoot using the exact immutable-object
-// checks enforced by latis migrate without requiring migration orchestration.
+// RunVerifyStep verifies base..head inside repoRoot using immutable-object checks.
 // When NoExec is true, working-directory build/test/custom/probe commands are skipped
 // and emitted as unknown checks with reason_code exec_disabled.
 func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepReport, error) {
 	start := time.Now()
 
-	hasChallenger := opts.ChallengerRunner != nil || strings.TrimSpace(opts.Challenger) != "" || strings.TrimSpace(opts.ChallengerCmd) != ""
-	if opts.NoExec && hasChallenger {
-		return nil, errors.New("--no-exec cannot be combined with --challenger")
-	}
-	if strings.TrimSpace(opts.Challenger) != "" && strings.TrimSpace(opts.ChallengerCmd) != "" {
-		return nil, errors.New("--challenger and --challenger-cmd are mutually exclusive")
-	}
-	if strings.TrimSpace(opts.ChallengerModel) != "" && !hasChallenger {
-		return nil, errors.New("--challenger-model requires --challenger or --challenger-cmd")
-	}
 	if opts.ReceiptPath != "" && strings.TrimSpace(opts.ReceiptPath) == "" {
 		return nil, errors.New("invalid --receipt path: must not be whitespace-only")
 	}
@@ -195,17 +177,11 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	var loadedPlan *plan.Plan
 	var deferredLiveStepLookup bool
 	if opts.LoadedPlan != nil || opts.PlanPath != "" {
-		migOpts := Options{
-			RepoRoot:   opts.RepoRoot,
-			Policy:     opts.Policy,
-			BaseBranch: baseRef,
-			PlanPath:   opts.PlanPath,
-			LoadedPlan: opts.LoadedPlan,
+		planBase := baseRef
+		if planBase == "" {
+			planBase = "main"
 		}
-		if migOpts.BaseBranch == "" {
-			migOpts.BaseBranch = "main"
-		}
-		remPlan, _, planErr := loadOrBuildPlan(ctx, migOpts)
+		remPlan, planErr := loadOrBuildPlan(ctx, opts.RepoRoot, opts.Policy, planBase, opts.PlanPath, opts.LoadedPlan)
 		if planErr != nil {
 			return nil, planErr
 		}
@@ -277,11 +253,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		if wtErr := gitAddDetachedWorktreeWithRetry(ctx, opts.RepoRoot, baseDir, baseSHA); wtErr != nil {
 			return nil, fmt.Errorf("checkout detached base worktree at %s: %w", gitutil.ShortSHA(baseSHA), wtErr)
 		}
-		remPlan, _, planErr := loadOrBuildPlan(ctx, Options{
-			RepoRoot:   baseDir,
-			Policy:     opts.Policy,
-			BaseBranch: baseRef,
-		})
+		remPlan, planErr := loadOrBuildPlan(ctx, baseDir, opts.Policy, baseRef, "", nil)
 		if planErr != nil {
 			return nil, planErr
 		}
@@ -362,25 +334,6 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		}
 	}
 
-	var challengerRunner AgentRunner
-	if hasChallenger {
-		migOpts := Options{
-			RepoRoot:         opts.RepoRoot,
-			Policy:           opts.Policy,
-			Challenger:       opts.Challenger,
-			ChallengerCmd:    opts.ChallengerCmd,
-			ChallengerModel:  opts.ChallengerModel,
-			AgentTimeout:     opts.AgentTimeout,
-			ChallengerRunner: opts.ChallengerRunner,
-			LookPath:         opts.LookPath,
-			Getenv:           opts.Getenv,
-		}
-		challengerRunner, err = ResolveChallengerRunner(migOpts)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	// Verify inside a detached temporary worktree whenever headCommitSHA differs
 	// from the repository's current working tree so immutable commit checks never
 	// fail spuriously or mutate the caller's checkout.
@@ -408,7 +361,7 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		evalNow = evalNow.UTC()
 	}
 
-	checks, changed, allPassed := verifyStepAtCommitWithOptions(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{
+	checks, changed := verifyStepAtCommitWithOptions(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{
 		noExec:              opts.NoExec,
 		approveModelChanges: opts.ApproveModelChanges,
 		evalNow:             evalNow,
@@ -422,20 +375,6 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 	if proofCfg != nil && proofCfg.TofuPlanPath != "" && !proofCfg.TofuExternal {
 		proofCfg.TofuBinaryExec = extractTofuBinaryExec(checks)
-	}
-
-	var chalRes *ChallengerResult
-	if !opts.NoExec && allPassed && challengerRunner != nil {
-		migOpts := Options{
-			RepoRoot:        opts.RepoRoot,
-			Policy:          opts.Policy,
-			ChallengerModel: opts.ChallengerModel,
-			AgentTimeout:    opts.AgentTimeout,
-		}
-		basePol := loadBaseAgentPolicyAtCommit(ctx, opts.RepoRoot, baseSHA)
-		cr, chalCheck := runChallengerAtCommit(ctx, migOpts, challengerRunner, step, 1, baseSHA, headCommitSHA, checks, basePol)
-		chalRes = &cr
-		checks = append(checks, chalCheck)
 	}
 
 	mode := "exec_enabled"
@@ -475,7 +414,6 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 		ProofConfig:      cloneProofConfig(proofCfg),
 		ModelChanges:     modelChanges,
 		Checks:           checks,
-		Challenger:       chalRes,
 		ElapsedMS:        elapsedMS(start),
 	}
 
@@ -831,34 +769,6 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		}
 		if len(resolved) > maxResolved {
 			fmt.Fprintf(&b, "- ... and %d more resolved finding(s)\n", len(resolved)-maxResolved)
-		}
-	}
-
-	if r.Challenger != nil {
-		b.WriteString("\n## Challenger review\n\n")
-		if r.Challenger.Runner != "" {
-			fmt.Fprintf(&b, "- Runner: %s\n", safeVerifySpan(r.Challenger.Runner))
-		}
-		if r.Challenger.Model != "" {
-			fmt.Fprintf(&b, "- Model: %s\n", safeVerifySpan(r.Challenger.Model))
-		}
-		fmt.Fprintf(&b, "- Verdict: %s\n", safeVerifySpan(string(r.Challenger.Verdict)))
-		if r.Challenger.Summary != "" {
-			fmt.Fprintf(&b, "- Summary: %s\n", safeVerifyCompact(r.Challenger.Summary, 240))
-		}
-		if r.Challenger.Error != "" {
-			fmt.Fprintf(&b, "- Error: %s\n", safeVerifyCompact(r.Challenger.Error, 240))
-		}
-		for _, issue := range r.Challenger.Issues {
-			loc := formatFindingLocation(issue.File, issue.Line)
-			if loc != "" {
-				fmt.Fprintf(&b, "- %s: %s\n", safeVerifySpan(loc), safeVerifyCompact(issue.Issue, 200))
-			} else {
-				fmt.Fprintf(&b, "- %s\n", safeVerifyCompact(issue.Issue, 200))
-			}
-			if issue.Evidence != "" {
-				fmt.Fprintf(&b, "  - Evidence: %s\n", safeVerifyCompact(issue.Evidence, 200))
-			}
 		}
 	}
 
@@ -1556,4 +1466,18 @@ func extractTofuBinaryExec(checks []CheckResult) bool {
 		}
 	}
 	return false
+}
+
+func elapsedMS(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000.0
+}
+
+func shellQuoteWorktreeArg(p string) string {
+	if p == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(p, " \t\n\r'\"\\$`!&;|<>()*?[]{}~#") {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
