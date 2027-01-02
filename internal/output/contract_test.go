@@ -2,8 +2,6 @@ package output_test
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -12,7 +10,6 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/output"
 	"github.com/mattpjohnston/latis/internal/policy"
-	"github.com/mattpjohnston/latis/internal/rollup"
 )
 
 type contractCBOMDoc struct {
@@ -317,51 +314,6 @@ func TestCycloneDX17ContractAndRollupRoundTrip(t *testing.T) {
 	}
 	if certCount == 0 {
 		t.Fatalf("expected at least one certificate component in contract test")
-	}
-
-	// Lossless round-trip through rollup.AggregateFiles.
-	cbomPath := filepath.Join(t.TempDir(), "payments-core.cbom.json")
-	if writeErr := os.WriteFile(cbomPath, raw, 0o600); writeErr != nil {
-		t.Fatalf("write temp CBOM: %v", writeErr)
-	}
-	sum, err := rollup.AggregateFiles([]string{cbomPath})
-	if err != nil {
-		t.Fatalf("rollup.AggregateFiles: %v", err)
-	}
-
-	if sum.TotalRepos != 1 {
-		t.Fatalf("rollup TotalRepos = %d, want 1", sum.TotalRepos)
-	}
-	if sum.TotalAssets != len(scan.Assets) {
-		t.Fatalf("rollup TotalAssets = %d, want %d", sum.TotalAssets, len(scan.Assets))
-	}
-	if sum.PQCReady != 2 || sum.Stopgap != 3 || sum.QuantumSafe != 1 || sum.QuantumVulnerable != 1 {
-		t.Fatalf("rollup posture counts mismatch: got pqc=%d stopgap=%d safe=%d vuln=%d, want 2/3/1/1",
-			sum.PQCReady, sum.Stopgap, sum.QuantumSafe, sum.QuantumVulnerable)
-	}
-	if len(sum.Repos) != 1 || sum.Repos[0].Repo != scan.Repo || sum.Repos[0].CommitSHA != scan.CommitSHA {
-		t.Fatalf("rollup repo metadata mismatch: %+v", sum.Repos)
-	}
-	if len(sum.Assets) != len(scan.Assets) {
-		t.Fatalf("rollup flat asset rows = %d, want %d", len(sum.Assets), len(scan.Assets))
-	}
-	byRef := make(map[string]rollup.EstateAsset, len(sum.Assets))
-	for _, a := range sum.Assets {
-		byRef[a.BomRef] = a
-	}
-	for _, want := range scan.Assets {
-		got, ok := byRef[want.BomRef]
-		if !ok {
-			t.Errorf("rollup missing asset %q", want.BomRef)
-			continue
-		}
-		if got.Name != want.Name || got.AssetType != want.AssetType || got.Posture != string(want.Posture) || got.File != want.File || got.Line != want.Line || got.Policy != scan.Policy {
-			t.Errorf("rollup asset %q mismatch:\n got: %+v\nwant: %+v", want.BomRef, got, want)
-		}
-		if want.AssetType == "algorithm" && (got.Primitive != want.Primitive || got.NISTQuantumLevel != want.NISTQuantumLevel) {
-			t.Errorf("rollup algorithm fields mismatch for %q: got primitive=%q level=%d, want %q/%d",
-				want.BomRef, got.Primitive, got.NISTQuantumLevel, want.Primitive, want.NISTQuantumLevel)
-		}
 	}
 }
 
@@ -712,19 +664,6 @@ func TestCBOMIsTestPropertyAndSARIFRevisionMetadata(t *testing.T) {
 				t.Errorf("test asset %q expected latis:is_test=true, got present=%v val=%q", c.BOMRef, hasIsTest, isTestVal)
 			}
 		}
-	}
-
-	// Verify rollup reads latis:is_test=true cleanly.
-	cbomFile := filepath.Join(t.TempDir(), "test-assets.cbom.json")
-	if writeErr := os.WriteFile(cbomFile, rawCBOM, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-	rolled, err := rollup.AggregateFiles([]string{cbomFile})
-	if err != nil {
-		t.Fatalf("rollup.AggregateFiles: %v", err)
-	}
-	if rolled.TotalAssets != 1 || rolled.TestAssets != 1 {
-		t.Fatalf("expected rollup to count 1 prod asset and 1 test asset, got %+v", rolled)
 	}
 
 	// SARIF omits properties when CommitSHA is empty, and includes commit_sha when present.

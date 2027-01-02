@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -552,127 +551,13 @@ func TestCLIHardeningPlanAndMigrate(t *testing.T) {
 		}
 	})
 
-	t.Run("migrate_hardening_dry_run_exits_0_and_keeps_repo_clean", func(t *testing.T) {
-		res := runLatis(t, workDir, "migrate", repo, "--pack", "hardening", "--base", "main", "--dry-run")
-		assertExitCode(t, res, 0)
-
-		var rep struct {
-			DryRun bool   `json:"dry_run"`
-			Runner string `json:"runner"`
-			Steps  []struct {
-				ID            string `json:"id"`
-				Status        string `json:"status"`
-				PromptPreview string `json:"prompt_preview"`
-			} `json:"steps"`
-		}
-		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
-			t.Fatalf("parse migrate dry-run JSON: %v\n%s", err, res.stdout)
-		}
-		if !rep.DryRun || rep.Runner != "dry-run" {
-			t.Fatalf("expected dry-run report, got %+v", rep)
-		}
-		stepIDs := map[string]bool{}
-		for _, s := range rep.Steps {
-			stepIDs[s.ID] = true
-			if s.Status != "dry_run" || s.PromptPreview == "" {
-				t.Fatalf("expected dry_run step with prompt preview, got %+v", s)
-			}
-		}
-		if !stepIDs["w1-harden-access"] || !stepIDs["w2-harden-edge"] {
-			t.Fatalf("expected w1-harden-access and w2-harden-edge dry-run steps, got %+v", rep.Steps)
-		}
-
-		gitStatusCmd := exec.CommandContext(t.Context(), "git", "-C", repo, "status", "--porcelain")
-		statusOut, err := gitStatusCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git status failed: %v\n%s", err, statusOut)
-		}
-		if strings.TrimSpace(string(statusOut)) != "" {
-			t.Fatalf("expected clean git working tree after --dry-run, got:\n%s", statusOut)
-		}
-	})
-
-	t.Run("invalid_pack_exit_2_on_plan_and_migrate", func(t *testing.T) {
+	t.Run("invalid_pack_exit_2_on_plan", func(t *testing.T) {
 		scanOut := runLatis(t, workDir, "scan", repo, "--pack", "hardening")
 		assertExitCode(t, scanOut, 0)
 		scanPath := writeTestFile(t, workDir, "scan.json", scanOut.stdout)
 
 		assertExitCode(t, runLatis(t, workDir, "plan", repo, "--pack", "bogus", "--base", "main"), 2)
 		assertExitCode(t, runLatis(t, workDir, "plan", "--input", scanPath, "--pack", "bogus"), 2)
-		assertExitCode(t, runLatis(t, workDir, "migrate", repo, "--pack", "bogus", "--base", "main", "--dry-run"), 2)
-	})
-}
-
-func TestCLIHardeningFleet(t *testing.T) {
-	t.Parallel()
-	workDir := t.TempDir()
-	repo := filepath.Join(workDir, "fleet-hardening-repo")
-	mustGit := initTestGitRepo(t, repo)
-
-	writeTestFile(t, repo, "nginx/site.conf", strings.Join([]string{
-		"http {",
-		"  server {",
-		"    listen 443 ssl;",
-		"    ssl_protocols TLSv1.3;",
-		"    ssl_ecdh_curve X25519MLKEM768;",
-		"    location / {",
-		"      proxy_pass http://backend;",
-		"    }",
-		"  }",
-		"}",
-		"",
-	}, "\n"))
-	writeTestFile(t, repo, "infra/sg.tf", strings.Join([]string{
-		`resource "aws_security_group" "db" {`,
-		`  name = "db-sg"`,
-		`  ingress {`,
-		`    from_port   = 5432`,
-		`    to_port     = 5432`,
-		`    protocol    = "tcp"`,
-		`    cidr_blocks = ["0.0.0.0/0"]`,
-		`  }`,
-		`}`,
-		"",
-	}, "\n"))
-	mustGit("add", ".")
-	mustGit("commit", "-m", "initial")
-
-	t.Run("fleet_run_hardening_pack_exit_0", func(t *testing.T) {
-		stateDir := filepath.Join(workDir, "fleet-state")
-		res := runLatis(t, workDir, "fleet", "run", "--repos", repo, "--pack", "hardening", "--state-dir", stateDir)
-		assertExitCode(t, res, 0)
-
-		var rep struct {
-			Pack  string `json:"pack"`
-			Repos []struct {
-				RepoID string `json:"repo_id"`
-				Pack   string `json:"pack"`
-				Scan   *struct {
-					ActiveFindings int    `json:"active_findings"`
-					SARIFPath      string `json:"sarif_path"`
-				} `json:"scan"`
-			} `json:"repos"`
-		}
-		if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
-			t.Fatalf("parse fleet JSON: %v\n%s", err, res.stdout)
-		}
-		if rep.Pack != "hardening" || len(rep.Repos) != 1 || rep.Repos[0].Pack != "hardening" {
-			t.Fatalf("expected fleet and repo Pack=hardening, got %+v", rep)
-		}
-		if rep.Repos[0].Scan == nil || rep.Repos[0].Scan.ActiveFindings < 2 {
-			t.Fatalf("expected >=2 hardening findings in fleet scan, got %+v", rep.Repos[0].Scan)
-		}
-
-		counts := readCLISARIFRuleCounts(t, filepath.Join(stateDir, rep.Repos[0].Scan.SARIFPath))
-		if counts["LATIS-HARD-001"] == 0 || counts["LATIS-HARD-002"] == 0 {
-			t.Fatalf("expected LATIS-HARD-001 and LATIS-HARD-002 in fleet SARIF, got %v", counts)
-		}
-	})
-
-	t.Run("invalid_pack_exit_2", func(t *testing.T) {
-		stateDir := filepath.Join(workDir, "fleet-state-bad")
-		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", repo, "--pack", "bogus", "--state-dir", stateDir), 2)
-		assertExitCode(t, runLatis(t, workDir, "fleet", "run", "--repos", repo, "--probe-vantage", "mars", "--state-dir", stateDir), 2)
 	})
 }
 

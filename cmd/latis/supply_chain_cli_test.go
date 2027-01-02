@@ -152,14 +152,6 @@ func TestSupplyChainCLIPlanDryRunAndVerifyStep(t *testing.T) {
 	if err := os.WriteFile(planPath, []byte(res.stdout), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res = runLatis(t, repo, "migrate", ".", "--plan", planPath, "--dry-run")
-	assertExitCode(t, res, 0)
-	if strings.Contains(res.stdout, syntheticToken) {
-		t.Fatal("migration disclosed synthetic registry credential")
-	}
-	if !strings.Contains(res.stdout, "skills/supply-chain-remediate/SKILL.md") {
-		t.Fatalf("expected supply-chain skill in migration dry run, got %q", res.stdout)
-	}
 
 	git("checkout", "-b", "verify-registry-tls")
 	writeTestFile(t, repo, ".npmrc", "strict-ssl=true\n//registry.example.invalid/:_authToken=${NPM_TOKEN}\n")

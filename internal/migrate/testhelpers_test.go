@@ -3,7 +3,6 @@ package migrate_test
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
@@ -13,37 +12,18 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"unicode/utf16"
 
-	"github.com/mattpjohnston/latis/internal/migrate"
+	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
-	"github.com/mattpjohnston/latis/internal/testutil"
 )
-
-type funcRunner struct {
-	name string
-	fn   func(ctx context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error)
-}
-
-func (f funcRunner) Name() string { return f.name }
-func (f funcRunner) Run(ctx context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-	return f.fn(ctx, req)
-}
 
 var (
 	testFixtureRoot string
-	ghHooksDir      string
-	ghHookCounter   atomic.Uint64
 
 	baseGitOnce sync.Once
 	baseGitDir  string
 	baseGitErr  error
-
-	bareGitOnce sync.Once
-	bareGitDir  string
-	bareGitErr  error
 
 	committedCacheMu sync.Mutex
 	committedCache   = map[string]*committedFixture{}
@@ -62,54 +42,6 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	testFixtureRoot = root
-
-	// Install a process-wide gh dispatcher shim once before any tests run so per-test
-	// installFakeGH hooks never mutate process-global PATH and stay t.Parallel()-safe.
-	// Dispatch is restricted strictly to registered test-owned roots and fails closed
-	// (never falling back to a developer's real gh CLI).
-	shimDir := filepath.Join(root, "gh-shim")
-	hooksDir := filepath.Join(root, "gh-hooks")
-	if err := os.MkdirAll(shimDir, 0o750); err != nil {
-		_ = os.RemoveAll(root)
-		fmt.Fprintf(os.Stderr, "mkdir gh shim: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.MkdirAll(hooksDir, 0o750); err != nil {
-		_ = os.RemoveAll(root)
-		fmt.Fprintf(os.Stderr, "mkdir gh hooks: %v\n", err)
-		os.Exit(1)
-	}
-	ghHooksDir = hooksDir
-	origPath := os.Getenv("PATH")
-	escapedHooksDir := strings.ReplaceAll(hooksDir, "'", "'\\''")
-	shimScript := fmt.Sprintf(`#!/bin/sh
-cur=$(pwd -P)
-for rf in '%s'/*.root; do
-  [ -f "$rf" ] || continue
-  root=$(cat "$rf" 2>/dev/null || true)
-  [ -n "$root" ] || continue
-  case "$cur" in
-    "$root"|"$root"/*)
-      hook="${rf%%.root}.sh"
-      if [ -x "$hook" ]; then
-        exec "$hook" "$@"
-      fi
-      ;;
-  esac
-done
-echo "latis test gh shim: no registered fake gh hook for $cur" >&2
-exit 127
-`, escapedHooksDir)
-	if err := testutil.WriteExecutableFile(filepath.Join(shimDir, "gh"), []byte(shimScript), 0o700); err != nil {
-		_ = os.RemoveAll(root)
-		fmt.Fprintf(os.Stderr, "write gh shim: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath); err != nil {
-		_ = os.RemoveAll(root)
-		fmt.Fprintf(os.Stderr, "set PATH for gh shim: %v\n", err)
-		os.Exit(1)
-	}
 
 	code := m.Run()
 	_ = os.RemoveAll(root)
@@ -148,22 +80,6 @@ func ensureBaseGitSkeleton() (string, error) {
 		baseGitDir = dir
 	})
 	return baseGitDir, baseGitErr
-}
-
-func ensureBareGitSkeleton() (string, error) {
-	bareGitOnce.Do(func() {
-		dir := filepath.Join(testFixtureRoot, "bare-skeleton")
-		if err := os.MkdirAll(dir, 0o750); err != nil {
-			bareGitErr = err
-			return
-		}
-		if err := runGitNoT(dir, "init", "--bare"); err != nil {
-			bareGitErr = err
-			return
-		}
-		bareGitDir = dir
-	})
-	return bareGitDir, bareGitErr
 }
 
 func copyDirTree(src, dst string) error {
@@ -275,56 +191,6 @@ func initGitRepo(t *testing.T, files map[string]string) string {
 	return repo
 }
 
-func initBareOrigin(t *testing.T, bareOrigin, repo string) {
-	t.Helper()
-	skel, err := ensureBareGitSkeleton()
-	if err != nil {
-		t.Fatalf("build cached bare origin skeleton: %v", err)
-	}
-	if err := copyDirTree(skel, bareOrigin); err != nil {
-		t.Fatalf("copy bare origin skeleton: %v", err)
-	}
-	mustGit(t, repo, "remote", "add", "origin", bareOrigin)
-	mustGit(t, repo, "push", "-q", "-u", "origin", "main")
-}
-
-func installFakeGH(t *testing.T, repo string) string {
-	t.Helper()
-	ghLog := filepath.Join(t.TempDir(), "gh.log")
-	escapedLog := strings.ReplaceAll(ghLog, "'", "'\\''")
-	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> '%s'\necho 'https://github.com/example/repo/pull/101'\n", escapedLog)
-	installFakeGHScript(t, repo, script)
-	return ghLog
-}
-
-func installFakeGHScript(t *testing.T, repo, script string) {
-	t.Helper()
-	realRoot, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		realRoot, err = filepath.Abs(repo)
-		if err != nil {
-			t.Fatalf("resolve repo root for fake gh: %v", err)
-		}
-	}
-	id := ghHookCounter.Add(1)
-	hookScript := filepath.Join(ghHooksDir, fmt.Sprintf("%d.sh", id))
-	rootTmp := filepath.Join(ghHooksDir, fmt.Sprintf("%d.root.tmp", id))
-	rootFile := filepath.Join(ghHooksDir, fmt.Sprintf("%d.root", id))
-	if err := testutil.WriteExecutableFile(hookScript, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake gh hook: %v", err)
-	}
-	if err := os.WriteFile(rootTmp, []byte(realRoot), 0o600); err != nil {
-		t.Fatalf("write fake gh root tmp: %v", err)
-	}
-	if err := os.Rename(rootTmp, rootFile); err != nil {
-		t.Fatalf("register fake gh root: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Remove(rootFile)
-		_ = os.Remove(hookScript)
-	})
-}
-
 func writeRepoFile(t *testing.T, repo, rel, content string) {
 	t.Helper()
 	full := filepath.Join(repo, filepath.FromSlash(rel))
@@ -347,6 +213,51 @@ func mustGit(t *testing.T, repo string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+const (
+	vulnHardeningSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+`
+	fixedHardeningSG = `resource "aws_security_group" "db" {
+  name = "db-sg"
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = ["10.0.0.0/8"]
+  }
+}
+`
+	vulnHardeningNginx = `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	fixedHardeningNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+)
+
 func defaultPolicy(t *testing.T) policy.Policy {
 	t.Helper()
 	pol, err := policy.Default("")
@@ -356,12 +267,9 @@ func defaultPolicy(t *testing.T) policy.Policy {
 	return pol
 }
 
-func encodeUTF16LEWithBOM(s string) []byte {
-	units := utf16.Encode([]rune(s))
-	out := make([]byte, 2+len(units)*2)
-	out[0], out[1] = 0xFF, 0xFE
-	for i, u := range units {
-		binary.LittleEndian.PutUint16(out[2+i*2:4+i*2], u)
-	}
-	return out
+func hardeningPolicy(t *testing.T, pack model.PackID) policy.Policy {
+	t.Helper()
+	pol := defaultPolicy(t)
+	pol.Pack = pack
+	return pol
 }

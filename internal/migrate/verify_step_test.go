@@ -1,8 +1,6 @@
 package migrate_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -51,20 +49,6 @@ func commitFile(t *testing.T, dir, branch, rel, body, msg string) {
 	}
 	run("add", rel)
 	run("commit", "-m", msg)
-}
-
-type stubRunner struct {
-	name   string
-	output string
-	runFn  func(req migrate.AgentRequest) (migrate.AgentResponse, error)
-}
-
-func (s stubRunner) Name() string { return s.name }
-func (s stubRunner) Run(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-	if s.runFn != nil {
-		return s.runFn(req)
-	}
-	return migrate.AgentResponse{Output: s.output}, nil
 }
 
 func TestRunVerifyStepOutcomesAndPassiveMode(t *testing.T) {
@@ -180,35 +164,6 @@ func TestRunVerifyStepOutcomesAndPassiveMode(t *testing.T) {
 		t.Fatalf("expected passed verdict, got %q (checks=%+v)", cleanRep.Verdict, cleanRep.Checks)
 	}
 
-	// Challenger rejection sets FailureChallengerReject.
-	rejRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot: dir,
-		Policy:   pol,
-		BaseRef:  "main",
-		HeadRef:  "fix-branch",
-		Targets:  []string{"nginx.conf"},
-		Rules:    []model.RuleID{policy.RuleHardeningWAF},
-		ChallengerRunner: stubRunner{
-			name:   "stub-chal",
-			output: `{"verdict":"rejected","summary":"missing burst cap","issues":[{"file":"nginx.conf","line":1,"issue":"weak limit","evidence":"rate too high"}]}`,
-		},
-	})
-	if err != nil {
-		t.Fatalf("RunVerifyStep challenger: %v", err)
-	}
-	if rejRep.Verdict != model.VerifyVerdictFailed {
-		t.Fatalf("expected failed verdict on challenger reject, got %q", rejRep.Verdict)
-	}
-	sawChalReject := false
-	for _, chk := range rejRep.Checks {
-		if chk.FailureCode == model.FailureChallengerReject && chk.EvidenceMethod == model.MethodAdversarialChallenger {
-			sawChalReject = true
-		}
-	}
-	if !sawChalReject {
-		t.Fatalf("expected challenger_rejected failure code, got %+v", rejRep.Checks)
-	}
-
 	// No changes returns FailureNoChanges.
 	noChgRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
 		RepoRoot: dir,
@@ -302,90 +257,6 @@ func TestRunVerifyStepOutcomesAndPassiveMode(t *testing.T) {
 		NoExec:   true,
 	}); err == nil {
 		t.Fatal("expected error for leading-dash HeadRef")
-	}
-
-	// --no-exec combined with challenger is rejected up front.
-	if _, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot:         dir,
-		Policy:           pol,
-		NoExec:           true,
-		ChallengerRunner: stubRunner{name: "stub"},
-	}); err == nil {
-		t.Fatal("expected error when combining NoExec with challenger")
-	}
-}
-
-func TestMigrateNDJSONEventsAndPackAwareControlCases(t *testing.T) {
-	t.Parallel()
-	dir := initTestGitRepo(t, map[string]string{
-		"nginx.conf": "http { server { listen 80; location / { proxy_pass http://127.0.0.1:8080; } } }\n",
-	})
-	pol, err := policy.Default("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pol.Pack = model.PackHardening
-
-	var evBuf bytes.Buffer
-	rep, err := migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:    dir,
-		Policy:      pol,
-		BaseBranch:  "main",
-		DryRun:      true,
-		EventWriter: &evBuf,
-		RunID:       "test-run-1",
-	})
-	if err != nil {
-		t.Fatalf("migrate.Run dry-run: %v", err)
-	}
-	if rep.Summary.Total == 0 {
-		t.Fatalf("expected hardening step in dry-run plan")
-	}
-
-	lines := strings.Split(strings.TrimSpace(evBuf.String()), "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected at least run_started and run_completed events, got %q", evBuf.String())
-	}
-	prevSeq := 0
-	seen := map[migrate.EventType]bool{}
-	for _, line := range lines {
-		var ev migrate.Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("invalid NDJSON line %q: %v", line, err)
-		}
-		if ev.Schema != migrate.EventSchemaVersion || ev.RunID != "test-run-1" || ev.Seq <= prevSeq {
-			t.Fatalf("bad event envelope: %+v (prevSeq=%d)", ev, prevSeq)
-		}
-		prevSeq = ev.Seq
-		seen[ev.Event] = true
-	}
-	if !seen[migrate.EventRunStarted] || !seen[migrate.EventRunCompleted] {
-		t.Fatalf("missing lifecycle events: %+v", seen)
-	}
-
-	scan := &model.ScanResult{
-		Assets: []model.Asset{
-			{File: "tls/good.go", Name: "X25519MLKEM768", Posture: model.PosturePQCReady},
-		},
-		HardeningControls: map[string][]string{
-			"edge/good.conf": {"nginx-limit-req"},
-		},
-	}
-	step := plan.Step{ID: "s1", Wave: 1, Scope: plan.ScopeRepoHardening, Files: []string{"edge/bad.conf"}}
-
-	hardBrief := migrate.BuildStepBrief(migrate.BriefInput{Step: step, Scan: scan, Pack: model.PackHardening})
-	if !strings.Contains(hardBrief, "Passing hardening control-case files") || !strings.Contains(hardBrief, "edge/good.conf") || strings.Contains(hardBrief, "tls/good.go") {
-		t.Fatalf("unexpected hardening brief control cases:\n%s", hardBrief)
-	}
-
-	allBrief := migrate.BuildStepBrief(migrate.BriefInput{Step: step, Scan: scan, Pack: model.PackAll})
-	if !strings.Contains(allBrief, "Passing control-case files") || !strings.Contains(allBrief, "edge/good.conf") || !strings.Contains(allBrief, "tls/good.go") {
-		t.Fatalf("unexpected all-pack brief control cases:\n%s", allBrief)
-	}
-
-	pqcBrief := migrate.BuildStepBrief(migrate.BriefInput{Step: step, Scan: scan, Pack: model.PackPQC})
-	if !strings.Contains(pqcBrief, "Passing PQC-ready control-case files") || !strings.Contains(pqcBrief, "tls/good.go") || strings.Contains(pqcBrief, "edge/good.conf") {
-		t.Fatalf("unexpected pqc brief control cases:\n%s", pqcBrief)
 	}
 }
 
@@ -2540,4 +2411,129 @@ func TestVerifyStepApprovedVsEffectiveTargets(t *testing.T) {
 	if !strings.Contains(overrideMD, wantScopeLine) {
 		t.Fatalf("overridden verify-step markdown missing %q:\n%s", wantScopeLine, overrideMD)
 	}
+}
+
+func TestBaseCompatFingerprintsSkipsIgnoredPathsAndSymlinks(t *testing.T) {
+	t.Parallel()
+	const pqcVulnHardeningNginx = `http {
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const pqcFixedHardeningNginx = `http {
+  limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768;
+    location / {
+      limit_req zone=api burst=20 nodelay;
+      proxy_pass http://backend;
+    }
+  }
+}
+`
+	const goodDockerfile = "FROM alpine:3.21\nRUN apk add openssl=3.5.0-r0\n"
+	const legacyDockerfile = "FROM alpine:3.19\nRUN apk add openssl=3.0.13-r0\n"
+
+	stepPlan := plan.Plan{
+		BaseBranch: "main",
+		Pack:       model.PackHardening,
+		Steps: []plan.Step{{
+			ID:         "w2-harden-edge",
+			Wave:       2,
+			Scope:      plan.ScopeRepoHardening,
+			Title:      "Enforce edge WAF and rate-limiting controls",
+			Branch:     "harden/w2-edge-waf-ratelimit",
+			BaseBranch: "main",
+			Files:      []string{"nginx/site.conf", "deploy/Dockerfile"},
+			Rules:      []model.RuleID{policy.RuleHardeningWAF},
+		}},
+	}
+	planBytes, err := json.Marshal(stepPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFile := filepath.Join(t.TempDir(), "plan.json")
+	if err = os.WriteFile(planFile, planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := policy.Default("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Pack = model.PackHardening
+
+	hasFailedDiff := func(checks []migrate.CheckResult) bool {
+		for _, c := range checks {
+			if c.Name == "latis-diff" && !c.Passed {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("ignored_path_vendor_dockerfile_cannot_mask_compat_regression", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"vendor/Dockerfile": legacyDockerfile,
+			"deploy/Dockerfile": goodDockerfile,
+			"nginx/site.conf":   pqcVulnHardeningNginx,
+		})
+		mustGit(t, repo, "checkout", "-b", "harden/w2-edge-waf-ratelimit")
+		writeRepoFile(t, repo, "nginx/site.conf", pqcFixedHardeningNginx)
+		writeRepoFile(t, repo, "deploy/Dockerfile", legacyDockerfile)
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "add rate limit while downgrading deploy/Dockerfile OpenSSL")
+
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w2-harden-edge",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if runErr != nil {
+			t.Fatalf("RunVerifyStep: %v", runErr)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed || !hasFailedDiff(rep.Checks) {
+			t.Fatalf("expected verify-step to FAIL on newly introduced LATIS-COMPAT-001 (vendor/Dockerfile must be ignored), got verdict=%s checks=%+v", rep.Verdict, rep.Checks)
+		}
+	})
+
+	t.Run("git_symlink_120000_dockerfile_cannot_mask_compat_regression", func(t *testing.T) {
+		repo := initGitRepo(t, map[string]string{
+			"deploy/Dockerfile": goodDockerfile,
+			"nginx/site.conf":   pqcVulnHardeningNginx,
+		})
+		tmpBlob := filepath.Join(t.TempDir(), "legacy-dockerfile")
+		if err := os.WriteFile(tmpBlob, []byte(legacyDockerfile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		blobSHA := mustGit(t, repo, "hash-object", "-w", tmpBlob)
+		mustGit(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+blobSHA+",other/Dockerfile")
+		mustGit(t, repo, "commit", "-m", "add 120000 symlink other/Dockerfile on base")
+
+		mustGit(t, repo, "checkout", "-b", "harden/w2-edge-waf-ratelimit")
+		writeRepoFile(t, repo, "nginx/site.conf", pqcFixedHardeningNginx)
+		writeRepoFile(t, repo, "deploy/Dockerfile", legacyDockerfile)
+		mustGit(t, repo, "add", "nginx/site.conf", "deploy/Dockerfile")
+		mustGit(t, repo, "commit", "-m", "add rate limit while downgrading deploy/Dockerfile OpenSSL")
+
+		rep, runErr := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w2-harden-edge",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if runErr != nil {
+			t.Fatalf("RunVerifyStep: %v", runErr)
+		}
+		if rep.Verdict != model.VerifyVerdictFailed || !hasFailedDiff(rep.Checks) {
+			t.Fatalf("expected verify-step to FAIL on newly introduced LATIS-COMPAT-001 (120000 symlink must be ignored), got verdict=%s checks=%+v", rep.Verdict, rep.Checks)
+		}
+	})
 }

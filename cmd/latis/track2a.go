@@ -2,121 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/mattpjohnston/latis/internal/mcp"
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/policy"
 )
-
-func newCLIRunID() string {
-	var b [4]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("run-%d-%s", time.Now().UTC().UnixMilli(), hex.EncodeToString(b[:]))
-}
-
-func configureEventOutput(eventsFmt, eventsFile string, dryRun bool) (progress io.Writer, emitter *migrate.EventEmitter, ndjsonStderr bool, cleanup func(), err error) {
-	cleanup = func() {}
-	fmtNorm := strings.ToLower(strings.TrimSpace(eventsFmt))
-	if fmtNorm != "" && fmtNorm != "ndjson" {
-		return nil, nil, false, cleanup, fmt.Errorf("invalid --events %q (valid: ndjson)", eventsFmt)
-	}
-	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
-		return nil, nil, false, cleanup, errors.New("invalid --events-file path: must not be whitespace-only")
-	}
-	if eventsFile != "" {
-		f, openErr := os.OpenFile(eventsFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if openErr != nil {
-			return nil, nil, false, cleanup, fmt.Errorf("open --events-file %s: %w", eventsFile, openErr)
-		}
-		cleanup = func() { _ = f.Close() }
-		emitter = migrate.NewEventEmitter(f, newCLIRunID())
-		if !dryRun {
-			progress = os.Stderr
-		}
-		return progress, emitter, false, cleanup, nil
-	}
-	if fmtNorm == "ndjson" {
-		// Keep stderr strictly parseable NDJSON when streaming events without --events-file.
-		return nil, migrate.NewEventEmitter(os.Stderr, newCLIRunID()), true, cleanup, nil
-	}
-	if !dryRun {
-		progress = os.Stderr
-	}
-	return progress, nil, false, cleanup, nil
-}
-
-func detectNDJSONStderrMode(fs *flag.FlagSet, args []string) bool {
-	type boolFlag interface {
-		IsBoolFlag() bool
-	}
-	var eventsFmt, eventsFile string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			continue
-		}
-		name := strings.TrimPrefix(arg, "-")
-		name = strings.TrimPrefix(name, "-")
-		if name == "" {
-			continue
-		}
-		val := ""
-		hasEq := false
-		if eqIdx := strings.IndexByte(name, '='); eqIdx >= 0 {
-			val = name[eqIdx+1:]
-			name = name[:eqIdx]
-			hasEq = true
-		}
-		f := fs.Lookup(name)
-		consumedNext := false
-		if !hasEq && f != nil {
-			isBool := false
-			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
-				isBool = true
-			}
-			if !isBool && i+1 < len(args) {
-				i++
-				val = args[i]
-				consumedNext = true
-			}
-		}
-		switch name {
-		case "events":
-			if hasEq || consumedNext {
-				eventsFmt = val
-			}
-		case "events-file":
-			if hasEq || consumedNext {
-				eventsFile = val
-			}
-		}
-	}
-	return strings.EqualFold(strings.TrimSpace(eventsFmt), "ndjson") && strings.TrimSpace(eventsFile) == ""
-}
-
-func validateReportAndEventsPaths(reportPath, eventsFile string) error {
-	if reportPath != "" && strings.TrimSpace(reportPath) == "" {
-		return errors.New("invalid --report path: must not be whitespace-only")
-	}
-	if eventsFile != "" && strings.TrimSpace(eventsFile) == "" {
-		return errors.New("invalid --events-file path: must not be whitespace-only")
-	}
-	return rejectCollidingOutputs(outputPath{"--report", reportPath}, outputPath{"--events-file", eventsFile})
-}
 
 // resolveProspectivePath resolves existing symlink components strictly left-to-right
 // before applying ".." segments, preserving verbatim names (including trailing spaces)
@@ -171,18 +67,6 @@ func resolveProspectivePath(p string, maxHops int) string {
 	return cur
 }
 
-func emitCLIErrorEvent(emitter *migrate.EventEmitter, scope string, err error) {
-	if emitter == nil {
-		emitter = migrate.NewEventEmitter(os.Stderr, newCLIRunID())
-	}
-	emitter.Emit(migrate.EventRunCompleted, "", "", 0, map[string]any{
-		"scope":           scope,
-		"status":          "error",
-		"error":           err.Error(),
-		"stream_complete": true,
-	})
-}
-
 func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	fs := newFlagSet("verify-step", "latis verify-step [path] [flags]")
 	polName := fs.String("policy", string(policy.ProfileNSAHybrid2026), "policy profile (nsa-hybrid-2026 | quantum-leap-2027 | cnsa-2.0)")
@@ -195,10 +79,6 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	rulesCSV := fs.String("rules", "", "comma-separated expected rule IDs")
 	noExec := fs.Bool("no-exec", false, "skip working-dir build/test/custom verify commands (emits unknown with reason_code exec_disabled)")
 	approveModelChanges := fs.Bool("approve-model-changes", false, "explicitly approve disclosed proof model changes since base for this verification")
-	challenger := fs.String("challenger", "", "optional fresh-context adversarial challenger agent")
-	challengerCmd := fs.String("challenger-cmd", "", "optional custom adversarial challenger command template")
-	challengerModel := fs.String("challenger-model", "", "optional model override for the adversarial challenger agent")
-	agentTimeout := fs.Duration("agent-timeout", migrate.DefaultAgentTimeout, "timeout for optional challenger execution")
 	receiptPath := fs.String("receipt", "", "optional path to write a canonical latis-receipt/v1 verification receipt")
 	requiredManifest := fs.String("required-manifest", "", "optional path to a latis-required-checks/v1 required-checks manifest")
 	lratCNF := fs.String("lrat-cnf", "", "optional path to DIMACS CNF formula paired with --lrat-proof")
@@ -235,12 +115,6 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 	}
 	if flagErr := validateExplicitPolicyAndPackFlags(fs); flagErr != nil {
 		return 2, flagErr
-	}
-	if *agentTimeout <= 0 {
-		return 2, fmt.Errorf("invalid --agent-timeout %s (must be > 0)", *agentTimeout)
-	}
-	if *noExec && (strings.TrimSpace(*challenger) != "" || strings.TrimSpace(*challengerCmd) != "") {
-		return 2, fmt.Errorf("--no-exec cannot be combined with --challenger or --challenger-cmd")
 	}
 
 	pol, err := policy.Default(*polName)
@@ -347,10 +221,6 @@ func runVerifyStep(ctx context.Context, args []string) (int, error) {
 		Rules:                   rules,
 		NoExec:                  *noExec,
 		ApproveModelChanges:     *approveModelChanges,
-		Challenger:              *challenger,
-		ChallengerCmd:           *challengerCmd,
-		ChallengerModel:         *challengerModel,
-		AgentTimeout:            *agentTimeout,
 		RequiredManifestPath:    *requiredManifest,
 		ReceiptPath:             *receiptPath,
 		LatisVersion:            version,

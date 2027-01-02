@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mattpjohnston/latis/internal/plan"
 )
@@ -366,4 +367,50 @@ func splitCommandArgs(s string) ([]string, error) {
 		args = append(args, cur.String())
 	}
 	return args, nil
+}
+
+func sanitizeRepoRelPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("path is required")
+	}
+	if strings.HasPrefix(trimmed, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("absolute path %q is not allowed", raw)
+	}
+	cleaned := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path %q escapes repository root", raw)
+	}
+	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
+		return "", fmt.Errorf("modifying .git path %q is not allowed", raw)
+	}
+	return filepath.FromSlash(cleaned), nil
+}
+
+func truncateText(s string, maxLen int) string {
+	trimmed := strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
+	if len(trimmed) <= maxLen {
+		return trimmed
+	}
+	const sep = "\n... (truncated) ...\n"
+	if maxLen <= len(sep)+2 {
+		start := len(trimmed) - maxLen
+		for start < len(trimmed) && !utf8.RuneStart(trimmed[start]) {
+			start++
+		}
+		return trimmed[start:]
+	}
+	headLen := (maxLen - len(sep)) / 2
+	tailLen := maxLen - len(sep) - headLen
+	for headLen > 0 && !utf8.RuneStart(trimmed[headLen]) {
+		headLen--
+	}
+	tailStart := len(trimmed) - tailLen
+	for tailStart < len(trimmed) && !utf8.RuneStart(trimmed[tailStart]) {
+		tailStart++
+	}
+	return trimmed[:headLen] + sep + trimmed[tailStart:]
 }

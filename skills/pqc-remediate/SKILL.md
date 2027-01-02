@@ -9,7 +9,7 @@ Work inside one wave step from Latis output, verify every edit against determini
 
 ## Rules
 
-1. Start from deterministic facts before reading code. Generate or read the wave plan with `latis plan . --base main --json=false` (or the brief from `latis migrate --dry-run`). Follow the Wave 1, Wave 2, and Wave 3 stacked branches (`pqc/w1-*`, `pqc/w2-*`, `pqc/w3-*`) and `depends_on` edges. Never apply Wave 2 or Wave 3 edits directly onto a base branch that still fails Wave 1 runtime compatibility checks.
+1. Start from deterministic facts before reading code. Generate or read the wave plan with `latis plan . --base main --json=false`. Follow the Wave 1, Wave 2, and Wave 3 stacked branches (`pqc/w1-*`, `pqc/w2-*`, `pqc/w3-*`) and `depends_on` edges. Never apply Wave 2 or Wave 3 edits directly onto a base branch that still fails Wave 1 runtime compatibility checks.
 2. Compare failing targets against passing control cases in the same repository when available, and stay scoped to the step's target files and directly paired manifests.
 3. Preserve exported API signatures unless every caller updates in the same pull request and the change is documented.
 4. Do not hand-roll cryptography, and never add masking exemptions (`pqc-exempt`, `latis-exempt`, or silent `.latis/feedback.json` waivers) to hide an unresolved finding or failing gate.

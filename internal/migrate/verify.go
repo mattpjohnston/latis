@@ -216,43 +216,6 @@ func verificationPolicyForStep(pol policy.Policy, step plan.Step) policy.Policy 
 	return verifyPol
 }
 
-// VerifyStep runs deterministic adversarial verification over step.BaseBranch..HEAD
-// inside repoRoot without ever invoking a shell on repository-controlled paths.
-func VerifyStep(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy) ([]CheckResult, []string, bool) {
-	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
-		return []CheckResult{{
-			Name:   "step-pack",
-			Passed: false,
-			Error:  packErr.Error(),
-		}}, nil, false
-	}
-	baseSHA, err := gitRevParse(ctx, repoRoot, step.BaseBranch)
-	if err != nil {
-		return []CheckResult{{
-			Name:   "changes-present",
-			Passed: false,
-			Error:  fmt.Sprintf("resolve base branch %s: %v", step.BaseBranch, err),
-		}}, nil, false
-	}
-	headCommitSHA, err := gitRevParse(ctx, repoRoot, "HEAD")
-	if err != nil {
-		return []CheckResult{{
-			Name:   "changes-present",
-			Passed: false,
-			Error:  fmt.Sprintf("resolve HEAD commit: %v", err),
-		}}, nil, false
-	}
-	headTreeSHA, err := gitRevParse(ctx, repoRoot, headCommitSHA+"^{tree}")
-	if err != nil {
-		return []CheckResult{{
-			Name:   "changes-present",
-			Passed: false,
-			Error:  fmt.Sprintf("resolve HEAD tree: %v", err),
-		}}, nil, false
-	}
-	return verifyStepAtCommit(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA)
-}
-
 type verifyStepOptions struct {
 	noExec              bool
 	approveModelChanges bool
@@ -263,17 +226,7 @@ type verifyStepOptions struct {
 	lookPath            func(string) (string, error)
 }
 
-// verifyStepAtCommit binds every deterministic verification check to exact immutable
-// baseSHA, headCommitSHA, and headTreeSHA objects captured before any check runs.
-func verifyStepAtCommit(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string) ([]CheckResult, []string, bool) {
-	return verifyStepAtCommitWithMode(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA, false)
-}
-
-func verifyStepAtCommitWithMode(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, noExec bool) ([]CheckResult, []string, bool) {
-	return verifyStepAtCommitWithOptions(ctx, repoRoot, step, pol, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{noExec: noExec})
-}
-
-func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, vopts verifyStepOptions) ([]CheckResult, []string, bool) {
+func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, baseSHA, headCommitSHA, headTreeSHA string, vopts verifyStepOptions) ([]CheckResult, []string) {
 	if ruleErr := normalizeAndValidateStepRules(&step); ruleErr != nil {
 		return []CheckResult{{
 			Name:           "step-rules",
@@ -282,7 +235,7 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			FailureCode:    model.FailureStepPackMismatch,
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          ruleErr.Error(),
-		}}, nil, false
+		}}, nil
 	}
 	if packErr := validateStepPackCompatibility(step, pol); packErr != nil {
 		return []CheckResult{{
@@ -292,7 +245,7 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			FailureCode:    model.FailureStepPackMismatch,
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          packErr.Error(),
-		}}, nil, false
+		}}, nil
 	}
 
 	evalNow := vopts.evalNow
@@ -309,7 +262,6 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 		preExistingCompat = baseCompatFingerprints(ctx, repoRoot, baseSHA, verifyPol)
 	}
 	checks := []CheckResult{}
-	allPassed := true
 
 	changes, err := gitDiffNameStatus(ctx, repoRoot, baseSHA, headCommitSHA)
 	if err != nil {
@@ -320,7 +272,7 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          err.Error(),
 		})
-		return checks, nil, false
+		return checks, nil
 	}
 	changed := make([]string, 0, len(changes))
 	for _, ch := range changes {
@@ -335,7 +287,7 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          fmt.Sprintf("no committed changes on %s relative to %s", step.Branch, step.BaseBranch),
 		})
-		return checks, changed, false
+		return checks, changed
 	}
 	checks = append(checks, CheckResult{
 		Name:           "changes-present",
@@ -353,18 +305,10 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 		checkDiffGateAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, verifyPol, preExistingCompat, evalNow),
 		checkSpecAntiDriftAtCommit(ctx, repoRoot, baseSHA, headCommitSHA, changed, vopts.requiredManifest),
 	}
-	for _, chk := range coreChecks {
-		checks = append(checks, chk)
-		if !chk.Passed {
-			allPassed = false
-		}
-	}
+	checks = append(checks, coreChecks...)
 	if verifyPol.IncludesPack(model.PackAgentSec) {
 		if polChk, hasPol := checkAgentPolicyDiffAtCommit(ctx, repoRoot, baseSHA, headCommitSHA); hasPol {
 			checks = append(checks, polChk)
-			if !polChk.Passed {
-				allPassed = false
-			}
 		}
 	}
 
@@ -377,40 +321,28 @@ func verifyStepAtCommitWithOptions(ctx context.Context, repoRoot string, step pl
 			EvidenceMethod: model.MethodDeterministicGitTree,
 			Error:          sshParentErr.Error(),
 		})
-		allPassed = false
 	}
 	var cmdChecks []CheckResult
-	var cmdPassed bool
 	if vopts.noExec {
 		cmdChecks = collectPendingVerifyCommands(step, sshParents)
-		cmdPassed = len(cmdChecks) == 0
 	} else {
-		cmdChecks, cmdPassed = runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA, sshParents)
+		cmdChecks = runStepVerifyCommands(ctx, repoRoot, step, verifyPol, headTreeSHA, sshParents)
 		for i := range cmdChecks {
 			cmdChecks[i] = classifyCommandCheck(cmdChecks[i])
 		}
 	}
 	checks = append(checks, cmdChecks...)
-	if !cmdPassed {
-		allPassed = false
-	}
 
 	if vopts.proofConfig != nil {
 		proofChecks := runProofChecksAtCommit(ctx, repoRoot, step, verifyPol, baseSHA, headCommitSHA, headTreeSHA, changes, sshParents, vopts)
-		for _, chk := range proofChecks {
-			checks = append(checks, chk)
-			if !chk.Passed {
-				allPassed = false
-			}
-		}
+		checks = append(checks, proofChecks...)
 	}
 	if (vopts.proofConfig == nil || vopts.proofConfig.PolicyDiffPath == "") && hasChangedPolicySource(changes) {
 		chk := missingPolicyDiffCheck(verifyPol.CanonicalDigest(), vopts.latisVersion)
 		checks = append(checks, chk)
-		allPassed = false
 	}
 
-	return checks, changed, allPassed
+	return checks, changed
 }
 
 func runProofChecksAtCommit(
@@ -1737,14 +1669,10 @@ func collectPendingVerifyCommands(step plan.Step, extraSSHParents []string) []Ch
 	return checks
 }
 
-func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headTreeSHA string, extraSSHParents []string) ([]CheckResult, bool) {
+func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step, pol policy.Policy, headTreeSHA string, extraSSHParents []string) []CheckResult {
 	var checks []CheckResult
-	allPassed := true
 	record := func(chk CheckResult) {
 		checks = append(checks, chk)
-		if !chk.Passed {
-			allPassed = false
-		}
 	}
 
 	ranLoopback := false
@@ -1841,7 +1769,7 @@ func runStepVerifyCommands(ctx context.Context, repoRoot string, step plan.Step,
 		}
 	}
 
-	return checks, allPassed
+	return checks
 }
 
 func checkStepScope(step plan.Step, changes []gitFileChange) CheckResult {

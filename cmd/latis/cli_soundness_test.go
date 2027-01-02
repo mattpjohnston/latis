@@ -54,7 +54,6 @@ func TestCLIExtraPositionalsAndInterleavedFlags(t *testing.T) {
 		{name: "plan_two_paths", args: []string{"plan", vulnRepo, otherDir}},
 		{name: "verify_step_two_paths", args: []string{"verify-step", vulnRepo, otherDir}},
 		{name: "init_two_paths", args: []string{"init", vulnRepo, otherDir}},
-		{name: "migrate_two_paths", args: []string{"migrate", vulnRepo, otherDir, "--dry-run"}},
 		{name: "feedback_set_positional", args: []string{"feedback", "set", otherDir, "--repo", vulnRepo, "--fingerprint", "latis-0000000000000001", "--status", "useful"}},
 	}
 
@@ -73,17 +72,6 @@ func TestCLIExtraPositionalsAndInterleavedFlags(t *testing.T) {
 		pqcLn := startLoopbackTLS(t, p384Cert, []tls.CurveID{tls.X25519MLKEM768})
 		res := runLatis(t, workDir, "probe", "--insecure", "tls://"+pqcLn.Addr().String(), "--fail-on-error")
 		assertExitCode(t, res, 0)
-	})
-
-	t.Run("rollup_flag_after_positional_file_exit_0", func(t *testing.T) {
-		cbomPath := filepath.Join(workDir, "interleaved.cbom.json")
-		assertExitCode(t, runLatis(t, workDir, "scan", vulnRepo, "--cbom", cbomPath), 0)
-		ndjsonPath := filepath.Join(workDir, "interleaved.ndjson")
-		res := runLatis(t, workDir, "rollup", cbomPath, "--ndjson", ndjsonPath)
-		assertExitCode(t, res, 0)
-		if _, err := os.Stat(ndjsonPath); err != nil {
-			t.Fatalf("expected rollup --ndjson output after positional file: %v", err)
-		}
 	})
 }
 
@@ -244,7 +232,7 @@ func TestCLIConcurrentLedgersAndFeedbackConfinement(t *testing.T) {
 	})
 }
 
-func TestCLIExplicitBlankPolicyPackAndStrictFleetManifest(t *testing.T) {
+func TestCLIExplicitBlankPolicyAndPack(t *testing.T) {
 	t.Parallel()
 	workDir := t.TempDir()
 
@@ -269,18 +257,12 @@ func TestCLIExplicitBlankPolicyPackAndStrictFleetManifest(t *testing.T) {
 		{name: "probe_blank_policy", args: []string{"probe", "--discover", repo, "--discover-only", "--policy", " "}},
 		{name: "plan_blank_pack", args: []string{"plan", repo, "--pack", ""}},
 		{name: "plan_blank_policy", args: []string{"plan", repo, "--policy", " "}},
-		{name: "migrate_blank_pack", args: []string{"migrate", repo, "--dry-run", "--pack", ""}},
-		{name: "migrate_blank_policy", args: []string{"migrate", repo, "--dry-run", "--policy", " "}},
 		{name: "init_blank_pack", args: []string{"init", repo, "--pack", ""}},
 		{name: "init_space_pack", args: []string{"init", repo, "--pack", " "}},
 		{name: "verify_step_blank_pack", args: []string{"verify-step", repo, "--pack", ""}},
 		{name: "verify_step_blank_policy", args: []string{"verify-step", repo, "--policy", " "}},
 		{name: "mcp_blank_pack", args: []string{"mcp", "--repo", repo, "--pack", ""}},
 		{name: "mcp_blank_policy", args: []string{"mcp", "--repo", repo, "--policy", " "}},
-		{name: "fleet_run_blank_pack", args: []string{"fleet", "run", "--repos", repo, "--pack", ""}},
-		{name: "fleet_run_space_pack", args: []string{"fleet", "run", "--repos", repo, "--pack", " "}},
-		{name: "fleet_run_blank_policy", args: []string{"fleet", "run", "--repos", repo, "--policy", ""}},
-		{name: "fleet_run_space_policy", args: []string{"fleet", "run", "--repos", repo, "--policy", " "}},
 		{name: "proof_sshd_diff_blank_policy", args: []string{"proof", "sshd-diff", repo, "--config", "ssh/sshd_config", "--base", "main", "--head", "HEAD", "--policy", ""}},
 	}
 
@@ -290,30 +272,4 @@ func TestCLIExplicitBlankPolicyPackAndStrictFleetManifest(t *testing.T) {
 			assertExitCode(t, res, 2)
 		})
 	}
-
-	t.Run("fleet_run_rejects_misspelled_manifest_keys_exit_2", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			body string
-		}{
-			{
-				name: "misspelled_polcy",
-				body: fmt.Sprintf(`{"version":"1","polcy":"cnsa-2.0","repos":[{"id":"repo","path":%q}]}`, repo),
-			},
-			{
-				name: "misspelled_pck",
-				body: fmt.Sprintf(`{"version":"1","pck":"hardening","repos":[{"id":"repo","path":%q}]}`, repo),
-			},
-			{
-				name: "trailing_tokens",
-				body: fmt.Sprintf(`{"version":"1","repos":[{"id":"repo","path":%q}]} {"extra":1}`, repo),
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				manifestPath := writeTestFile(t, t.TempDir(), "fleet.json", tc.body)
-				res := runLatis(t, workDir, "fleet", "run", "--manifest", manifestPath, "--state-dir", filepath.Join(t.TempDir(), "state"))
-				assertExitCode(t, res, 2)
-			})
-		}
-	})
 }

@@ -65,59 +65,13 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 		t.Fatalf("expected exit 1 on no changes, err=%v code=%d out=%s", errFail, cmdFail.ProcessState.ExitCode(), string(outFail))
 	}
 
-	// 3. latis verify-step invalid flags (--no-exec + --challenger) -> exit 2.
-	cmdBad := exec.CommandContext(t.Context(), bin, "verify-step", repo, "--no-exec", "--challenger", "codex")
+	// 3. latis verify-step invalid flags -> exit 2.
+	cmdBad := exec.CommandContext(t.Context(), bin, "verify-step", repo, "--unknown-flag")
 	if outBad, errBad := cmdBad.CombinedOutput(); errBad == nil || cmdBad.ProcessState.ExitCode() != 2 {
 		t.Fatalf("expected exit 2 on invalid flags, err=%v code=%d out=%s", errBad, cmdBad.ProcessState.ExitCode(), string(outBad))
 	}
 
-	// 4. latis migrate --dry-run --events ndjson -> JSON stdout + NDJSON stderr.
-	cmdEv := exec.CommandContext(t.Context(), bin, "migrate", repo, "--pack", "hardening", "--base", "main", "--dry-run", "--events", "ndjson")
-	var stdout, stderr bytes.Buffer
-	cmdEv.Stdout = &stdout
-	cmdEv.Stderr = &stderr
-	if err := cmdEv.Run(); err != nil {
-		t.Fatalf("migrate --events ndjson failed: %v\nstderr=%s", err, stderr.String())
-	}
-	var migRep map[string]any
-	if err := json.Unmarshal(stdout.Bytes(), &migRep); err != nil {
-		t.Fatalf("invalid migrate stdout JSON: %v\n%s", err, stdout.String())
-	}
-	evLines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
-	if len(evLines) < 2 {
-		t.Fatalf("expected NDJSON events on stderr, got %q", stderr.String())
-	}
-	var firstRunID string
-	sawComplete := false
-	for _, line := range evLines {
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("invalid NDJSON event on stderr %q: %v", line, err)
-		}
-		if ev["schema"] != "latis-event/v1" {
-			t.Fatalf("unexpected event schema: %+v", ev)
-		}
-		rid, _ := ev["run_id"].(string)
-		if rid == "" {
-			t.Fatalf("expected non-empty run_id in NDJSON event: %+v", ev)
-		}
-		if firstRunID == "" {
-			firstRunID = rid
-		} else if rid != firstRunID {
-			t.Fatalf("inconsistent run_id across NDJSON stream: got %q, want %q", rid, firstRunID)
-		}
-		if ev["event"] == "run_completed" {
-			payload, _ := ev["payload"].(map[string]any)
-			if payload["stream_complete"] == true {
-				sawComplete = true
-			}
-		}
-	}
-	if !sawComplete {
-		t.Fatalf("expected run_completed stream_complete=true, got:\n%s", stderr.String())
-	}
-
-	// 5. latis mcp over real stdin/stdout pipes.
+	// 4. latis mcp over real stdin/stdout pipes.
 	cmdMCP := exec.CommandContext(t.Context(), bin, "mcp", "--repo", repo, "--pack", "hardening")
 	cmdMCP.Stdin = strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
@@ -189,180 +143,12 @@ func TestCLITrack2AVerifyStepEventsMCPAndHooks(t *testing.T) {
 	if outBad, err := cmdHookBad.CombinedOutput(); err == nil {
 		t.Fatalf("expected generated hook to reject staged hardening regression, out=%s", string(outBad))
 	}
-
-	// 7. Restore clean repo and verify error path with --events ndjson emits strictly parseable NDJSON with status=error (no plain error line).
-	if outReset, err := exec.CommandContext(t.Context(), "git", "-C", repo, "reset", "--hard", "HEAD").CombinedOutput(); err != nil {
-		t.Fatalf("git reset --hard HEAD: %v\n%s", err, string(outReset))
-	}
-	cmdErrEv := exec.CommandContext(t.Context(), bin, "migrate", repo, "--base", "track2a-missing-branch", "--events", "ndjson")
-	var errEvStderr bytes.Buffer
-	cmdErrEv.Stderr = &errEvStderr
-	if err := cmdErrEv.Run(); err == nil {
-		t.Fatal("expected non-zero exit for missing base branch")
-	}
-	errLines := strings.Split(strings.TrimSpace(errEvStderr.String()), "\n")
-	if len(errLines) == 0 || errLines[0] == "" {
-		t.Fatalf("expected NDJSON error event on stderr")
-	}
-	sawErrCompleted := false
-	for _, line := range errLines {
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("stderr corrupted with non-JSON line %q: %v", line, err)
-		}
-		if ev["event"] == "run_completed" {
-			payload, _ := ev["payload"].(map[string]any)
-			if payload["status"] == "error" && strings.Contains(payload["error"].(string), "track2a-missing-branch") {
-				sawErrCompleted = true
-			}
-		}
-	}
-	if !sawErrCompleted {
-		t.Fatalf("expected run_completed status=error event, got:\n%s", errEvStderr.String())
-	}
 }
 
-func assertPureNDJSONError(t *testing.T, stderr string, wantErrSubstr string) {
-	t.Helper()
-	trimmed := strings.TrimSpace(stderr)
-	if trimmed == "" {
-		t.Fatalf("expected NDJSON error event on stderr, got empty output")
-	}
-	lines := strings.Split(trimmed, "\n")
-	sawErrCompleted := false
-	sawOKCompleted := false
-	for _, line := range lines {
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("stderr corrupted with non-JSON line %q: %v\nfull stderr:\n%s", line, err, stderr)
-		}
-		if ev["schema"] != "latis-event/v1" {
-			t.Fatalf("unexpected event schema %q in line %q", ev["schema"], line)
-		}
-		if rid, _ := ev["run_id"].(string); rid == "" {
-			t.Fatalf("expected non-empty run_id in NDJSON error event: %s", line)
-		}
-		if ev["event"] == "run_completed" {
-			payload, _ := ev["payload"].(map[string]any)
-			switch payload["status"] {
-			case "ok":
-				sawOKCompleted = true
-			case "error":
-				errText, _ := payload["error"].(string)
-				if errText != "" && payload["stream_complete"] == true && (wantErrSubstr == "" || strings.Contains(errText, wantErrSubstr)) {
-					sawErrCompleted = true
-				}
-			}
-		}
-	}
-	if sawOKCompleted {
-		t.Fatalf("unexpected run_completed status=ok on failing command:\n%s", stderr)
-	}
-	if !sawErrCompleted {
-		t.Fatalf("expected run_completed status=error matching %q, got:\n%s", wantErrSubstr, stderr)
-	}
-}
-
-func TestCLINDJSONStderrErrorPaths(t *testing.T) {
+func TestCLIVerifyAndVerifyStepFlagValidation(t *testing.T) {
 	t.Parallel()
 	bin := latisBin
 	repo := initCLITestRepo(t)
-	stateDir := filepath.Join(t.TempDir(), "fleet-state")
-
-	cases := []struct {
-		name     string
-		args     []string
-		wantCode int
-		wantErr  string
-	}{
-		{
-			name:     "migrate_invalid_wave",
-			args:     []string{"migrate", "--events", "ndjson", "--wave", "9"},
-			wantCode: 2,
-			wantErr:  "invalid --wave",
-		},
-		{
-			name:     "migrate_flag_parse_error",
-			args:     []string{"migrate", "--events=ndjson", "--wave", "oops"},
-			wantCode: 2,
-			wantErr:  "wave",
-		},
-		{
-			name:     "fleet_run_validation_error",
-			args:     []string{"fleet", "run", "--events", "ndjson"},
-			wantCode: 2,
-			wantErr:  "fleet run requires",
-		},
-		{
-			name:     "migrate_report_write_error",
-			args:     []string{"migrate", repo, "--dry-run", "--events", "ndjson", "--report", repo},
-			wantCode: 1,
-			wantErr:  "",
-		},
-		{
-			name:     "fleet_report_write_error",
-			args:     []string{"fleet", "run", "--repos", repo, "--state-dir", stateDir, "--events", "ndjson", "--report", stateDir},
-			wantCode: 1,
-			wantErr:  "",
-		},
-		{
-			name:     "migrate_repeated_malformed_events_flag",
-			args:     []string{"migrate", "--events", "ndjson", "--events"},
-			wantCode: 2,
-			wantErr:  "flag needs an argument",
-		},
-		{
-			name:     "fleet_repeated_malformed_events_flag",
-			args:     []string{"fleet", "run", "--events", "ndjson", "--events"},
-			wantCode: 2,
-			wantErr:  "flag needs an argument",
-		},
-		{
-			name:     "migrate_whitespace_report_path",
-			args:     []string{"migrate", repo, "--dry-run", "--events", "ndjson", "--report", " "},
-			wantCode: 2,
-			wantErr:  "whitespace-only",
-		},
-		{
-			name:     "fleet_whitespace_report_path",
-			args:     []string{"fleet", "run", "--repos", repo, "--state-dir", stateDir, "--events", "ndjson", "--report", " "},
-			wantCode: 2,
-			wantErr:  "whitespace-only",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), bin, tc.args...)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			err := cmd.Run()
-			if err == nil || cmd.ProcessState.ExitCode() != tc.wantCode {
-				t.Fatalf("expected exit %d, got err=%v code=%d stdout=%s stderr=%s",
-					tc.wantCode, err, cmd.ProcessState.ExitCode(), stdout.String(), stderr.String())
-			}
-			assertPureNDJSONError(t, stderr.String(), tc.wantErr)
-		})
-	}
-
-	// Overlapping --report and --events-file paths must fail before truncating either file.
-	for _, sub := range [][]string{
-		{"migrate", repo, "--dry-run"},
-		{"fleet", "run", "--repos", repo, "--state-dir", stateDir},
-	} {
-		shared := filepath.Join(t.TempDir(), "shared.out")
-		args := append(append([]string{}, sub...), "--report", shared, "--events-file", shared)
-		cmd := exec.CommandContext(t.Context(), bin, args...)
-		out, err := cmd.CombinedOutput()
-		if err == nil || cmd.ProcessState.ExitCode() != 2 {
-			t.Fatalf("expected exit 2 for overlapping --report/--events-file (%v), got err=%v code=%d out=%s",
-				sub[0], err, cmd.ProcessState.ExitCode(), string(out))
-		}
-		if _, statErr := os.Stat(shared); statErr == nil {
-			t.Fatalf("expected overlapping path %s not to be created", shared)
-		}
-	}
 
 	// Standalone latis verify rejects empty, equals-empty, and comma-only --sshd-config arguments.
 	for _, verifyArgs := range [][]string{
@@ -395,100 +181,6 @@ func TestCLINDJSONStderrErrorPaths(t *testing.T) {
 	if outBadPlan, errBadPlan := cmdBadPlan.CombinedOutput(); errBadPlan == nil || cmdBadPlan.ProcessState.ExitCode() != 2 {
 		t.Fatalf("expected exit 2 for malformed plan rule, err=%v code=%d out=%s", errBadPlan, cmdBadPlan.ProcessState.ExitCode(), string(outBadPlan))
 	}
-
-	// Hard-linked, trailing-space, and symlinked-parent ".." aliases for --report and --events-file
-	// must fail before truncating/creating files.
-	for _, sub := range [][]string{
-		{"migrate", repo, "--dry-run"},
-		{"fleet", "run", "--repos", repo, "--state-dir", stateDir},
-	} {
-		aliasDir := t.TempDir()
-		fileA := filepath.Join(aliasDir, "report.json")
-		fileB := filepath.Join(aliasDir, "events.ndjson")
-		orig := []byte("keep-original-content\n")
-		if wErr := os.WriteFile(fileA, orig, 0o600); wErr != nil {
-			t.Fatal(wErr)
-		}
-		if lErr := os.Link(fileA, fileB); lErr != nil {
-			t.Fatal(lErr)
-		}
-		hardArgs := append(append([]string{}, sub...), "--report", fileA, "--events-file", fileB)
-		cmdHard := exec.CommandContext(t.Context(), bin, hardArgs...)
-		outHard, errHard := cmdHard.CombinedOutput()
-		if errHard == nil || cmdHard.ProcessState.ExitCode() != 2 {
-			t.Fatalf("expected exit 2 for hard-linked outputs (%v), got err=%v code=%d out=%s",
-				sub[0], errHard, cmdHard.ProcessState.ExitCode(), string(outHard))
-		}
-		if got, rErr := os.ReadFile(fileA); rErr != nil || !bytes.Equal(got, orig) {
-			t.Fatalf("hard-linked alias modified report file: err=%v got=%q", rErr, string(got))
-		}
-
-		// Trailing-space hard-linked filename.
-		spaceReport := filepath.Join(aliasDir, "report-space ")
-		if lErr := os.Link(fileA, spaceReport); lErr != nil {
-			t.Fatal(lErr)
-		}
-		spaceArgs := append(append([]string{}, sub...), "--report", spaceReport, "--events-file", fileB)
-		cmdSpace := exec.CommandContext(t.Context(), bin, spaceArgs...)
-		if outSpace, errSpace := cmdSpace.CombinedOutput(); errSpace == nil || cmdSpace.ProcessState.ExitCode() != 2 {
-			t.Fatalf("expected exit 2 for trailing-space hard-linked report (%v), err=%v code=%d out=%s",
-				sub[0], errSpace, cmdSpace.ProcessState.ExitCode(), string(outSpace))
-		}
-
-		missingTarget := filepath.Join(aliasDir, "missing-target.out")
-		danglingLink := filepath.Join(aliasDir, "dangling-report.json")
-		if sErr := os.Symlink(missingTarget, danglingLink); sErr != nil {
-			t.Fatal(sErr)
-		}
-		dangArgs := append(append([]string{}, sub...), "--report", danglingLink, "--events-file", missingTarget)
-		cmdDang := exec.CommandContext(t.Context(), bin, dangArgs...)
-		outDang, errDang := cmdDang.CombinedOutput()
-		if errDang == nil || cmdDang.ProcessState.ExitCode() != 2 {
-			t.Fatalf("expected exit 2 for dangling symlink alias (%v), got err=%v code=%d out=%s",
-				sub[0], errDang, cmdDang.ProcessState.ExitCode(), string(outDang))
-		}
-		if _, statErr := os.Stat(missingTarget); statErr == nil {
-			t.Fatalf("dangling symlink target %s should not have been created", missingTarget)
-		}
-
-		// Symlinked directory followed by ".." pointing at a nonexistent sibling target.
-		realSub := filepath.Join(aliasDir, "real", "sub")
-		if mErr := os.MkdirAll(realSub, 0o750); mErr != nil {
-			t.Fatal(mErr)
-		}
-		dirLink := filepath.Join(aliasDir, "dirlink")
-		if sErr := os.Symlink(realSub, dirLink); sErr != nil {
-			t.Fatal(sErr)
-		}
-		realEvents := filepath.Join(aliasDir, "real", "events")
-		dotdotReport := dirLink + "/../events"
-		dotdotArgs := append(append([]string{}, sub...), "--report", dotdotReport, "--events-file", realEvents)
-		cmdDotDot := exec.CommandContext(t.Context(), bin, dotdotArgs...)
-		if outDD, errDD := cmdDotDot.CombinedOutput(); errDD == nil || cmdDotDot.ProcessState.ExitCode() != 2 {
-			t.Fatalf("expected exit 2 for dirlink/../events alias (%v), err=%v code=%d out=%s",
-				sub[0], errDD, cmdDotDot.ProcessState.ExitCode(), string(outDD))
-		}
-		if _, statErr := os.Stat(realEvents); statErr == nil {
-			t.Fatalf("realEvents %s should not have been created", realEvents)
-		}
-	}
-
-	// --help still exits 0 and emits usage text cleanly even with --events ndjson.
-	t.Run("migrate_help_still_works", func(t *testing.T) {
-		cmd := exec.CommandContext(t.Context(), bin, "migrate", "--events", "ndjson", "--help")
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("expected --help exit 0, got %v stderr=%s", err, stderr.String())
-		}
-		if !strings.Contains(stdout.String(), "Usage: latis migrate [path] [flags]") {
-			t.Fatalf("expected flag usage text on --help stdout, got %q", stdout.String())
-		}
-		if stderr.Len() != 0 {
-			t.Fatalf("expected empty stderr on --help, got %q", stderr.String())
-		}
-	})
 }
 
 func TestCLIPreCommitHookPQCWaiverTrust(t *testing.T) {
@@ -605,8 +297,6 @@ func TestCLIPlanInputRejectsIncompatibleReports(t *testing.T) {
 	wrappedEmptyPath := writeFile("wrapped-empty.json", `{"scan":{}}`)
 	planRes := runLatis(t, tmp, "plan", repo, "--pack", "hardening")
 	planPath := writeFile("plan.json", planRes.stdout)
-	migRes := runLatis(t, tmp, "migrate", repo, "--pack", "hardening", "--base", "main", "--dry-run")
-	migPath := writeFile("migrate.json", migRes.stdout)
 	vsRes := runLatis(t, tmp, "verify-step", repo, "--pack", "hardening", "--base", "main", "--head", "fix", "--targets", "nginx.conf", "--rules", "LATIS-HARD-001", "--no-exec")
 	vsPath := writeFile("verify-step.json", vsRes.stdout)
 
@@ -619,7 +309,6 @@ func TestCLIPlanInputRejectsIncompatibleReports(t *testing.T) {
 		{"wrapped_diff_report", wrappedDiffPath, "diff gate report"},
 		{"wrapped_empty_scan", wrappedEmptyPath, "does not contain a Latis scan or probe report"},
 		{"plan_report", planPath, "remediation plan report"},
-		{"migrate_report", migPath, "migration report"},
 		{"verify_step_report", vsPath, "verify-step report"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

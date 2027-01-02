@@ -576,33 +576,45 @@ func TestSkillWorkflowScenariosEndToEnd(t *testing.T) {
 			t.Fatalf("expected Wave 1 and Wave 2 branches in plan:\n%s", planOut)
 		}
 
-		migOut, migErr, migCode := runCLI(t, repo, "migrate", ".", "--base", "main", "--dry-run")
-		if migCode != 0 {
-			t.Fatalf("latis migrate --dry-run exited %d\nstdout:\n%s\nstderr:\n%s", migCode, migOut, migErr)
+		planJSON, planJSONErr, planJSONCode := runCLI(t, repo, "plan", ".", "--base", "main")
+		if planJSONCode != 0 {
+			t.Fatalf("latis plan JSON exited %d\nstderr:\n%s", planJSONCode, planJSONErr)
 		}
-		var migRep struct {
-			DryRun bool `json:"dry_run"`
-			Steps  []struct {
-				ID            string `json:"id"`
-				Status        string `json:"status"`
-				PromptPreview string `json:"prompt_preview"`
-			} `json:"steps"`
+		planPath := filepath.Join(t.TempDir(), "pqc-plan.json")
+		if err := os.WriteFile(planPath, []byte(planJSON), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if err := json.Unmarshal([]byte(migOut), &migRep); err != nil {
-			t.Fatalf("parse migrate dry-run JSON: %v\n%s", err, migOut)
+		mustGit(t, repo, "checkout", "-b", "pqc/w1-runtime-floors")
+		writeFixtureFile(t, repo, "go.mod", "module example.com/remdemo\n\ngo 1.24\n")
+		mustGit(t, repo, "commit", "-am", "bump go version to 1.24")
+
+		vsOut, vsErr, vsCode := runCLI(t, repo, "verify-step", ".", "--plan", planPath, "--step", "w1-runtime-floors", "--base", "main", "--head", "HEAD", "--no-exec")
+		if vsCode != 1 {
+			t.Fatalf("latis verify-step --no-exec exited %d, want 1 (review_required for pending go build)\nstdout:\n%s\nstderr:\n%s", vsCode, vsOut, vsErr)
 		}
-		if !migRep.DryRun || len(migRep.Steps) < 2 {
-			t.Fatalf("unexpected migrate dry-run report: %+v", migRep)
+		var vsRep struct {
+			Verdict string `json:"verdict"`
+			Checks  []struct {
+				Name       string `json:"name"`
+				Command    string `json:"command"`
+				Outcome    string `json:"outcome"`
+				ReasonCode string `json:"reason_code"`
+			} `json:"checks"`
 		}
-		for _, s := range migRep.Steps {
-			if strings.TrimSpace(s.PromptPreview) == "" {
-				t.Errorf("step %q has empty prompt_preview in dry-run", s.ID)
+		if err := json.Unmarshal([]byte(vsOut), &vsRep); err != nil {
+			t.Fatalf("parse verify-step JSON: %v\nstdout:\n%s", err, vsOut)
+		}
+		if vsRep.Verdict != string(model.VerifyVerdictReviewRequired) {
+			t.Fatalf("verify-step verdict = %q, want %q\nstdout:\n%s", vsRep.Verdict, model.VerifyVerdictReviewRequired, vsOut)
+		}
+		sawPendingBuild := false
+		for _, chk := range vsRep.Checks {
+			if strings.Contains(chk.Command, "go build") && chk.Outcome == string(model.OutcomeUnknown) && chk.ReasonCode == string(model.ReasonExecDisabled) {
+				sawPendingBuild = true
 			}
 		}
-
-		// Dry-run must leave the repository completely clean.
-		if dirty := strings.TrimSpace(mustGit(t, repo, "status", "--porcelain")); dirty != "" {
-			t.Fatalf("latis migrate --dry-run dirtied repo:\n%s", dirty)
+		if !sawPendingBuild {
+			t.Fatalf("expected pending go build check with outcome=unknown reason_code=exec_disabled, got %+v", vsRep.Checks)
 		}
 	})
 
@@ -654,35 +666,7 @@ func TestSkillWorkflowScenariosEndToEnd(t *testing.T) {
 			t.Fatalf("expected Wave 1 and Wave 2 hardening branches in plan:\n%s", planOut)
 		}
 
-		// Step 3: migrate --pack hardening --base main --dry-run emits hardening skill briefs without mutating git.
-		migOut, migErr, migCode := runCLI(t, repo, "migrate", ".", "--pack", "hardening", "--base", "main", "--dry-run")
-		if migCode != 0 {
-			t.Fatalf("latis migrate --pack hardening --dry-run exited %d\nstdout:\n%s\nstderr:\n%s", migCode, migOut, migErr)
-		}
-		var migRep struct {
-			Pack   string `json:"pack"`
-			DryRun bool   `json:"dry_run"`
-			Steps  []struct {
-				ID            string `json:"id"`
-				PromptPreview string `json:"prompt_preview"`
-			} `json:"steps"`
-		}
-		if err := json.Unmarshal([]byte(migOut), &migRep); err != nil {
-			t.Fatalf("parse hardening migrate dry-run JSON: %v\n%s", err, migOut)
-		}
-		if migRep.Pack != "hardening" || !migRep.DryRun || len(migRep.Steps) < 2 {
-			t.Fatalf("unexpected hardening migrate dry-run report: %+v", migRep)
-		}
-		for _, s := range migRep.Steps {
-			if !strings.Contains(s.PromptPreview, "skills/hardening-remediate/SKILL.md") {
-				t.Errorf("step %q missing embedded hardening-remediate skill in prompt_preview", s.ID)
-			}
-		}
-		if dirty := strings.TrimSpace(mustGit(t, repo, "status", "--porcelain")); dirty != "" {
-			t.Fatalf("latis migrate --pack hardening --dry-run dirtied repo:\n%s", dirty)
-		}
-
-		// Step 4: diff --pack hardening fails on removing rate limiting and passes when unchanged.
+		// Step 3: diff --pack hardening fails on removing rate limiting and passes when unchanged.
 		mustGit(t, repo, "checkout", "-b", "harden/good")
 		writeFixtureFile(t, repo, "nginx/site.conf", `http {
   limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;

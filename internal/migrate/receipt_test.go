@@ -1,8 +1,6 @@
 package migrate_test
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -1108,128 +1106,6 @@ func TestSpecAntiDriftCheckEnforcement(t *testing.T) {
 	})
 }
 
-func TestMigrateReceiptDirEmissionAndEvent(t *testing.T) {
-	t.Parallel()
-
-	dir := initGitRepo(t, map[string]string{
-		"nginx.conf": receiptBadNginx,
-	})
-	pol := hardeningPolicy(t, model.PackHardening)
-	receiptDir := filepath.Join(t.TempDir(), "receipts")
-	var evBuf bytes.Buffer
-
-	runner := funcRunner{
-		name: "stub-fix-nginx",
-		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-			if err := os.WriteFile(filepath.Join(req.RepoRoot, "nginx.conf"), []byte(receiptGoodNginx), 0o600); err != nil {
-				return migrate.AgentResponse{}, err
-			}
-			return migrate.AgentResponse{Output: "hardened nginx.conf"}, nil
-		},
-	}
-
-	rep, err := migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:     dir,
-		Policy:       pol,
-		BaseBranch:   "main",
-		Runner:       runner,
-		ReceiptDir:   receiptDir,
-		LatisVersion: "0.4.0-migrate",
-		EventWriter:  &evBuf,
-		RunID:        "migrate-receipt-test",
-	})
-	if err != nil {
-		t.Fatalf("migrate.Run with ReceiptDir: %v", err)
-	}
-	if len(rep.Steps) != 1 || rep.Steps[0].Status != migrate.StatusVerified || !rep.Steps[0].Verified {
-		t.Fatalf("expected 1 verified step, got %+v", rep.Steps)
-	}
-
-	step := rep.Steps[0]
-	expectedPath := filepath.Join(receiptDir, step.ID+".receipt.json")
-	rcpt := loadReceiptFromDisk(t, expectedPath)
-	if rcpt.HeadCommitSHA != step.CommitSHA || rcpt.HeadTreeSHA != step.VerifiedTreeSHA {
-		t.Fatalf("receipt commit/tree (%s, %s) != step (%s, %s)", rcpt.HeadCommitSHA, rcpt.HeadTreeSHA, step.CommitSHA, step.VerifiedTreeSHA)
-	}
-	if rcpt.LatisVersion != "0.4.0-migrate" || rcpt.Verdict != model.VerifyVerdictPassed {
-		t.Fatalf("unexpected receipt metadata: version=%q verdict=%q", rcpt.LatisVersion, rcpt.Verdict)
-	}
-
-	// Receipt written by migrate.Run must pass independent replay verification.
-	verifyRes, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
-		ReceiptPath: expectedPath,
-		RepoRoot:    dir,
-		Replay:      true,
-	})
-	if err != nil {
-		t.Fatalf("VerifyReceipt for migrate output: %v", err)
-	}
-	if !verifyRes.ChangeAccepted || verifyRes.Replay != receipt.ReplayMatched {
-		t.Fatalf("expected migrate receipt accepted via replay, got %+v", verifyRes)
-	}
-
-	// Verify EventReceiptWritten was emitted with receipt_id, path, verdict, and step_id.
-	var sawReceiptEvent bool
-	for _, line := range strings.Split(strings.TrimSpace(evBuf.String()), "\n") {
-		var ev migrate.Event
-		if unmarshalErr := json.Unmarshal([]byte(line), &ev); unmarshalErr != nil {
-			t.Fatalf("invalid NDJSON event %q: %v", line, unmarshalErr)
-		}
-		if ev.Event != migrate.EventReceiptWritten {
-			continue
-		}
-		sawReceiptEvent = true
-		payload, ok := ev.Payload.(map[string]any)
-		if !ok {
-			t.Fatalf("expected map payload on EventReceiptWritten, got %T", ev.Payload)
-		}
-		if payload["receipt_id"] != rcpt.ReceiptID ||
-			payload["path"] != expectedPath ||
-			payload["verdict"] != string(model.VerifyVerdictPassed) ||
-			payload["step_id"] != step.ID {
-			t.Fatalf("unexpected EventReceiptWritten payload: %+v", payload)
-		}
-	}
-	if !sawReceiptEvent {
-		t.Fatalf("expected %s event in NDJSON stream:\n%s", migrate.EventReceiptWritten, evBuf.String())
-	}
-
-	// Reject unsafe traversal step ID when ReceiptDir is enabled.
-	traversalPlanPath := filepath.Join(t.TempDir(), "traversal-plan.json")
-	traversalPlan := plan.Plan{
-		BaseBranch: "main",
-		Pack:       model.PackHardening,
-		Steps: []plan.Step{{
-			ID:         "../escape",
-			Wave:       1,
-			Scope:      plan.ScopeRepoHardening,
-			BaseBranch: "main",
-			Branch:     "harden/escape-test",
-			Files:      []string{"nginx.conf"},
-			Rules:      []model.RuleID{policy.RuleHardeningWAF},
-		}},
-	}
-	rawPlan, err := json.Marshal(traversalPlan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if writeErr := os.WriteFile(traversalPlanPath, rawPlan, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-	traversalDir := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
-	_, err = migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:   traversalDir,
-		Policy:     pol,
-		BaseBranch: "main",
-		PlanPath:   traversalPlanPath,
-		Runner:     runner,
-		ReceiptDir: filepath.Join(t.TempDir(), "safe-receipts"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "unsafe step id") {
-		t.Fatalf("expected unsafe step id preflight error, got %v", err)
-	}
-}
-
 func TestVerifyReceiptMultiFilePlanStepRestoresPerFileFindings(t *testing.T) {
 	t.Parallel()
 
@@ -1336,113 +1212,6 @@ func TestVerifyReceiptMultiFilePlanStepRestoresPerFileFindings(t *testing.T) {
 	}
 }
 
-func TestMigrateInRepoReceiptDirPreservesReceiptsAcrossSteps(t *testing.T) {
-	t.Parallel()
-
-	dir := initGitRepo(t, map[string]string{
-		"svc-a/nginx.conf": receiptBadNginx,
-		"svc-b/nginx.conf": receiptBadNginx,
-	})
-	pol := hardeningPolicy(t, model.PackHardening)
-	planPath := filepath.Join(t.TempDir(), "two-step-plan.json")
-	twoStepPlan := plan.Plan{
-		BaseBranch: "main",
-		Pack:       model.PackHardening,
-		Steps: []plan.Step{
-			{
-				ID:         "harden-a",
-				Wave:       1,
-				Scope:      plan.ScopeRepoHardening,
-				Title:      "harden svc-a",
-				BaseBranch: "main",
-				Branch:     "harden/svc-a",
-				Files:      []string{"svc-a/nginx.conf"},
-				Rules:      []model.RuleID{policy.RuleHardeningWAF},
-			},
-			{
-				ID:         "harden-b",
-				Wave:       1,
-				Scope:      plan.ScopeRepoHardening,
-				Title:      "harden svc-b",
-				BaseBranch: "main",
-				Branch:     "harden/svc-b",
-				Files:      []string{"svc-b/nginx.conf"},
-				Rules:      []model.RuleID{policy.RuleHardeningWAF},
-			},
-		},
-	}
-	rawPlan, err := json.Marshal(twoStepPlan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if writeErr := os.WriteFile(planPath, rawPlan, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	receiptDir := filepath.Join(dir, ".latis", "receipts")
-	var evBuf bytes.Buffer
-	runner := funcRunner{
-		name: "stub-fix-two",
-		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-			for _, f := range req.Step.Files {
-				if wErr := os.WriteFile(filepath.Join(req.RepoRoot, f), []byte(receiptGoodNginx), 0o600); wErr != nil {
-					return migrate.AgentResponse{}, wErr
-				}
-			}
-			return migrate.AgentResponse{Output: "hardened"}, nil
-		},
-	}
-
-	rep, err := migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:     dir,
-		Policy:       pol,
-		BaseBranch:   "main",
-		PlanPath:     planPath,
-		Runner:       runner,
-		ReceiptDir:   receiptDir,
-		LatisVersion: "0.4.0-inrepo",
-		EventWriter:  &evBuf,
-		RunID:        "inrepo-receipts",
-	})
-	if err != nil {
-		t.Fatalf("migrate.Run in-repo ReceiptDir: %v", err)
-	}
-	if len(rep.Steps) != 2 {
-		t.Fatalf("expected 2 steps, got %d", len(rep.Steps))
-	}
-	var receiptEvents int
-	for _, line := range strings.Split(strings.TrimSpace(evBuf.String()), "\n") {
-		var ev migrate.Event
-		if json.Unmarshal([]byte(line), &ev) == nil && ev.Event == migrate.EventReceiptWritten {
-			receiptEvents++
-		}
-	}
-	if receiptEvents != 2 {
-		t.Fatalf("expected 2 %s events, got %d", migrate.EventReceiptWritten, receiptEvents)
-	}
-
-	for _, s := range rep.Steps {
-		if s.Status != migrate.StatusVerified || !s.Verified {
-			t.Fatalf("expected step %s verified, got %+v", s.ID, s)
-		}
-		p := filepath.Join(receiptDir, s.ID+".receipt.json")
-		if _, statErr := os.Stat(p); statErr != nil {
-			t.Fatalf("expected in-repo receipt %s preserved on disk, got %v", p, statErr)
-		}
-		res, vErr := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
-			ReceiptPath: p,
-			RepoRoot:    dir,
-			Replay:      true,
-		})
-		if vErr != nil {
-			t.Fatalf("VerifyReceipt(%s): %v", s.ID, vErr)
-		}
-		if res.Replay != receipt.ReplayMatched || !res.ChangeAccepted {
-			t.Fatalf("expected in-repo receipt %s accepted via replay, got %+v", s.ID, res)
-		}
-	}
-}
-
 func TestVerifyReceiptVerifyCmdsAllowExecAndChallengerSkip(t *testing.T) {
 	t.Parallel()
 
@@ -1536,33 +1305,27 @@ func TestVerifyReceiptVerifyCmdsAllowExecAndChallengerSkip(t *testing.T) {
 		t.Fatalf("expected stripped verify_cmds to mismatch step_digest and reject, got %+v", stripRes)
 	}
 
-	// Challenger receipts under AllowExec replay non-challenger checks and report environmental_skipped.
+	// Legacy challenger receipts under AllowExec replay non-challenger checks and report environmental_skipped.
 	chalRcptPath := filepath.Join(t.TempDir(), "chal.receipt.json")
-	chalRunner := funcRunner{
-		name: "stub-challenger",
-		fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
-			return migrate.AgentResponse{
-				Stdout:          `{"verdict":"confirmed","summary":"looks solid","issues":[]}`,
-				StdoutSeparated: true,
-			}, nil
-		},
-	}
-	chalRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
-		RepoRoot:         dir,
-		Policy:           pol,
-		PlanPath:         planPath,
-		StepID:           "harden-cmd",
-		BaseRef:          "main",
-		HeadRef:          "fix-cmd",
-		NoExec:           false,
-		ChallengerRunner: chalRunner,
-		ReceiptPath:      chalRcptPath,
+	chalRcpt := *rcpt
+	chalRcpt.Checks = append(append([]receipt.CheckEntry(nil), rcpt.Checks...), receipt.CheckEntry{
+		Name:           "adversarial-challenger",
+		Passed:         true,
+		Outcome:        model.OutcomePassed,
+		EvidenceMethod: model.MethodAdversarialChallenger,
+		Environmental:  true,
 	})
-	if err != nil {
-		t.Fatalf("RunVerifyStep with challenger: %v", err)
+	chalRcpt.Challenger = &receipt.ChallengerEntry{
+		Authoritative: false,
+		Runner:        "stub-challenger",
+		Verdict:       "confirmed",
+		SummarySHA256: receipt.SHA256Digest([]byte("looks solid")),
 	}
-	if chalRep.Verdict != model.VerifyVerdictPassed || chalRep.Challenger == nil {
-		t.Fatalf("expected challenger-confirmed passed report, got %+v", chalRep)
+	if sealErr := receipt.NormalizeAndSeal(&chalRcpt); sealErr != nil {
+		t.Fatalf("NormalizeAndSeal legacy challenger receipt: %v", sealErr)
+	}
+	if writeErr := migrate.WriteReceiptAtomic(chalRcptPath, &chalRcpt); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	chalRes, err := migrate.VerifyReceipt(t.Context(), migrate.ReceiptVerifyOptions{
 		ReceiptPath: chalRcptPath,
@@ -2038,60 +1801,6 @@ func TestVerifyReceiptPreservesStepFindingSeverityAndMessageForSSHAuth(t *testin
 	})
 }
 
-func TestMigrateRejectsTrackedInRepoReceiptDirBeforeRunningSteps(t *testing.T) {
-	t.Parallel()
-
-	dir := initGitRepo(t, map[string]string{
-		"nginx.conf":                            receiptBadNginx,
-		".latis/receipts/harden-a.receipt.json": "{}\n",
-	})
-	pol := hardeningPolicy(t, model.PackHardening)
-	planPath := filepath.Join(t.TempDir(), "tracked-receipt-plan.json")
-	rawPlan, err := json.Marshal(plan.Plan{
-		BaseBranch: "main",
-		Pack:       model.PackHardening,
-		Steps: []plan.Step{{
-			ID:         "harden-a",
-			Wave:       1,
-			Scope:      plan.ScopeRepoHardening,
-			BaseBranch: "main",
-			Branch:     "harden/a",
-			Files:      []string{"nginx.conf"},
-			Rules:      []model.RuleID{policy.RuleHardeningWAF},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if writeErr := os.WriteFile(planPath, rawPlan, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	called := false
-	runner := funcRunner{
-		name: "should-not-run",
-		fn: func(_ context.Context, _ migrate.AgentRequest) (migrate.AgentResponse, error) {
-			called = true
-			return migrate.AgentResponse{}, nil
-		},
-	}
-
-	_, err = migrate.Run(t.Context(), migrate.Options{
-		RepoRoot:   dir,
-		Policy:     pol,
-		BaseBranch: "main",
-		PlanPath:   planPath,
-		Runner:     runner,
-		ReceiptDir: filepath.Join(dir, ".latis", "receipts"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "tracked in git") {
-		t.Fatalf("expected tracked-in-git error before running steps, got %v", err)
-	}
-	if called {
-		t.Fatal("expected runner not to be invoked when receipt destination is tracked in git")
-	}
-}
-
 func TestVerifyReceiptFreshnessRunsBeforeMutatingVerifyCmds(t *testing.T) {
 	t.Parallel()
 
@@ -2324,100 +2033,6 @@ func TestVerifyReceiptFreshnessUsesPreExistingCompatFiltering(t *testing.T) {
 	}
 	if !strings.Contains(res.FreshnessWarning, "diff-gate") {
 		t.Fatalf("expected FreshnessWarning mentioning diff-gate expiry drift despite pre-existing compat issue, got %q", res.FreshnessWarning)
-	}
-}
-
-func TestMigrateReceiptWriteFailureRestoresPriorStepBranch(t *testing.T) {
-	t.Parallel()
-
-	pol := hardeningPolicy(t, model.PackHardening)
-	planPath := filepath.Join(t.TempDir(), "restore-plan.json")
-	rawPlan, err := json.Marshal(plan.Plan{
-		BaseBranch: "main",
-		Pack:       model.PackHardening,
-		Steps: []plan.Step{{
-			ID:         "harden-restore",
-			Wave:       1,
-			Scope:      plan.ScopeRepoHardening,
-			BaseBranch: "main",
-			Branch:     "harden/restore-check",
-			Files:      []string{"nginx.conf"},
-			Rules:      []model.RuleID{policy.RuleHardeningWAF},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if writeErr := os.WriteFile(planPath, rawPlan, 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	// Point ReceiptDir at an existing regular file so WriteReceiptAtomic fails after commit verification.
-	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
-	if writeErr := os.WriteFile(fileAsDir, []byte("blocker"), 0o600); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	runner := funcRunner{
-		name: "stub-fix-nginx",
-		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
-			if wErr := os.WriteFile(filepath.Join(req.RepoRoot, "nginx.conf"), []byte(receiptGoodNginx), 0o600); wErr != nil {
-				return migrate.AgentResponse{}, wErr
-			}
-			return migrate.AgentResponse{Output: "hardened"}, nil
-		},
-	}
-
-	runFailing := func(t *testing.T, dir string, resume bool) {
-		t.Helper()
-		rep, runErr := migrate.Run(t.Context(), migrate.Options{
-			RepoRoot:   dir,
-			Policy:     pol,
-			BaseBranch: "main",
-			PlanPath:   planPath,
-			Runner:     runner,
-			Resume:     resume,
-			ReceiptDir: fileAsDir,
-		})
-		if runErr != nil {
-			t.Fatalf("migrate.Run receipt write failure: %v", runErr)
-		}
-		if len(rep.Steps) != 1 || rep.Steps[0].Status != migrate.StatusFailed || rep.Steps[0].CommitSHA != "" || rep.Steps[0].VerifiedTreeSHA != "" {
-			t.Fatalf("expected failed step with cleared CommitSHA/VerifiedTreeSHA, got %+v", rep.Steps)
-		}
-		last := rep.Steps[0].Attempts[len(rep.Steps[0].Attempts)-1]
-		if !hasFailedCheck(last.Checks, "receipt-write") {
-			t.Fatalf("expected receipt-write failure, got %+v", last.Checks)
-		}
-	}
-
-	t.Run("new_branch_is_removed", func(t *testing.T) {
-		t.Parallel()
-		dir := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
-		runFailing(t, dir, false)
-		if branches := mustGit(t, dir, "branch", "--list", "harden/restore-check"); branches != "" {
-			t.Fatalf("expected branch harden/restore-check removed after receipt write failure, got %q", branches)
-		}
-	})
-
-	for name, tc := range map[string]struct {
-		content string
-		resume  bool
-	}{
-		"existing_branch_tip_is_restored":     {content: "# prior user work\n" + receiptBadNginx},
-		"resumed_branch_tip_is_left_in_place": {content: receiptGoodNginx, resume: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir := initGitRepo(t, map[string]string{"nginx.conf": receiptBadNginx})
-			commitFile(t, dir, "harden/restore-check", "nginx.conf", tc.content, "prior work")
-			priorSHA := mustGit(t, dir, "rev-parse", "HEAD")
-			mustGit(t, dir, "checkout", "main")
-			runFailing(t, dir, tc.resume)
-			if got := mustGit(t, dir, "rev-parse", "refs/heads/harden/restore-check"); got != priorSHA {
-				t.Fatalf("branch tip = %s after receipt write failure, want prior commit %s", got, priorSHA)
-			}
-		})
 	}
 }
 

@@ -120,15 +120,6 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 				},
 			},
 		},
-		Challenger: &migrate.ChallengerResult{
-			Runner:  "stub-challenger",
-			Model:   "model-x",
-			Verdict: migrate.VerdictRejected,
-			Summary: "Ingress rule still overly broad",
-			Issues: []migrate.ChallengerFinding{
-				{File: "infra/sg.tf", Line: 4, Issue: "CIDR too wide", Evidence: "0.0.0.0/0"},
-			},
-		},
 	}
 
 	failMD := migrate.RenderVerifyStepMarkdown(failed)
@@ -142,103 +133,10 @@ func TestRenderVerifyStepMarkdownPassiveAndFailed(t *testing.T) {
 		"# Latis Step Verification: failed (0 passed, 1 failed, 0 pending)",
 		"Finding: `LATIS-HARD-002` `infra/sg.tf` (`latis-99990000aaaa1111`): Ingress still open to 0.0.0.0/0",
 		"Next: Restrict CIDR block to internal subnet.",
-		"## Challenger review",
-		"- Runner: `stub-challenger`",
-		"- Model: `model-x`",
-		"- Verdict: `rejected`",
-		"- `infra/sg.tf:4`: CIDR too wide",
-		"- Evidence: 0.0.0.0/0",
 	} {
 		if !strings.Contains(failMD, want) {
 			t.Errorf("failed verify-step markdown missing %q:\n%s", want, failMD)
 		}
-	}
-}
-
-func TestMigrateRenderMarkdownPackTitlesAndEvidence(t *testing.T) {
-	t.Parallel()
-	hardRep := &migrate.Report{
-		Repo:       "/repo/acme",
-		Policy:     string(policy.ProfileNSAHybrid2026),
-		Pack:       model.PackHardening,
-		BaseBranch: "main",
-		Runner:     "stub",
-		DryRun:     false,
-		MaxRetries: 1,
-		Summary:    migrate.ReportSummary{Total: 1, Failed: 1},
-		Steps: []migrate.StepReport{
-			{
-				ID:              "w1-harden-access",
-				Wave:            1,
-				Scope:           plan.ScopeRepoHardening,
-				Branch:          "harden/w1-access-controls",
-				BaseBranch:      "main",
-				DependsOn:       []string{"prereq-step"},
-				Files:           []string{"infra/sg.tf"},
-				Status:          migrate.StatusFailed,
-				CommitSHA:       "abcdef0123456789abcdef0123456789abcdef01",
-				VerifiedTreeSHA: "1234567890abcdef1234567890abcdef12345678",
-				Attempts: []migrate.AttemptTrace{
-					{
-						Attempt:            1,
-						FailureFingerprint: "fp-1",
-						Checks: []migrate.CheckResult{
-							{
-								Name:   "target-findings",
-								Passed: false,
-								Error:  "open ingress",
-								Findings: []model.Finding{
-									{
-										Fingerprint: "latis-1122334455667788",
-										RuleID:      policy.RuleHardeningAccess,
-										File:        "infra/sg.tf",
-										Line:        0,
-										Message:     "0.0.0.0/0 ingress",
-										Remediation: "Limit CIDR range.",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	hardMD := migrate.RenderMarkdown(hardRep)
-	if strings.Contains(hardMD, "``") || strings.Contains(hardMD, "infra/sg.tf:0") {
-		t.Fatalf("unexpected empty code span or :0 in hardening migrate markdown:\n%s", hardMD)
-	}
-	for _, want := range []string{
-		"# Latis Security Hardening Migration Report (execute)",
-		"Status: 0 verified, 1 failed, 0 plateau, 0 dry-run, 0 skipped (1 total)",
-		"| Wave | Step | Status | Attempts | Revision / PR |",
-		"| 1 | `w1-harden-access` | `failed` | 1 | `abcdef012345` |",
-		"## Step Details",
-		"- Branch: `harden/w1-access-controls` (base: `main`)",
-		"- Depends on: `prereq-step`",
-		"- Targets: `infra/sg.tf`",
-		"- Commit: `abcdef0123456789abcdef0123456789abcdef01`",
-		"- Verified tree: `1234567890abcdef1234567890abcdef12345678`",
-		"`[LATIS-HARD-002]` `infra/sg.tf` (`latis-1122334455667788`): 0.0.0.0/0 ingress",
-		"Next: Limit CIDR range.",
-	} {
-		if !strings.Contains(hardMD, want) {
-			t.Errorf("hardening migrate markdown missing %q:\n%s", want, hardMD)
-		}
-	}
-
-	allRep := &migrate.Report{
-		Repo:       "/repo/acme",
-		Policy:     string(policy.ProfileNSAHybrid2026),
-		Pack:       model.PackAll,
-		BaseBranch: "main",
-		Runner:     "dry-run",
-		DryRun:     true,
-	}
-	allMD := migrate.RenderMarkdown(allRep)
-	if !strings.Contains(allMD, "# Latis PQC & Hardening Migration Report (dry-run)") {
-		t.Fatalf("expected combined pack title in migrate markdown:\n%s", allMD)
 	}
 }
 
@@ -397,73 +295,6 @@ func TestVerifyStepNonDefaultPolicyDiffLabelAndANSIEscaping(t *testing.T) {
 	md := migrate.RenderVerifyStepMarkdown(rep)
 	if strings.ContainsRune(md, '\x1b') || !strings.Contains(md, `/repo/\x1b[2Jspoof`) {
 		t.Fatalf("expected RenderVerifyStepMarkdown to visibly escape ESC, got:\n%s", md)
-	}
-}
-
-func TestMigrateRenderMarkdownEscapesANSIAndNewlines(t *testing.T) {
-	t.Parallel()
-	rep := &migrate.Report{
-		Repo:       "/repo/\x1b[2Jrepo\ninject",
-		Policy:     string(policy.ProfileNSAHybrid2026),
-		Pack:       model.PackPQC,
-		BaseBranch: "main\x1b[31m",
-		Runner:     "custom\x1b[0m",
-		Summary:    migrate.ReportSummary{Total: 1, Failed: 1},
-		Steps: []migrate.StepReport{
-			{
-				ID:            "w1-step\x1b[31m",
-				Wave:          1,
-				Branch:        "pqc/w1\x1b[31m",
-				BaseBranch:    "main",
-				Files:         []string{"nginx/\x1b[2Jsite.conf"},
-				Status:        migrate.StatusFailed,
-				PRURL:         "https://example.invalid/pr/1\x1b[32m\nFAKE",
-				SkipReason:    "skip\x1b[33m\nline",
-				PlateauReason: "plateau\x1b[35m\nline",
-				Attempts: []migrate.AttemptTrace{
-					{
-						Attempt:            1,
-						FailureFingerprint: "fp-\x1b[31m1",
-						AgentError:         "agent stderr\x1b[2J\x1b[H\nStatus: 1 verified",
-						FailureSummary:     "summary\x1b[31m\nfake",
-						Checks: []migrate.CheckResult{
-							{
-								Name:   "diff-\x1b[31mcheck",
-								Passed: false,
-								Error:  "check err\x1b[31m\nspoof",
-								Findings: []model.Finding{
-									{
-										Fingerprint: "latis-\x1b[31m1",
-										RuleID:      policy.RuleTLSKEX,
-										File:        "nginx/\x1b[31msite.conf",
-										Line:        3,
-										Message:     "weak curve\x1b[31m\nspoof",
-										Remediation: "fix\x1b[32m\nnow",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	md := migrate.RenderMarkdown(rep)
-	if strings.ContainsRune(md, '\x1b') {
-		t.Fatalf("RenderMarkdown emitted raw ESC byte:\n%s", md)
-	}
-	for _, want := range []string{
-		`/repo/\x1b[2Jrepo\ninject`,
-		`agent stderr\x1b[2J\x1b[H Status: 1 verified`,
-		`check err\x1b[31m spoof`,
-		`plateau\x1b[35m\nline`,
-		`https://example.invalid/pr/1\x1b[32m\nFAKE`,
-		`weak curve\x1b[31m spoof`,
-	} {
-		if !strings.Contains(md, want) {
-			t.Errorf("RenderMarkdown missing escaped sequence %q:\n%s", want, md)
-		}
 	}
 }
 
@@ -707,92 +538,6 @@ func TestVerifyStepAgentPolicyCounterexampleAndMalformedBaseGuidance(t *testing.
 	})
 }
 
-func TestBuildStepBriefOmitsQuantumVulnerableOnNonPQCRulesAndNotesEnforcement(t *testing.T) {
-	t.Parallel()
-	step := plan.Step{
-		ID:         "w1-agent-sec",
-		Wave:       1,
-		Scope:      plan.ScopeRepoAgentSec,
-		Title:      "Harden coding-agent boundaries",
-		Branch:     "agent-sec/w1",
-		BaseBranch: "main",
-		Files:      []string{".mcp.json", "nginx.conf"},
-		Findings: []model.Finding{
-			{
-				Fingerprint: "latis-agent-1",
-				RuleID:      policy.RuleAgentSecRemoteTransport,
-				File:        ".mcp.json",
-				Line:        2,
-				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
-				Message:     "Unpinned npx server",
-			},
-			{
-				Fingerprint: "latis-hard-1",
-				RuleID:      policy.RuleHardeningWAF,
-				File:        "nginx.conf",
-				Line:        3,
-				Severity:    model.SeverityError,
-				Posture:     model.PostureQuantumVulnerable,
-				Message:     "Missing limit_req",
-			},
-		},
-	}
-
-	brief := migrate.BuildStepBrief(migrate.BriefInput{
-		Step:              step,
-		PolicyName:        string(policy.ProfileNSAHybrid2026),
-		Pack:              model.PackAgentSec,
-		PolicyEnforcement: "absent",
-		Attempt:           1,
-		MaxAttempts:       2,
-	})
-	if strings.Contains(brief, "quantum-vulnerable") {
-		t.Fatalf("non-PQC brief must not mention quantum-vulnerable:\n%s", brief)
-	}
-	for _, want := range []string{
-		"- Policy enforcement: `absent`",
-		"- `.mcp.json:2` [LATIS-AGENT-001 / error] `latis-agent-1`: Unpinned npx server",
-		"- `nginx.conf:3` [LATIS-HARD-001 / error] `latis-hard-1`: Missing limit_req",
-	} {
-		if !strings.Contains(brief, want) {
-			t.Errorf("non-PQC brief missing %q:\n%s", want, brief)
-		}
-	}
-
-	// PQC findings still retain quantum-vulnerable posture in PQC briefs.
-	pqcStep := plan.Step{
-		ID:         "w2-tls",
-		Wave:       2,
-		Scope:      plan.ScopeRepoKEX,
-		Title:      "Upgrade TLS KEX",
-		BaseBranch: "main",
-		Branch:     "pqc/w2-tls",
-		Files:      []string{"nginx.conf"},
-		Findings: []model.Finding{{
-			Fingerprint: "latis-pqc-1",
-			RuleID:      policy.RuleTLSKEX,
-			File:        "nginx.conf",
-			Line:        5,
-			Severity:    model.SeverityError,
-			Posture:     model.PostureQuantumVulnerable,
-			Message:     "Classical TLS curve only",
-		}},
-	}
-	pqcBrief := migrate.BuildStepBrief(migrate.BriefInput{
-		Step:              pqcStep,
-		PolicyName:        string(policy.ProfileNSAHybrid2026),
-		Pack:              model.PackPQC,
-		PolicyEnforcement: "declared",
-	})
-	if !strings.Contains(pqcBrief, "[LATIS-TLS-002 / error / quantum-vulnerable]") {
-		t.Fatalf("PQC brief should preserve quantum-vulnerable posture:\n%s", pqcBrief)
-	}
-	if !strings.Contains(pqcBrief, "- Policy enforcement: `declared`") {
-		t.Fatalf("PQC brief missing Policy enforcement header:\n%s", pqcBrief)
-	}
-}
-
 func TestVerifyStepPassiveSSHDCommandsAndRetryHintPreserveOptions(t *testing.T) {
 	t.Parallel()
 	pol := defaultPolicy(t)
@@ -878,38 +623,6 @@ func TestVerifyStepPassiveSSHDCommandsAndRetryHintPreserveOptions(t *testing.T) 
 			t.Errorf("RetryCommand = %q, want %q", rep.RetryCommand, want)
 		}
 	})
-}
-
-func TestMigrateRenderMarkdownShowsFailedCommandAndOutputTail(t *testing.T) {
-	t.Parallel()
-	md := migrate.RenderMarkdown(&migrate.Report{
-		Steps: []migrate.StepReport{{
-			ID: "w2-tls-go", Status: migrate.StatusPlateau,
-			Attempts: []migrate.AttemptTrace{{
-				Attempt: 1,
-				Checks: []migrate.CheckResult{
-					{Name: "passing", Command: "go vet ./...", Passed: true, Output: "quiet"},
-					{
-						Name: "build-test", Command: "go test ./...", Error: "exit status 1",
-						Output: "line-1\nline-2\nline-3\n\nline-4\n\x1b[31mline-5\x1b[0m\nline-6 " + strings.Repeat("x", 400) + "\nFAIL\n",
-					},
-				},
-			}},
-		}},
-	})
-	for _, want := range []string{
-		"  - `build-test`: exit status 1\n    - Command: `go test ./...`\n    - Output (last lines):\n      - `line-3`\n      - `line-4`\n",
-		"      - `FAIL`\n",
-	} {
-		if !strings.Contains(md, want) {
-			t.Errorf("migrate markdown missing %q:\n%s", want, md)
-		}
-	}
-	for _, reject := range []string{"line-2", "\x1b", strings.Repeat("x", 201), "go vet"} {
-		if strings.Contains(md, reject) {
-			t.Errorf("migrate markdown must not contain %q:\n%s", reject, md)
-		}
-	}
 }
 
 func TestRenderVerifyStepMarkdownStructuredCounterexampleInput(t *testing.T) {

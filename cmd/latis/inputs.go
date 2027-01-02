@@ -90,22 +90,6 @@ func sameOutputPath(a, b string) bool {
 	return resolveProspectivePath(a, 40) == resolveProspectivePath(b, 40)
 }
 
-// dedupeInputFiles drops paths that resolve to an already listed file, keeping the first
-// spelling, and returns the dropped ones.
-func dedupeInputFiles(paths []string) (unique, dropped []string) {
-	seen := make(map[string]bool, len(paths))
-	for _, p := range paths {
-		key := resolveProspectivePath(p, 40)
-		if seen[key] {
-			dropped = append(dropped, p)
-			continue
-		}
-		seen[key] = true
-		unique = append(unique, p)
-	}
-	return unique, dropped
-}
-
 // isGitRefError reports whether err means the requested refs or range could not be resolved,
 // as opposed to a failure while evaluating them.
 func isGitRefError(err error) bool {

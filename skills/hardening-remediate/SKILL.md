@@ -9,7 +9,7 @@ Work inside one wave step from Latis hardening plan output, replace weak or miss
 
 ## Rules
 
-1. Start from deterministic facts before editing code. Generate or read the wave plan with `latis plan . --pack hardening --base main --json=false` (or preview briefs with `latis migrate . --pack hardening --dry-run`). Follow the stacked waves and `depends_on` edges: Wave 1 (`harden/w1-access-controls`), Wave 2 (`harden/w2-edge-waf-ratelimit` and `harden/w2-api-schema`), and Wave 3 live exposure drift verification.
+1. Start from deterministic facts before editing code. Generate or read the wave plan with `latis plan . --pack hardening --base main --json=false`. Follow the stacked waves and `depends_on` edges: Wave 1 (`harden/w1-access-controls`), Wave 2 (`harden/w2-edge-waf-ratelimit` and `harden/w2-api-schema`), and Wave 3 live exposure drift verification.
 2. Compare failing targets against passing hardened control cases in the same repository when available, and stay scoped to the step's target files.
 3. Never fix a finding by deleting the resource, listener, server block, endpoint, or request schema, moving a public listener to loopback, or adding masking exemptions (`latis-exempt`, `pqc-exempt`, or silent `.latis/feedback.json` waivers).
 4. Replace weak controls with explicit positive enforcement matching repository conventions:
