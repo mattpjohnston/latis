@@ -504,6 +504,97 @@ func TestCompareTofuUnmodeledSecurityResourceUnknown(t *testing.T) {
 	}
 }
 
+func TestCompareTofuUnmodeledResourcesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	unmodeledCases := []struct {
+		name    string
+		rc      map[string]any
+		wantKey string
+	}{
+		{
+			name: "aws_redshift_cluster_public_and_unencrypted",
+			rc: makeResourceChange(
+				"aws_redshift_cluster.analytics", "aws_redshift_cluster", []string{"update"},
+				map[string]any{"publicly_accessible": false, "encrypted": true},
+				map[string]any{"publicly_accessible": true, "encrypted": false},
+				nil,
+			),
+			wantKey: "unmodeled_security_resource:aws_redshift_cluster",
+		},
+		{
+			name: "aws_sqs_queue_policy_change",
+			rc: makeResourceChange(
+				"aws_sqs_queue.jobs", "aws_sqs_queue", []string{"update"},
+				map[string]any{"name": "jobs", "policy": ""},
+				map[string]any{"name": "jobs", "policy": `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"sqs:*","Resource":"*"}]}`},
+				nil,
+			),
+			wantKey: "unmodeled_security_resource:aws_sqs_queue",
+		},
+		{
+			name: "aws_sns_topic_kms_removed",
+			rc: makeResourceChange(
+				"aws_sns_topic.alerts", "aws_sns_topic", []string{"update"},
+				map[string]any{"name": "alerts", "kms_master_key_id": "alias/aws/sns"},
+				map[string]any{"name": "alerts", "kms_master_key_id": ""},
+				nil,
+			),
+			wantKey: "unmodeled_security_resource:aws_sns_topic",
+		},
+	}
+
+	for _, tc := range unmodeledCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := tofudiff.ComparePlanBytes(mustPlanJSON(t, makeSinglePlan(tc.rc)), tofudiff.Options{})
+			if res.Outcome != model.OutcomeUnknown || res.ReasonCode != model.ReasonUnsupportedSemantics {
+				t.Fatalf("%s: expected unknown/unsupported_semantics, got (%s, %s) summary=%q", tc.name, res.Outcome, res.ReasonCode, res.Summary)
+			}
+			if res.Obligation.Coverage.CompleteForScope || !slices.Contains(res.Unsupported, tc.wantKey) {
+				t.Fatalf("%s: expected incomplete coverage containing %q, got complete=%t unsupported=%+v", tc.name, tc.wantKey, res.Obligation.Coverage.CompleteForScope, res.Unsupported)
+			}
+		})
+	}
+
+	t.Run("unchanged_unmodeled_resource_does_not_taint_proven_change", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(
+			makeResourceChange(
+				"aws_sqs_queue.unchanged", "aws_sqs_queue", []string{"no-op"},
+				map[string]any{"name": "jobs"},
+				map[string]any{"name": "jobs"},
+				nil,
+			),
+			makeResourceChange(
+				"aws_security_group.web", "aws_security_group", []string{"update"},
+				map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"0.0.0.0/0"}}}},
+				map[string]any{"ingress": []any{map[string]any{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": []any{"10.0.0.0/8"}}}},
+				nil,
+			),
+		)
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven || !res.Obligation.Coverage.CompleteForScope {
+			t.Fatalf("expected proven/complete when unmodeled resource is unchanged, got %+v", res)
+		}
+	})
+
+	t.Run("known_benign_utility_resources_remain_proven", func(t *testing.T) {
+		t.Parallel()
+		plan := makeSinglePlan(
+			makeResourceChange("terraform_data.d", "terraform_data", []string{"create"}, nil, map[string]any{"input": "a"}, map[string]any{"id": true}),
+			makeResourceChange("null_resource.n", "null_resource", []string{"create"}, nil, map[string]any{"triggers": map[string]any{"k": "v"}}, nil),
+			makeResourceChange("random_id.r", "random_id", []string{"create"}, nil, map[string]any{"byte_length": 8}, map[string]any{"hex": true}),
+			makeResourceChange("time_sleep.s", "time_sleep", []string{"create"}, nil, map[string]any{"create_duration": "1s"}, nil),
+			makeResourceChange("local_file.f", "local_file", []string{"create"}, nil, map[string]any{"filename": "out.txt"}, nil),
+		)
+		res := tofudiff.ComparePlanBytes(mustPlanJSON(t, plan), tofudiff.Options{})
+		if res.Outcome != model.OutcomeProven || !res.Obligation.Coverage.CompleteForScope {
+			t.Fatalf("expected benign utility resources to stay proven/complete, got %+v", res)
+		}
+	})
+}
+
 func TestCompareTofuTwoPlansAndGitRange(t *testing.T) {
 	t.Parallel()
 

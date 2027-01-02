@@ -141,18 +141,18 @@ func TestHardeningPolicyCustomOverrides(t *testing.T) {
 func TestHardeningPolicyAuditScopeKey(t *testing.T) {
 	t.Parallel()
 
-	// Default PQC and unset pack keep the bare profile name even with hardening overrides.
+	// Default PQC and unset pack ignore hardening overrides in their versioned scope key.
 	pqc, err := policy.Default("")
 	if err != nil {
 		t.Fatalf("policy.Default: %v", err)
 	}
 	pqc.HardeningSensitivePaths = []string{"/vault"}
-	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026" {
-		t.Fatalf("PQC AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026")
+	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026+pqc-v2" {
+		t.Fatalf("PQC AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026+pqc-v2")
 	}
 	pqc.Pack = ""
-	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026" {
-		t.Fatalf("unset-pack AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026")
+	if got := pqc.AuditScopeKey(); got != "nsa-hybrid-2026+pqc-v2" {
+		t.Fatalf("unset-pack AuditScopeKey with hardening override = %q, want %q", got, "nsa-hybrid-2026+pqc-v2")
 	}
 
 	// Default PackHardening and PackAll keep legacy keys; zero-value and normalized equivalents match.
@@ -167,8 +167,8 @@ func TestHardeningPolicyAuditScopeKey(t *testing.T) {
 
 	allDef := hardDef
 	allDef.Pack = model.PackAll
-	if got := allDef.AuditScopeKey(); got != "nsa-hybrid-2026+all-v4" {
-		t.Fatalf("default all AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+all-v4")
+	if got := allDef.AuditScopeKey(); got != "nsa-hybrid-2026+all-v5" {
+		t.Fatalf("default all AuditScopeKey = %q, want %q", got, "nsa-hybrid-2026+all-v5")
 	}
 
 	zeroHard := policy.Policy{Profile: policy.ProfileNSAHybrid2026, Pack: model.PackHardening}
@@ -213,8 +213,8 @@ func TestHardeningPolicyAuditScopeKey(t *testing.T) {
 		allVariant := cp
 		allVariant.Pack = model.PackAll
 		allKey := allVariant.AuditScopeKey()
-		if !strings.HasPrefix(allKey, "nsa-hybrid-2026+all-v4+cfg-") {
-			t.Fatalf("variant %s (all): AuditScopeKey = %q, want +all-v4+cfg- suffix", v.name, allKey)
+		if !strings.HasPrefix(allKey, "nsa-hybrid-2026+all-v5+cfg-") {
+			t.Fatalf("variant %s (all): AuditScopeKey = %q, want +all-v5+cfg- suffix", v.name, allKey)
 		}
 	}
 }

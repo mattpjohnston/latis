@@ -291,7 +291,7 @@ func evaluatePairs(
 	st := newDiffState(strings.TrimSpace(opts.ObligationID))
 	for _, pair := range pairs {
 		if !compareModeledResource(pair, st) {
-			if isSecurityRelevantResourceType(pair.Type) && resourceChanged(pair) {
+			if !isKnownBenignUtilityResourceType(pair.Type) && resourceChanged(pair) {
 				st.addUnsupported("unmodeled_security_resource:"+pair.Type, false)
 			}
 		}

@@ -310,6 +310,13 @@ func verifyTLSKEXRemediation(
 		return ""
 	}
 
+	base := strings.ToLower(path.Base(rel))
+	if base == "go.mod" || strings.HasPrefix(base, "dockerfile") {
+		// Removing a GODEBUG ML-KEM disablement from go.mod or Dockerfile only
+		// needs valid manifest structure without an effective disablement.
+		return verifyManifestStructure(rel, headBytes)
+	}
+
 	switch ext {
 	case ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx":
 		// Removing a legacy ecdhCurve override lets OpenSSL 3.5's ML-KEM default take effect,

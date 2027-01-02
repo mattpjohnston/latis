@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
+	"github.com/mattpjohnston/latis/internal/scanner"
 	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
@@ -2534,6 +2535,167 @@ func TestBaseCompatFingerprintsSkipsIgnoredPathsAndSymlinks(t *testing.T) {
 		}
 		if rep.Verdict != model.VerifyVerdictFailed || !hasFailedDiff(rep.Checks) {
 			t.Fatalf("expected verify-step to FAIL on newly introduced LATIS-COMPAT-001 (120000 symlink must be ignored), got verdict=%s checks=%+v", rep.Verdict, rep.Checks)
+		}
+	})
+}
+
+func TestVerifyStepManifestGODEBUGRemediationPlanToVerify(t *testing.T) {
+	t.Parallel()
+	pol := defaultPolicy(t)
+
+	findCheck := func(checks []migrate.CheckResult, name string) (migrate.CheckResult, bool) {
+		for _, c := range checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return migrate.CheckResult{}, false
+	}
+
+	t.Run("dockerfile_godebug_override_plan_to_verify_step_passes_and_gutted_fails", func(t *testing.T) {
+		t.Parallel()
+		repo := initGitRepo(t, map[string]string{
+			"Dockerfile": "FROM golang:1.24\nENV GODEBUG=tlsmlkem=0\n",
+		})
+		scanRes, err := scanner.ScanRepo(t.Context(), repo, pol)
+		if err != nil {
+			t.Fatalf("ScanRepo: %v", err)
+		}
+		remPlan := plan.Build(scanRes, "main")
+		if len(remPlan.Steps) != 1 || remPlan.Steps[0].ID != "w1-runtime-floors" {
+			t.Fatalf("expected single w1-runtime-floors step for Dockerfile GODEBUG override, got %+v", remPlan.Steps)
+		}
+		planBytes, err := json.Marshal(remPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planFile := filepath.Join(t.TempDir(), "plan.json")
+		if err = os.WriteFile(planFile, planBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		commitFile(t, repo, "pqc/w1-runtime-floors", "Dockerfile", "FROM golang:1.24\n", "remove GODEBUG tlsmlkem=0")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(Dockerfile fixed): %v", err)
+		}
+		if rep.Verdict != model.VerifyVerdictPassed {
+			t.Fatalf("expected Dockerfile remediation to PASS under --no-exec, got verdict=%s checks=%+v", rep.Verdict, rep.Checks)
+		}
+		if ti, ok := findCheck(rep.Checks, "target-integrity"); !ok || !ti.Passed {
+			t.Fatalf("expected target-integrity pass, got %+v", rep.Checks)
+		}
+
+		// Whitespace before a second key (`tlsmlkem=0, tlsmlkem=1`) leaves Go's
+		// first tlsmlkem=0 setting active, so verification MUST fail.
+		commitFile(t, repo, "pqc/w1-spaced-override", "Dockerfile", "FROM golang:1.24\nENV GODEBUG=\"tlsmlkem=0, tlsmlkem=1\"\n", "ineffective spaced GODEBUG override")
+		spacedRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(Dockerfile spaced override): %v", err)
+		}
+		if spacedRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected spaced GODEBUG override Dockerfile to FAIL, got verdict=%s checks=%+v", spacedRep.Verdict, spacedRep.Checks)
+		}
+		if ti, ok := findCheck(spacedRep.Checks, "target-integrity"); !ok || ti.Passed {
+			t.Fatalf("expected target-integrity failure on spaced GODEBUG override Dockerfile, got %+v", spacedRep.Checks)
+		}
+
+		// Backslash line continuation splitting GODEBUG across lines still disables ML-KEM
+		// in BuildKit and MUST fail verification.
+		commitFile(t, repo, "pqc/w1-continued-disable", "Dockerfile", "FROM golang:1.24\nENV GODEBUG=\"x509sha1=1,\\\ntlsmlkem=0\"\n", "continued GODEBUG disablement")
+		contRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(Dockerfile continued disable): %v", err)
+		}
+		if contRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected continued GODEBUG disablement Dockerfile to FAIL, got verdict=%s checks=%+v", contRep.Verdict, contRep.Checks)
+		}
+		if ti, ok := findCheck(contRep.Checks, "target-integrity"); !ok || ti.Passed {
+			t.Fatalf("expected target-integrity failure on continued GODEBUG disablement Dockerfile, got %+v", contRep.Checks)
+		}
+
+		// Gutting the Dockerfile (removing FROM) must still fail target-integrity.
+		commitFile(t, repo, "pqc/w1-gutted", "Dockerfile", "# empty\n", "gut dockerfile")
+		gutRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(Dockerfile gutted): %v", err)
+		}
+		if gutRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected gutted Dockerfile to FAIL, got verdict=%s checks=%+v", gutRep.Verdict, gutRep.Checks)
+		}
+		if ti, ok := findCheck(gutRep.Checks, "target-integrity"); !ok || ti.Passed {
+			t.Fatalf("expected target-integrity failure on gutted Dockerfile, got %+v", gutRep.Checks)
+		}
+	})
+
+	t.Run("gomod_godebug_override_plan_to_verify_step_passes_integrity_and_gutted_fails", func(t *testing.T) {
+		t.Parallel()
+		repo := initGitRepo(t, map[string]string{
+			"go.mod":  "module example.invalid/modfix\n\ngo 1.24\n\ngodebug tlsmlkem=0\n",
+			"main.go": "package main\n\nfunc main() {}\n",
+		})
+		scanRes, err := scanner.ScanRepo(t.Context(), repo, pol)
+		if err != nil {
+			t.Fatalf("ScanRepo: %v", err)
+		}
+		remPlan := plan.Build(scanRes, "main")
+		if len(remPlan.Steps) != 1 || remPlan.Steps[0].ID != "w1-runtime-floors" {
+			t.Fatalf("expected single w1-runtime-floors step for go.mod GODEBUG override, got %+v", remPlan.Steps)
+		}
+		planBytes, err := json.Marshal(remPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planFile := filepath.Join(t.TempDir(), "plan.json")
+		if err = os.WriteFile(planFile, planBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		commitFile(t, repo, "pqc/w1-runtime-floors", "go.mod", "module example.invalid/modfix\n\ngo 1.24\n", "remove godebug tlsmlkem=0")
+		rep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(go.mod fixed): %v", err)
+		}
+		// Under --no-exec, go.mod's w1-runtime-floors schedules `go build ./...` (exec_disabled -> review_required),
+		// while target-integrity, target-findings, and latis-diff MUST all pass with zero failed checks.
+		if rep.Verdict != model.VerifyVerdictReviewRequired {
+			t.Fatalf("expected go.mod remediation under --no-exec to return review_required (pending go build), got verdict=%s checks=%+v", rep.Verdict, rep.Checks)
+		}
+		for _, chkName := range []string{"target-integrity", "target-findings", "latis-diff"} {
+			if chk, ok := findCheck(rep.Checks, chkName); !ok || !chk.Passed {
+				t.Fatalf("expected %s to PASS on fixed go.mod, got %+v", chkName, rep.Checks)
+			}
+		}
+
+		// Gutting go.mod (missing module/go directive) must fail target-integrity.
+		commitFile(t, repo, "pqc/w1-gutted", "go.mod", "// gutted\n", "gut go.mod")
+		gutRep, err := migrate.RunVerifyStep(t.Context(), migrate.VerifyStepOptions{
+			RepoRoot: repo, Policy: pol, PlanPath: planFile, StepID: "w1-runtime-floors",
+			BaseRef: "main", HeadRef: "HEAD", NoExec: true,
+		})
+		if err != nil {
+			t.Fatalf("RunVerifyStep(go.mod gutted): %v", err)
+		}
+		if gutRep.Verdict != model.VerifyVerdictFailed {
+			t.Fatalf("expected gutted go.mod to FAIL, got verdict=%s checks=%+v", gutRep.Verdict, gutRep.Checks)
+		}
+		if ti, ok := findCheck(gutRep.Checks, "target-integrity"); !ok || ti.Passed {
+			t.Fatalf("expected target-integrity failure on gutted go.mod, got %+v", gutRep.Checks)
 		}
 	})
 }

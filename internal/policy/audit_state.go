@@ -658,15 +658,32 @@ func (l *AuditStateLedger) CanSkipCleanFile(relFile, contentSHA256, policyName s
 		rec.Policy == policyName
 }
 
+func stripAuditScopeVersion(label string) string {
+	idx := strings.LastIndex(label, "-v")
+	if idx <= 0 || idx+2 >= len(label) {
+		return label
+	}
+	for _, r := range label[idx+2:] {
+		if r < '0' || r > '9' {
+			return label
+		}
+	}
+	return label[:idx]
+}
+
 func auditScopePackFamily(scope string) string {
 	_, packPart, hasPlus := strings.Cut(strings.TrimSpace(scope), "+")
 	if !hasPlus {
 		return "pqc"
 	}
 	if base, _, hasCfg := strings.Cut(packPart, "+cfg-"); hasCfg {
-		return base
+		packPart = base
 	}
-	return packPart
+	parts := strings.Split(packPart, "+")
+	for i, part := range parts {
+		parts[i] = stripAuditScopeVersion(part)
+	}
+	return strings.Join(parts, "+")
 }
 
 // RecordFile validates and upserts one audited file coverage record, preserving
