@@ -345,18 +345,6 @@ func policyDiffCoversFile(cfg *ProofConfig, file string) bool {
 	return file == cfg.PolicyDiffPath || strings.HasPrefix(file, cfg.PolicyDiffPath+"/")
 }
 
-func receiptHasPolicyChanges(r *Receipt) bool {
-	if r == nil {
-		return false
-	}
-	for _, f := range r.ChangedFiles {
-		if isPolicyFileExt(f) {
-			return true
-		}
-	}
-	return false
-}
-
 func receiptHasPolicyDiff(r *Receipt) bool {
 	if r == nil {
 		return false
@@ -374,7 +362,7 @@ func receiptHasPolicyDiff(r *Receipt) bool {
 			return true
 		}
 	}
-	return receiptHasPolicyChanges(r)
+	return false
 }
 
 func policyDiffBindingReasons(r *Receipt) []string {
@@ -390,9 +378,7 @@ func policyDiffBindingReasons(r *Receipt) []string {
 		}
 	}
 	var reasons []string
-	if receiptHasPolicyChanges(r) && !hasCfg {
-		reasons = append(reasons, "changed .cedar/.rego policy files require proof_config.policy_diff_path and policydiff obligation")
-	} else if hasPolicyCheck && !hasCfg {
+	if hasPolicyCheck && !hasCfg {
 		reasons = append(reasons, "policy-diff check requires proof_config.policy_diff_path and policydiff obligation")
 	}
 	if hasCfg {
@@ -1047,7 +1033,7 @@ func verifyNextHint(res *VerifyResult) string {
 			}
 		}
 		if needsRegen {
-			return "review model_changes and regenerate the receipt with latis verify-step --approve-model-changes if authorized"
+			return "review model_changes; this legacy receipt did not complete model-change verification and cannot be accepted with --approve-model-changes alone"
 		}
 		return "review model_changes and re-run with --approve-model-changes if authorized"
 	}

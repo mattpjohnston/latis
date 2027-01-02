@@ -22,19 +22,19 @@ func TestShellArg(t *testing.T) {
 
 func TestProofCommandRerun(t *testing.T) {
 	for _, tc := range []struct{ path, want string }{
-		{"-dash", "latis proof verus ./-dash"},
-		{"help", "latis proof verus ./help"},
-		{"--pr-comment=/tmp/foo", "latis proof verus './--pr-comment=/tmp/foo'"},
+		{"-dash", "latis proof sshd-diff ./-dash"},
+		{"help", "latis proof sshd-diff ./help"},
+		{"--pr-comment=/tmp/foo", "latis proof sshd-diff './--pr-comment=/tmp/foo'"},
 	} {
-		cmd := model.ProofCommand{Name: "verus", Path: tc.path}
+		cmd := model.ProofCommand{Name: "sshd-diff", Path: tc.path}
 		if got := cmd.Rerun(); got != tc.want {
 			t.Errorf("Rerun with path %q = %q, want %q", tc.path, got, tc.want)
 		}
 	}
 
-	cmd := model.ProofCommand{Name: "smt-cert", Repo: "my repo", Base: "main", Head: "HEAD", ObligationID: "smt.cert.unsat", NoExec: true}
-	want := "latis proof smt-cert --problem 'my problem.smt2' --repo 'my repo' --base main --head HEAD --obligation-id smt.cert.unsat --no-exec"
-	if got := cmd.Rerun("--problem", "my problem.smt2"); got != want {
+	cmd := model.ProofCommand{Name: "tofu-diff", Repo: "my repo", Base: "main", Head: "HEAD", ObligationID: "tofu.effective_plan.non_regression", NoExec: true}
+	want := "latis proof tofu-diff --plan 'my plan.json' --repo 'my repo' --base main --head HEAD --obligation-id tofu.effective_plan.non_regression --no-exec"
+	if got := cmd.Rerun("--plan", "my plan.json"); got != want {
 		t.Errorf("Rerun() = %q, want %q", got, want)
 	}
 }

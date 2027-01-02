@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/latis/internal/gitutil"
-	"github.com/mattpjohnston/latis/internal/lean4"
 	"github.com/mattpjohnston/latis/internal/model"
 	"github.com/mattpjohnston/latis/internal/plan"
 	"github.com/mattpjohnston/latis/internal/policy"
@@ -34,7 +33,6 @@ type ReceiptVerifyOptions struct {
 	AllowExec            bool
 	ApproveModelChanges  bool
 	Now                  func() time.Time
-	LookPath             func(string) (string, error)
 }
 
 type canonicalStepDigestInput struct {
@@ -602,14 +600,8 @@ func BuildReceiptFromVerifyStep(
 	}
 
 	var execAssumptions []string
-	if rep.ProofConfig != nil && rep.ProofConfig.LRATExternal {
-		execAssumptions = append(execAssumptions, "external_lrat_files")
-	}
 	if rep.ProofConfig != nil && rep.ProofConfig.TofuExternal {
 		execAssumptions = append(execAssumptions, "external_tofu_plan_files")
-	}
-	if rep.ProofConfig != nil && rep.ProofConfig.SMTExternal {
-		execAssumptions = append(execAssumptions, "external_smt_files")
 	}
 
 	modelChanges, mcErr := canonicalModelChanges(rep.ModelChanges, rep.Checks)
@@ -885,6 +877,35 @@ func collectEnvironmentalCheckNames(entries []receipt.CheckEntry, challengerOnly
 	return sortedUniqueStrings(names)
 }
 
+func retiredProofConfigNames(cfg *receipt.ProofConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	var names []string
+	if cfg.LRATCNFPath != "" || cfg.LRATProofPath != "" || cfg.LRATObligationID != "" || cfg.LRATExternal {
+		names = append(names, "lrat")
+	}
+	if cfg.SMTProblemPath != "" || cfg.SMTProofPath != "" || cfg.SMTFormat != "" || cfg.SMTObligationID != "" || cfg.SMTExternal {
+		names = append(names, "smt-cert")
+	}
+	if cfg.LeanDir != "" || len(cfg.LeanApprovedAxioms) > 0 {
+		names = append(names, "lean")
+	}
+	if cfg.QuintDir != "" || len(cfg.QuintInvariants) > 0 || cfg.QuintMaxSteps > 0 || cfg.QuintInductiveInvariant != "" {
+		names = append(names, "quint")
+	}
+	if cfg.VerusDir != "" || len(cfg.VerusEntries) > 0 {
+		names = append(names, "verus")
+	}
+	if cfg.KaniDir != "" || len(cfg.KaniHarnesses) > 0 {
+		names = append(names, "kani")
+	}
+	if cfg.PolicyDiffPath != "" || cfg.PolicyDiffFormat != "" || cfg.PolicyDiffObligationID != "" {
+		names = append(names, "policy-diff")
+	}
+	return names
+}
+
 func replayReceiptChecks(
 	ctx context.Context,
 	absRepo string,
@@ -892,7 +913,6 @@ func replayReceiptChecks(
 	explicitManifest *receipt.RequiredManifest,
 	allowExec bool,
 	now time.Time,
-	lookPath func(string) (string, error),
 ) (replayStatus receipt.ReplayStatus, detMatched bool, freshnessWarning string, skippedChecks, reasons []string, err error) {
 	pol, polErr := policy.Default(r.Policy)
 	if polErr != nil {
@@ -908,6 +928,17 @@ func replayReceiptChecks(
 		return receipt.ReplayMismatch, false, "", nil, []string{fmt.Sprintf("parse evaluation_timestamp %q: %v", r.EvaluationTimestamp, tsErr)}, nil
 	}
 	evalTS = evalTS.UTC()
+
+	if r.ProofConfig != nil {
+		if retired := retiredProofConfigNames(r.ProofConfig); len(retired) > 0 {
+			return receipt.ReplayMismatch, false, "", nil, []string{
+				fmt.Sprintf("receipt uses retired proof_config checker(s) (%s) which cannot be replayed by this version of latis", strings.Join(retired, ", ")),
+			}, nil
+		}
+		if allowExec && r.ProofConfig.TofuExternal {
+			return receipt.ReplayMismatch, false, "", nil, []string{"external OpenTofu plan files cannot satisfy git-bound receipt replay"}, nil
+		}
+	}
 
 	wtParent, mkErr := os.MkdirTemp("", "latis-receipt-replay-*")
 	if mkErr != nil {
@@ -995,60 +1026,12 @@ func replayReceiptChecks(
 		}
 	}
 
-	if r.ProofConfig != nil {
-		if allowExec && r.ProofConfig.LRATExternal {
-			return receipt.ReplayMismatch, false, "", nil, []string{"external LRAT files cannot satisfy git-bound receipt replay"}, nil
-		}
-		if allowExec && r.ProofConfig.TofuExternal {
-			return receipt.ReplayMismatch, false, "", nil, []string{"external OpenTofu plan files cannot satisfy git-bound receipt replay"}, nil
-		}
-		if allowExec && r.ProofConfig.SMTExternal {
-			return receipt.ReplayMismatch, false, "", nil, []string{"external SMT proof files cannot satisfy git-bound receipt replay"}, nil
-		}
-		if len(r.ProofConfig.LeanApprovedAxioms) > 0 {
-			defaultAxioms := make(map[string]bool)
-			for _, ax := range lean4.DefaultApprovedAxioms() {
-				defaultAxioms[ax] = true
-			}
-			for _, ax := range r.ProofConfig.LeanApprovedAxioms {
-				if !defaultAxioms[ax] {
-					return receipt.ReplayMismatch, false, "", nil, []string{
-						fmt.Sprintf("receipt proof_config.lean_approved_axioms includes non-default axiom %q which is not authorized for replay", ax),
-					}, nil
-				}
-			}
-		}
-	}
-
-	// Reproduce the receipt's recorded Quint/Lean approval state independently
-	// of both r.Verdict and the caller's approveModelChanges flag: unapproved
-	// runs that observe model changes record ModelChangedAssumption in
-	// Coverage.Unsupported for both OutcomeProven and OutcomeUnknown, while
-	// approved runs omit it.
-	sawProofOb := false
-	sawUnapproved := false
-	if receipt.HasModelChanges(r) {
-		for _, ob := range r.Obligations {
-			if (strings.HasPrefix(ob.ID, "quint.") || strings.HasPrefix(ob.ID, "lean4.")) &&
-				(ob.Outcome == model.OutcomeProven || ob.Outcome == model.OutcomeUnknown) {
-				sawProofOb = true
-				if slices.Contains(ob.Coverage.Unsupported, receipt.ModelChangedAssumption) {
-					sawUnapproved = true
-					break
-				}
-			}
-		}
-	}
-	replayApproveModelChanges := sawProofOb && !sawUnapproved
-
 	replayedChecks, replayedChanged := verifyStepAtCommitWithOptions(ctx, wtDir, replayStep, pol, r.BaseSHA, r.HeadCommitSHA, r.HeadTreeSHA, verifyStepOptions{
-		noExec:              !allowExec,
-		approveModelChanges: replayApproveModelChanges,
-		evalNow:             evalTS,
-		requiredManifest:    explicitManifest,
-		proofConfig:         cloneProofConfig(r.ProofConfig),
-		latisVersion:        r.LatisVersion,
-		lookPath:            lookPath,
+		noExec:           !allowExec,
+		evalNow:          evalTS,
+		requiredManifest: explicitManifest,
+		proofConfig:      cloneProofConfig(r.ProofConfig),
+		latisVersion:     r.LatisVersion,
 	})
 
 	wantChanged := sortedUniqueStrings(r.ChangedFiles)
@@ -1418,7 +1401,7 @@ func VerifyReceipt(ctx context.Context, opts ReceiptVerifyOptions) (*receipt.Ver
 			if opts.Replay {
 				var replayReasons []string
 				var replayErr error
-				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now, opts.LookPath)
+				replayStatus, detReplayMatched, freshnessWarning, skippedChecks, replayReasons, replayErr = replayReceiptChecks(ctx, absRepo, r, explicitManifest, opts.AllowExec, now)
 				if replayErr != nil {
 					return nil, replayErr
 				}

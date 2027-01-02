@@ -85,8 +85,8 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 	specPath := filepath.Join(root, "formal", "policy_invariants.smt2")
 
 	obligations := loadFormalInventory(t, inventoryPath)
-	if len(obligations) < 40 {
-		t.Fatalf("expected at least 40 named formal obligations, got %d", len(obligations))
+	if len(obligations) < 33 {
+		t.Fatalf("expected at least 33 named formal obligations, got %d", len(obligations))
 	}
 
 	requiredKinds := map[string]string{
@@ -112,15 +112,17 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 		"proof_7c":                             "property",
 		"ctx_8b_receipt_witness":               "context",
 		"proof_8b_receipt_acceptance":          "property",
+		"proof_8b_signature_fail_closed":       "property",
 		"proof_8b_antidrift_monotonicity":      "property",
 		"ctx_8a_pack_agentsec_witness":         "context",
 		"proof_8a_pack_semilattice":            "property",
 		"ctx_8c_agent_policy_witness":          "context",
 		"proof_8c_agent_policy_fail_closed":    "property",
 		"proof_8c_non_expansion_soundness":     "property",
-		"ctx_9_proof_gate_witness":             "context",
-		"proof_9a_cert_verdict_soundness":      "property",
+		"ctx_9b_sshd_lattice_witness":          "context",
 		"proof_9b_sshd_lattice_non_regression": "property",
+		"ctx_9c_tofu_binding_witness":          "context",
+		"proof_9c_tofu_receipt_binding":        "property",
 	}
 	var propCount, exclCount, ctxCount int
 	gotIDs := make([]string, len(obligations))
@@ -142,8 +144,8 @@ func TestFormalObligationInventoryMatchesSpec(t *testing.T) {
 			}
 		}
 	}
-	if propCount < 20 || exclCount < 2 || ctxCount < 9 {
-		t.Fatalf("expected at least 20 property, 2 exclusion, 9 context obligations; got property=%d exclusion=%d context=%d", propCount, exclCount, ctxCount)
+	if propCount < 21 || exclCount < 2 || ctxCount < 10 {
+		t.Fatalf("expected at least 21 property, 2 exclusion, 10 context obligations; got property=%d exclusion=%d context=%d", propCount, exclCount, ctxCount)
 	}
 	for req, wantKind := range requiredKinds {
 		gotKind, ok := gotKinds[req]

@@ -39,8 +39,8 @@ func TestCLIHelpGoesToStdoutForEveryCommand(t *testing.T) {
 		{[]string{"help", "scan"}, "Usage: latis scan [path] [flags]"},
 		{[]string{"help", "audit"}, "latis audit set [flags]"},
 		{[]string{"help", "feedback"}, "latis feedback set [flags]"},
-		{[]string{"help", "proof", "lrat"}, "Usage: latis proof lrat --cnf"},
-		{[]string{"proof", "lean", "help"}, "Usage: latis proof lean [path]"},
+		{[]string{"help", "proof", "sshd-diff"}, "Usage: latis proof sshd-diff"},
+		{[]string{"proof", "tofu-diff", "help"}, "Usage: latis proof tofu-diff"},
 		{[]string{"proof", "--help"}, "latis proof sshd-diff"},
 		{[]string{"help", "proof", "tofu-diff"}, "Usage: latis proof tofu-diff"},
 		{[]string{"receipt", "--help"}, "latis receipt verify <path> [flags]"},
@@ -376,7 +376,7 @@ func TestCLIHelpDispatchRejectsExtraArgs(t *testing.T) {
 		want string
 	}{
 		{[]string{"help", "receipt", "verify"}, "Usage: latis receipt verify"},
-		{[]string{"help", "proof", "lrat"}, "Usage: latis proof lrat"},
+		{[]string{"help", "proof", "sshd-diff"}, "Usage: latis proof sshd-diff"},
 		{[]string{"help", "version"}, "Usage: latis version"},
 	} {
 		res := runLatis(t, repo, tc.args...)

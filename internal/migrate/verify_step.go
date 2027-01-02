@@ -30,50 +30,26 @@ const adHocStepID = "verify-step"
 
 // VerifyStepOptions configures standalone verification of an independently authored change.
 type VerifyStepOptions struct {
-	RepoRoot                string
-	Policy                  policy.Policy
-	PlanPath                string
-	LoadedPlan              *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
-	StepID                  string
-	BaseRef                 string
-	HeadRef                 string
-	Targets                 []string
-	Rules                   []model.RuleID
-	NoExec                  bool
-	ApproveModelChanges     bool
-	RequiredManifestPath    string
-	ReceiptPath             string
-	LatisVersion            string
-	EvalNow                 time.Time
-	LRATCNFPath             string
-	LRATProofPath           string
-	LRATObligationID        string
-	SMTProblemPath          string
-	SMTProofPath            string
-	SMTFormat               string
-	SMTObligationID         string
-	LeanDir                 string
-	LeanApprovedAxioms      []string
-	QuintDir                string
-	QuintInvariants         []string
-	QuintMaxSteps           int
-	QuintInductiveInvariant string
-	VerusDir                string
-	VerusEntries            []string
-	KaniDir                 string
-	KaniHarnesses           []string
-	SSHDSemanticDiff        bool
-	SSHDMatchContext        string
-	SSHDStrictAlgSubset     bool
-	TofuPlanPath            string
-	TofuBasePlanPath        string
-	TofuObligationID        string
-	PolicyDiffPath          string
-	PolicyDiffFormat        string
-	PolicyDiffObligationID  string
-
-	// Optional dependency hooks for hermetic testing. Nil uses standard OS defaults.
-	LookPath func(file string) (string, error)
+	RepoRoot             string
+	Policy               policy.Policy
+	PlanPath             string
+	LoadedPlan           *plan.Plan // optional pre-decoded plan; avoids re-reading PlanPath (e.g. /dev/stdin)
+	StepID               string
+	BaseRef              string
+	HeadRef              string
+	Targets              []string
+	Rules                []model.RuleID
+	NoExec               bool
+	RequiredManifestPath string
+	ReceiptPath          string
+	LatisVersion         string
+	EvalNow              time.Time
+	SSHDSemanticDiff     bool
+	SSHDMatchContext     string
+	SSHDStrictAlgSubset  bool
+	TofuPlanPath         string
+	TofuBasePlanPath     string
+	TofuObligationID     string
 }
 
 // VerifyStepReport is the structured result emitted by RunVerifyStep and latis verify-step.
@@ -362,13 +338,11 @@ func RunVerifyStep(ctx context.Context, opts VerifyStepOptions) (*VerifyStepRepo
 	}
 
 	checks, changed := verifyStepAtCommitWithOptions(ctx, verifyDir, step, opts.Policy, baseSHA, headCommitSHA, headTreeSHA, verifyStepOptions{
-		noExec:              opts.NoExec,
-		approveModelChanges: opts.ApproveModelChanges,
-		evalNow:             evalNow,
-		requiredManifest:    explicitManifest,
-		proofConfig:         cloneProofConfig(proofCfg),
-		latisVersion:        opts.LatisVersion,
-		lookPath:            opts.LookPath,
+		noExec:           opts.NoExec,
+		evalNow:          evalNow,
+		requiredManifest: explicitManifest,
+		proofConfig:      cloneProofConfig(proofCfg),
+		latisVersion:     opts.LatisVersion,
 	})
 	if proofCfg != nil && proofCfg.SSHDSemanticDiff {
 		proofCfg.SSHDConfigs = extractSSHDSemanticDiffConfigs(checks)
@@ -776,9 +750,6 @@ func RenderVerifyStepMarkdown(r *VerifyStepReport) string {
 		if hasUnknownAgentPolicyDiff(r.Checks) {
 			b.WriteString("\nNext: review the repaired `.latis/agent-policy.json` with a human reviewer and merge manually (automatic non-expansion proof requires a valid base policy).\n")
 		}
-		if len(r.ModelChanges) > 0 {
-			b.WriteString("\nNext: proof model declarations changed since base; inspect `model_changes` and re-run with `--approve-model-changes` only after owner review.\n")
-		}
 		if r.ExecutionMode == "passive" && hasCheckWithReason(r.Checks, model.ReasonExecDisabled) {
 			if r.RetryCommand == "" && r.inMemoryPlan {
 				b.WriteString("\nNext: review the pending checks above or re-run without `--no-exec` in an authorized environment with the original plan file.\n")
@@ -842,25 +813,6 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--targets", strings.Join(opts.Targets, ","))
 	add("--rules", strings.Join(stringsFromRules(opts.Rules), ","))
 	add("--required-manifest", opts.RequiredManifestPath)
-	add("--lrat-cnf", opts.LRATCNFPath)
-	add("--lrat-proof", opts.LRATProofPath)
-	add("--lrat-obligation-id", opts.LRATObligationID)
-	add("--smt-problem", opts.SMTProblemPath)
-	add("--smt-proof", opts.SMTProofPath)
-	add("--smt-format", opts.SMTFormat)
-	add("--smt-obligation-id", opts.SMTObligationID)
-	add("--lean-dir", opts.LeanDir)
-	add("--lean-axioms", strings.Join(opts.LeanApprovedAxioms, ","))
-	add("--quint-dir", opts.QuintDir)
-	add("--quint-invariants", strings.Join(opts.QuintInvariants, ","))
-	if opts.QuintMaxSteps > 0 {
-		add("--quint-max-steps", strconv.Itoa(opts.QuintMaxSteps))
-	}
-	add("--quint-inductive-invariant", opts.QuintInductiveInvariant)
-	add("--verus-dir", opts.VerusDir)
-	add("--verus-entries", strings.Join(opts.VerusEntries, ","))
-	add("--kani-dir", opts.KaniDir)
-	add("--kani-harnesses", strings.Join(opts.KaniHarnesses, ","))
 	if opts.SSHDSemanticDiff {
 		args = append(args, "--sshd-semantic-diff")
 	}
@@ -871,12 +823,6 @@ func verifyStepRetryCommand(opts VerifyStepOptions, hasStep bool) string {
 	add("--tofu-plan", opts.TofuPlanPath)
 	add("--tofu-base-plan", opts.TofuBasePlanPath)
 	add("--tofu-obligation-id", opts.TofuObligationID)
-	add("--policy-diff-path", opts.PolicyDiffPath)
-	add("--policy-diff-format", opts.PolicyDiffFormat)
-	add("--policy-diff-obligation-id", opts.PolicyDiffObligationID)
-	if opts.ApproveModelChanges {
-		args = append(args, "--approve-model-changes")
-	}
 	add("--receipt", opts.ReceiptPath)
 	return strings.Join(args, " ")
 }
@@ -1062,45 +1008,6 @@ func resolveExternalProofPath(raw string) (string, error) {
 }
 
 func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, error) {
-	if opts.LRATCNFPath != "" && strings.TrimSpace(opts.LRATCNFPath) == "" {
-		return nil, errors.New("invalid --lrat-cnf path: must not be whitespace-only")
-	}
-	if opts.LRATProofPath != "" && strings.TrimSpace(opts.LRATProofPath) == "" {
-		return nil, errors.New("invalid --lrat-proof path: must not be whitespace-only")
-	}
-	if opts.LRATObligationID != "" && strings.TrimSpace(opts.LRATObligationID) == "" {
-		return nil, errors.New("invalid --lrat-obligation-id: must not be whitespace-only")
-	}
-	if opts.SMTProblemPath != "" && strings.TrimSpace(opts.SMTProblemPath) == "" {
-		return nil, errors.New("invalid --smt-problem path: must not be whitespace-only")
-	}
-	if opts.SMTProofPath != "" && strings.TrimSpace(opts.SMTProofPath) == "" {
-		return nil, errors.New("invalid --smt-proof path: must not be whitespace-only")
-	}
-	if opts.SMTFormat != "" && strings.TrimSpace(opts.SMTFormat) == "" {
-		return nil, errors.New("invalid --smt-format: must not be whitespace-only")
-	}
-	if opts.SMTObligationID != "" && strings.TrimSpace(opts.SMTObligationID) == "" {
-		return nil, errors.New("invalid --smt-obligation-id: must not be whitespace-only")
-	}
-	if opts.LeanDir != "" && strings.TrimSpace(opts.LeanDir) == "" {
-		return nil, errors.New("invalid --lean-dir: must not be whitespace-only")
-	}
-	if opts.QuintDir != "" && strings.TrimSpace(opts.QuintDir) == "" {
-		return nil, errors.New("invalid --quint-dir: must not be whitespace-only")
-	}
-	if opts.QuintInductiveInvariant != "" && strings.TrimSpace(opts.QuintInductiveInvariant) == "" {
-		return nil, errors.New("invalid --quint-inductive-invariant: must not be whitespace-only")
-	}
-	if opts.QuintMaxSteps < 0 {
-		return nil, fmt.Errorf("invalid --quint-max-steps %d: must be >= 0", opts.QuintMaxSteps)
-	}
-	if opts.VerusDir != "" && strings.TrimSpace(opts.VerusDir) == "" {
-		return nil, errors.New("invalid --verus-dir: must not be whitespace-only")
-	}
-	if opts.KaniDir != "" && strings.TrimSpace(opts.KaniDir) == "" {
-		return nil, errors.New("invalid --kani-dir: must not be whitespace-only")
-	}
 	if opts.SSHDMatchContext != "" && strings.TrimSpace(opts.SSHDMatchContext) == "" {
 		return nil, errors.New("invalid --sshd-match-context: must not be whitespace-only")
 	}
@@ -1113,62 +1020,11 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.TofuObligationID != "" && strings.TrimSpace(opts.TofuObligationID) == "" {
 		return nil, errors.New("invalid --tofu-obligation-id: must not be whitespace-only")
 	}
-	if opts.PolicyDiffPath != "" && strings.TrimSpace(opts.PolicyDiffPath) == "" {
-		return nil, errors.New("invalid --policy-diff-path: must not be whitespace-only")
-	}
-	if opts.PolicyDiffFormat != "" && strings.TrimSpace(opts.PolicyDiffFormat) == "" {
-		return nil, errors.New("invalid --policy-diff-format: must not be whitespace-only")
-	}
-	if opts.PolicyDiffObligationID != "" && strings.TrimSpace(opts.PolicyDiffObligationID) == "" {
-		return nil, errors.New("invalid --policy-diff-obligation-id: must not be whitespace-only")
-	}
-	if strings.ContainsRune(opts.LRATCNFPath, 0) ||
-		strings.ContainsRune(opts.LRATProofPath, 0) ||
-		strings.ContainsRune(opts.LRATObligationID, 0) ||
-		strings.ContainsRune(opts.SMTProblemPath, 0) ||
-		strings.ContainsRune(opts.SMTProofPath, 0) ||
-		strings.ContainsRune(opts.SMTFormat, 0) ||
-		strings.ContainsRune(opts.SMTObligationID, 0) ||
-		strings.ContainsRune(opts.LeanDir, 0) ||
-		strings.ContainsRune(opts.QuintDir, 0) ||
-		strings.ContainsRune(opts.QuintInductiveInvariant, 0) ||
-		strings.ContainsRune(opts.VerusDir, 0) ||
-		strings.ContainsRune(opts.KaniDir, 0) ||
-		strings.ContainsRune(opts.SSHDMatchContext, 0) ||
+	if strings.ContainsRune(opts.SSHDMatchContext, 0) ||
 		strings.ContainsRune(opts.TofuPlanPath, 0) ||
 		strings.ContainsRune(opts.TofuBasePlanPath, 0) ||
-		strings.ContainsRune(opts.TofuObligationID, 0) ||
-		strings.ContainsRune(opts.PolicyDiffPath, 0) ||
-		strings.ContainsRune(opts.PolicyDiffFormat, 0) ||
-		strings.ContainsRune(opts.PolicyDiffObligationID, 0) {
+		strings.ContainsRune(opts.TofuObligationID, 0) {
 		return nil, errors.New("proof options must not contain NUL bytes")
-	}
-	if (opts.LRATCNFPath == "") != (opts.LRATProofPath == "") {
-		return nil, errors.New("--lrat-cnf and --lrat-proof must be specified together")
-	}
-	if opts.LRATObligationID != "" && opts.LRATCNFPath == "" {
-		return nil, errors.New("--lrat-obligation-id requires --lrat-cnf and --lrat-proof")
-	}
-	if (opts.SMTProblemPath == "") != (opts.SMTProofPath == "") {
-		return nil, errors.New("--smt-problem and --smt-proof must be specified together")
-	}
-	if opts.SMTFormat != "" && opts.SMTProblemPath == "" {
-		return nil, errors.New("--smt-format requires --smt-problem and --smt-proof")
-	}
-	if opts.SMTObligationID != "" && opts.SMTProblemPath == "" {
-		return nil, errors.New("--smt-obligation-id requires --smt-problem and --smt-proof")
-	}
-	if len(opts.LeanApprovedAxioms) > 0 && opts.LeanDir == "" {
-		return nil, errors.New("--lean-axioms requires --lean-dir")
-	}
-	if (len(opts.QuintInvariants) > 0 || opts.QuintMaxSteps > 0 || opts.QuintInductiveInvariant != "") && opts.QuintDir == "" {
-		return nil, errors.New("--quint-invariants, --quint-max-steps, and --quint-inductive-invariant require --quint-dir")
-	}
-	if len(opts.VerusEntries) > 0 && opts.VerusDir == "" {
-		return nil, errors.New("--verus-entries requires --verus-dir")
-	}
-	if len(opts.KaniHarnesses) > 0 && opts.KaniDir == "" {
-		return nil, errors.New("--kani-harnesses requires --kani-dir")
 	}
 	if (opts.SSHDMatchContext != "" || opts.SSHDStrictAlgSubset) && !opts.SSHDSemanticDiff {
 		return nil, errors.New("--sshd-match-context and --sshd-strict-alg-subset require --sshd-semantic-diff")
@@ -1179,203 +1035,12 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 	if opts.TofuObligationID != "" && opts.TofuPlanPath == "" {
 		return nil, errors.New("--tofu-obligation-id requires --tofu-plan")
 	}
-	if opts.PolicyDiffFormat != "" && opts.PolicyDiffPath == "" {
-		return nil, errors.New("--policy-diff-format requires --policy-diff-path")
-	}
-	if opts.PolicyDiffObligationID != "" && opts.PolicyDiffPath == "" {
-		return nil, errors.New("--policy-diff-obligation-id requires --policy-diff-path")
-	}
 
-	if opts.LRATCNFPath == "" && opts.SMTProblemPath == "" && opts.LeanDir == "" && opts.QuintDir == "" && opts.VerusDir == "" && opts.KaniDir == "" && !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" && opts.PolicyDiffPath == "" {
+	if !opts.SSHDSemanticDiff && opts.TofuPlanPath == "" {
 		return nil, nil
 	}
 
 	cfg := &receipt.ProofConfig{}
-
-	if opts.LRATCNFPath != "" {
-		cleanCNF, cnfRelOK := cleanCommittedRepoRelPath(opts.LRATCNFPath)
-		cleanProof, proofRelOK := cleanCommittedRepoRelPath(opts.LRATProofPath)
-		if cnfRelOK && proofRelOK {
-			cfg.LRATCNFPath = cleanCNF
-			cfg.LRATProofPath = cleanProof
-			cfg.LRATExternal = false
-		} else {
-			extCNF, cnfErr := resolveExternalProofPath(opts.LRATCNFPath)
-			if cnfErr != nil {
-				return nil, cnfErr
-			}
-			extProof, proofErr := resolveExternalProofPath(opts.LRATProofPath)
-			if proofErr != nil {
-				return nil, proofErr
-			}
-			cfg.LRATCNFPath = extCNF
-			cfg.LRATProofPath = extProof
-			cfg.LRATExternal = true
-		}
-		obID := strings.TrimSpace(opts.LRATObligationID)
-		if !receipt.IsValidLRATObligationID(obID) {
-			return nil, fmt.Errorf("invalid --lrat-obligation-id %q: must be \"sat.lrat.unsat\" or use prefix \"sat.lrat.\" with a non-empty suffix", opts.LRATObligationID)
-		}
-		cfg.LRATObligationID = obID
-	}
-
-	if opts.SMTProblemPath != "" {
-		cleanProblem, probRelOK := cleanCommittedRepoRelPath(opts.SMTProblemPath)
-		cleanProof, proofRelOK := cleanCommittedRepoRelPath(opts.SMTProofPath)
-		if probRelOK && proofRelOK {
-			cfg.SMTProblemPath = cleanProblem
-			cfg.SMTProofPath = cleanProof
-			cfg.SMTExternal = false
-		} else {
-			extProb, probErr := resolveExternalProofPath(opts.SMTProblemPath)
-			if probErr != nil {
-				return nil, probErr
-			}
-			extProof, proofErr := resolveExternalProofPath(opts.SMTProofPath)
-			if proofErr != nil {
-				return nil, proofErr
-			}
-			cfg.SMTProblemPath = extProb
-			cfg.SMTProofPath = extProof
-			cfg.SMTExternal = true
-		}
-		if opts.SMTFormat != "" {
-			normFmt := strings.ToLower(strings.TrimSpace(opts.SMTFormat))
-			switch normFmt {
-			case "auto", "alethe", "cpc":
-				cfg.SMTFormat = normFmt
-			default:
-				return nil, fmt.Errorf("invalid --smt-format %q (valid: auto, alethe, cpc)", opts.SMTFormat)
-			}
-		}
-		obID := strings.TrimSpace(opts.SMTObligationID)
-		if !receipt.IsValidSMTCertObligationID(obID) {
-			return nil, fmt.Errorf("invalid --smt-obligation-id %q: must be \"smt.cert.unsat\" or use prefix \"smt.cert.\" with a non-empty suffix", opts.SMTObligationID)
-		}
-		cfg.SMTObligationID = obID
-	}
-
-	if opts.LeanDir != "" {
-		trimmed := strings.TrimSpace(opts.LeanDir)
-		if trimmed == "." {
-			cfg.LeanDir = "."
-		} else {
-			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
-			if !ok {
-				return nil, fmt.Errorf("invalid --lean-dir %q: must be '.' or a repository-relative path", opts.LeanDir)
-			}
-			cfg.LeanDir = cleanDir
-		}
-		if len(opts.LeanApprovedAxioms) > 0 {
-			var axioms []string
-			for _, rawAx := range opts.LeanApprovedAxioms {
-				if strings.ContainsRune(rawAx, 0) {
-					return nil, errors.New("invalid --lean-axioms: contains NUL byte")
-				}
-				ax := strings.TrimSpace(rawAx)
-				if ax == "" {
-					return nil, errors.New("invalid --lean-axioms: must not contain empty axiom names")
-				}
-				if strings.TrimPrefix(ax, "_root_.") == "sorryAx" {
-					return nil, fmt.Errorf("invalid --lean-axioms: forbidden axiom %q is never allowed", ax)
-				}
-				axioms = append(axioms, ax)
-			}
-			cfg.LeanApprovedAxioms = sortedUniqueStrings(axioms)
-		}
-	}
-
-	if opts.QuintDir != "" {
-		trimmed := strings.TrimSpace(opts.QuintDir)
-		if trimmed == "." {
-			cfg.QuintDir = "."
-		} else {
-			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
-			if !ok {
-				return nil, fmt.Errorf("invalid --quint-dir %q: must be '.' or a repository-relative path", opts.QuintDir)
-			}
-			cfg.QuintDir = cleanDir
-		}
-		if len(opts.QuintInvariants) > 0 {
-			var invs []string
-			for _, rawInv := range opts.QuintInvariants {
-				if strings.ContainsRune(rawInv, 0) {
-					return nil, errors.New("invalid --quint-invariants: contains NUL byte")
-				}
-				inv := strings.TrimSpace(rawInv)
-				if inv == "" {
-					return nil, errors.New("invalid --quint-invariants: must not contain empty invariant names")
-				}
-				if strings.IndexFunc(inv, unicode.IsSpace) >= 0 {
-					return nil, fmt.Errorf("invalid --quint-invariants: invariant name %q must not contain whitespace", rawInv)
-				}
-				invs = append(invs, inv)
-			}
-			cfg.QuintInvariants = sortedUniqueStrings(invs)
-		}
-		cfg.QuintMaxSteps = opts.QuintMaxSteps
-		if opts.QuintInductiveInvariant != "" {
-			ind := strings.TrimSpace(opts.QuintInductiveInvariant)
-			if strings.IndexFunc(ind, unicode.IsSpace) >= 0 {
-				return nil, fmt.Errorf("invalid --quint-inductive-invariant %q: must not contain whitespace", opts.QuintInductiveInvariant)
-			}
-			cfg.QuintInductiveInvariant = ind
-		}
-	}
-
-	if opts.VerusDir != "" {
-		trimmed := strings.TrimSpace(opts.VerusDir)
-		if trimmed == "." {
-			cfg.VerusDir = "."
-		} else {
-			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
-			if !ok {
-				return nil, fmt.Errorf("invalid --verus-dir %q: must be '.' or a repository-relative path", opts.VerusDir)
-			}
-			cfg.VerusDir = cleanDir
-		}
-		if len(opts.VerusEntries) > 0 {
-			var entries []string
-			for _, rawEntry := range opts.VerusEntries {
-				if strings.ContainsRune(rawEntry, 0) {
-					return nil, errors.New("invalid --verus-entries: contains NUL byte")
-				}
-				cleanEntry, ok := cleanCommittedRepoRelPath(strings.TrimSpace(rawEntry))
-				if !ok || !strings.HasSuffix(cleanEntry, ".rs") {
-					return nil, fmt.Errorf("invalid --verus-entries item %q: must be a .rs path relative to --verus-dir", rawEntry)
-				}
-				entries = append(entries, cleanEntry)
-			}
-			cfg.VerusEntries = sortedUniqueStrings(entries)
-		}
-	}
-
-	if opts.KaniDir != "" {
-		trimmed := strings.TrimSpace(opts.KaniDir)
-		if trimmed == "." {
-			cfg.KaniDir = "."
-		} else {
-			cleanDir, ok := cleanCommittedRepoRelPath(trimmed)
-			if !ok {
-				return nil, fmt.Errorf("invalid --kani-dir %q: must be '.' or a repository-relative path", opts.KaniDir)
-			}
-			cfg.KaniDir = cleanDir
-		}
-		if len(opts.KaniHarnesses) > 0 {
-			var harnesses []string
-			for _, rawH := range opts.KaniHarnesses {
-				if strings.ContainsRune(rawH, 0) {
-					return nil, errors.New("invalid --kani-harnesses: contains NUL byte")
-				}
-				h := strings.TrimSpace(rawH)
-				if h == "" || strings.HasPrefix(h, "-") || strings.IndexFunc(h, unicode.IsSpace) >= 0 {
-					return nil, fmt.Errorf("invalid --kani-harnesses item %q: must be a non-empty, whitespace-free harness name not starting with '-'", rawH)
-				}
-				harnesses = append(harnesses, h)
-			}
-			cfg.KaniHarnesses = sortedUniqueStrings(harnesses)
-		}
-	}
 
 	if opts.SSHDSemanticDiff {
 		cfg.SSHDSemanticDiff = true
@@ -1413,33 +1078,6 @@ func buildProofConfigFromOptions(opts VerifyStepOptions) (*receipt.ProofConfig, 
 			return nil, fmt.Errorf("invalid --tofu-obligation-id %q: must be \"tofu.effective_plan.non_regression\" or use prefix \"tofu.\" with a non-empty suffix", opts.TofuObligationID)
 		}
 		cfg.TofuObligationID = obID
-	}
-
-	if opts.PolicyDiffPath != "" {
-		trimmed := strings.TrimSpace(opts.PolicyDiffPath)
-		if trimmed == "." {
-			cfg.PolicyDiffPath = "."
-		} else {
-			cleanPath, ok := cleanCommittedRepoRelPath(trimmed)
-			if !ok {
-				return nil, fmt.Errorf("invalid --policy-diff-path %q: must be '.' or a repository-relative path", opts.PolicyDiffPath)
-			}
-			cfg.PolicyDiffPath = cleanPath
-		}
-		if opts.PolicyDiffFormat != "" {
-			normFmt := strings.ToLower(strings.TrimSpace(opts.PolicyDiffFormat))
-			switch normFmt {
-			case "auto", "cedar", "rego":
-				cfg.PolicyDiffFormat = normFmt
-			default:
-				return nil, fmt.Errorf("invalid --policy-diff-format %q (valid: auto, cedar, rego)", opts.PolicyDiffFormat)
-			}
-		}
-		obID := strings.TrimSpace(opts.PolicyDiffObligationID)
-		if !receipt.IsValidPolicyDiffObligationID(obID) {
-			return nil, fmt.Errorf("invalid --policy-diff-obligation-id %q: must be \"policydiff.containment\" or use prefix \"policydiff.\" or \"policy-diff:\" with a non-empty suffix", opts.PolicyDiffObligationID)
-		}
-		cfg.PolicyDiffObligationID = obID
 	}
 
 	return cfg, nil
