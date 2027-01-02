@@ -124,8 +124,12 @@ func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error)
 	if err != nil {
 		return nil, err
 	}
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, err
+	}
 
-	root, err := os.OpenRoot(absRoot)
+	root, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -133,12 +137,12 @@ func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error)
 
 	var raw []DiscoveredTarget
 	tfFilesByDir := make(map[string][]tfDiscoverFile)
-	walkErr := filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, inErr error) error {
+	walkErr := filepath.WalkDir(resolvedRoot, func(p string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
 		}
 		if d.IsDir() {
-			if p != absRoot && skipDiscoverDirs[d.Name()] {
+			if p != resolvedRoot && skipDiscoverDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -156,7 +160,7 @@ func (opts DiscoverOptions) Discover(rootDir string) ([]DiscoveredTarget, error)
 		if info.Size() > maxDiscoverFileBytes {
 			return nil
 		}
-		rel, relErr := filepath.Rel(absRoot, p)
+		rel, relErr := filepath.Rel(resolvedRoot, p)
 		if relErr != nil {
 			return relErr
 		}

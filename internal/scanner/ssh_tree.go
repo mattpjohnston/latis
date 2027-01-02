@@ -114,23 +114,27 @@ func (r *RootSSHTree) ListPaths() ([]string, error) {
 	if r.loaded {
 		return r.paths, nil
 	}
+	walkRoot, err := filepath.EvalSymlinks(r.rootDir)
+	if err != nil {
+		return nil, err
+	}
 	var out []string
-	err := filepath.WalkDir(r.rootDir, func(p string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			// Skip unreadable subtrees only if they are unrelated; ReadEntry will fail closed
 			// if an Include actually targets an unreadable path.
-			if p == r.rootDir {
+			if p == walkRoot {
 				return walkErr
 			}
 			return nil
 		}
 		if d.IsDir() {
-			if p != r.rootDir && skipDirs[d.Name()] {
+			if p != walkRoot && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, relErr := filepath.Rel(r.rootDir, p)
+		rel, relErr := filepath.Rel(walkRoot, p)
 		if relErr != nil {
 			return relErr
 		}

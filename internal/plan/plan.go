@@ -444,6 +444,11 @@ func pluralize(n int, singular, plural string) string {
 	return plural
 }
 
+func isRuntimeManifestPath(rel string) bool {
+	base := strings.ToLower(filepath.Base(rel))
+	return base == "go.mod" || strings.HasPrefix(base, "dockerfile")
+}
+
 func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 	isLiveTLS := strings.HasPrefix(f.File, "tls://")
 	isLiveSSH := strings.HasPrefix(f.File, "ssh://")
@@ -463,6 +468,9 @@ func classifyFinding(f model.Finding, hasRuntimeWave bool) string {
 	case policy.RuleTLSVersion, policy.RuleTLSKEX:
 		if isLiveTLS {
 			return "w2-live-tls"
+		}
+		if f.RuleID == policy.RuleTLSKEX && isRuntimeManifestPath(f.File) {
+			return "w1-runtime-floors"
 		}
 		if strings.HasSuffix(strings.ToLower(f.File), ".go") {
 			return "w2-tls-go"

@@ -115,18 +115,24 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 	if err != nil {
 		return nil, err
 	}
-
-	ledger, err := policy.LoadFeedback(absRoot)
+	// Resolve symlinks on the repository root itself so symlinked checkouts and
+	// deploy links are walked while symlinks inside the tree remain skipped/confined.
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	auditLedger, err := policy.LoadAuditState(absRoot)
+	ledger, err := policy.LoadFeedback(resolvedRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	root, err := os.OpenRoot(absRoot)
+	auditLedger, err := policy.LoadAuditState(resolvedRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	root, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +141,7 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 	files := map[string][]byte{}
 	var sizeSkippedPaths []string
 	nonRegularSkipped := 0
-	walkErr := filepath.WalkDir(absRoot, func(walkPath string, d fs.DirEntry, inErr error) error {
+	walkErr := filepath.WalkDir(resolvedRoot, func(walkPath string, d fs.DirEntry, inErr error) error {
 		if inErr != nil {
 			return inErr
 		}
@@ -143,7 +149,7 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 			return err
 		}
 		if d.IsDir() {
-			if walkPath != absRoot && skipDirs[d.Name()] {
+			if walkPath != resolvedRoot && skipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -159,7 +165,7 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 		if infoErr != nil {
 			return infoErr
 		}
-		rel, relErr := filepath.Rel(absRoot, walkPath)
+		rel, relErr := filepath.Rel(resolvedRoot, walkPath)
 		if relErr != nil {
 			return relErr
 		}
@@ -202,14 +208,14 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 	}
 
 	now := time.Now().UTC()
-	res, fileRecords, evalErr := evaluateFilesWithAuditState(ctx, absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(absRoot), workers)
+	res, fileRecords, evalErr := evaluateFilesWithAuditState(ctx, absRoot, files, pol, ledger, auditLedger, opts, now, NewRootSSHTree(resolvedRoot), workers)
 	if evalErr != nil {
 		return nil, evalErr
 	}
 	res.SizeSkipped, res.SizeSkippedFiles = model.CapDisclosedPaths(sizeSkippedPaths)
 	res.NonRegularSkipped = nonRegularSkipped
-	res.CommitSHA = gitHeadSHA(ctx, absRoot)
-	res.WorkingTreeDirty = gitWorkingTreeDirty(ctx, absRoot)
+	res.CommitSHA = gitHeadSHA(ctx, resolvedRoot)
+	res.WorkingTreeDirty = gitWorkingTreeDirty(ctx, resolvedRoot)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -238,7 +244,7 @@ func scanRepoWithOptionsWorkers(ctx context.Context, repoRoot string, pol policy
 			skippedSet[path.Clean(strings.TrimPrefix(filepath.ToSlash(sp), "./"))] = true
 		}
 
-		if _, updateErr := policy.UpdateAuditStateContext(ctx, absRoot, func(latest *policy.AuditStateLedger) error {
+		if _, updateErr := policy.UpdateAuditStateContext(ctx, resolvedRoot, func(latest *policy.AuditStateLedger) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}

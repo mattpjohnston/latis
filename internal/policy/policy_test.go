@@ -454,16 +454,16 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 	if pol.EffectivePack() != model.PackPQC {
 		t.Fatalf("EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
 	}
-	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
-		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+pqc-v2" {
+		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+pqc-v2")
 	}
 
 	pol.Pack = ""
 	if pol.EffectivePack() != model.PackPQC {
 		t.Fatalf("unset Pack EffectivePack() = %q, want %q", pol.EffectivePack(), model.PackPQC)
 	}
-	if got := pol.AuditScopeKey(); got != string(policy.ProfileNSAHybrid2026) {
-		t.Fatalf("unset Pack AuditScopeKey() = %q, want %q", got, policy.ProfileNSAHybrid2026)
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+pqc-v2" {
+		t.Fatalf("unset Pack AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+pqc-v2")
 	}
 
 	pol.Pack = model.PackHardening
@@ -476,8 +476,8 @@ func TestParsePackAndScopeKeys(t *testing.T) {
 
 	pol.Profile = policy.ProfileCNSA20
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v4" {
-		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v4")
+	if got := pol.AuditScopeKey(); got != "cnsa-2.0+all-v5" {
+		t.Fatalf("all AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v5")
 	}
 }
 

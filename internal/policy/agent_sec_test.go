@@ -68,8 +68,8 @@ func TestAgentSecAuditScopeKeyAndDiffSummaryOmitEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("policy.Default: %v", err)
 	}
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026" {
-		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026")
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+pqc-v2" {
+		t.Fatalf("default PQC AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+pqc-v2")
 	}
 
 	pol.Pack = model.PackAgentSec
@@ -89,8 +89,8 @@ func TestAgentSecAuditScopeKeyAndDiffSummaryOmitEmpty(t *testing.T) {
 	allPol := pol
 	allPol.Pack = model.PackAll
 	allPol.HardeningSensitivePaths = nil
-	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v4" {
-		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v4")
+	if got := allPol.AuditScopeKey(); got != "cnsa-2.0+all-v5" {
+		t.Fatalf("cnsa-2.0 PackAll AuditScopeKey() = %q, want %q", got, "cnsa-2.0+all-v5")
 	}
 
 	// IncludesPack and ExtraPacks normalize deterministically without changing nil-ExtraPacks digest.
@@ -113,8 +113,8 @@ func TestAgentSecAuditScopeKeyAndDiffSummaryOmitEmpty(t *testing.T) {
 		t.Fatalf("unexpected IncludesPack for hardening+pqc: hard=%t pqc=%t agent=%t",
 			hardPlusPQC.IncludesPack(model.PackHardening), hardPlusPQC.IncludesPack(model.PackPQC), hardPlusPQC.IncludesPack(model.PackAgentSec))
 	}
-	if got := hardPlusPQC.AuditScopeKey(); got != "nsa-hybrid-2026+hardening+pqc" {
-		t.Fatalf("hardening+pqc AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+hardening+pqc")
+	if got := hardPlusPQC.AuditScopeKey(); got != "nsa-hybrid-2026+hardening+pqc-v2" {
+		t.Fatalf("hardening+pqc AuditScopeKey() = %q, want %q", got, "nsa-hybrid-2026+hardening+pqc-v2")
 	}
 	if hardPlusPQC.CanonicalDigest() == baseDigest {
 		t.Fatal("adding ExtraPacks=[pqc] must change CanonicalDigest")

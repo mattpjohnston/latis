@@ -818,96 +818,16 @@ func compareModeledResource(pair resourcePair, st *diffState) bool {
 	return true
 }
 
-var securityResourceSubstrings = []string{
-	"security",
-	"firewall",
-	"network",
-	"iam",
-	"policy",
-	"acl",
-	"kms",
-	"key_vault",
-	"key_pair",
-	"secret",
-	"waf",
-	"role",
-	"permission",
-	"encrypt",
-	"tls",
-	"ssl",
-	"cert",
-	"ingress",
-	"egress",
-	"public_access",
-	"rds",
-	"sql",
-	"db_",
-	"database",
-	"cosmosdb",
-	"cloudfront",
-	"listener",
-	"load_balancer",
-	"aws_lb",
-	"aws_alb",
-	"aws_elb",
-	"lb_",
-	"target_group",
-	"api_gateway",
-	"apigateway",
-	"storage_account",
-	"s3_",
-	"bucket",
-	"ebs_",
-	"efs_",
-	"opensearch",
-	"elasticsearch",
-	"eks_",
-	"gke_",
-	"aks_",
-	"ecs_",
-	"lambda_function",
-	"cloud_run",
-	"instance",
-	"launch_template",
-	"launch_configuration",
-	"autoscaling",
-	"virtual_machine",
-	"subnet",
-	"route",
-	"vpc",
-	"nat_gateway",
-	"internet_gateway",
-	"cognito",
-	"auth",
-	"dns",
-	"route53",
-	"proxy",
-	"bastion",
-	"vpn",
-	"peering",
-	"endpoint",
-	"identity",
-	"service_account",
-	"ssh",
-	"cloudtrail",
-	"audit",
-	"logging",
-}
-
-func isSecurityRelevantResourceType(resType string) bool {
-	lower := strings.ToLower(resType)
-	// Explicit non-security utility resources.
+// isKnownBenignUtilityResourceType reports whether resType is a pure local/utility
+// resource with no cloud or network security posture. Every other unmodeled
+// resource type fails closed to OutcomeUnknown when changed.
+func isKnownBenignUtilityResourceType(resType string) bool {
+	lower := strings.ToLower(strings.TrimSpace(resType))
 	switch lower {
 	case "terraform_data", "null_resource":
-		return false
+		return true
 	}
-	if strings.HasPrefix(lower, "random_") || strings.HasPrefix(lower, "time_") || strings.HasPrefix(lower, "local_") {
-		return false
-	}
-	for _, sub := range securityResourceSubstrings {
-		if strings.Contains(lower, sub) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(lower, "random_") ||
+		strings.HasPrefix(lower, "time_") ||
+		strings.HasPrefix(lower, "local_")
 }

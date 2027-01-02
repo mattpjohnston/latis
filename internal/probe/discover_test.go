@@ -686,3 +686,29 @@ http {
 		t.Fatal("Discover hung on non-regular FIFO file instead of skipping it before open")
 	}
 }
+
+func TestDiscoverThroughSymlinkRoot(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	realRoot := filepath.Join(parent, "real-repo")
+	writeDiscoverFixture(t, realRoot, "nginx/edge.conf", `
+http {
+  server {
+    listen 443 ssl;
+    server_name symlink-edge.example.com;
+  }
+}
+`)
+	linkRoot := filepath.Join(parent, "current-link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", linkRoot, realRoot, err)
+	}
+
+	got, err := probe.Discover(linkRoot)
+	if err != nil {
+		t.Fatalf("Discover through symlink root failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Target.String() != "tls://symlink-edge.example.com:443" {
+		t.Fatalf("expected 1 discovered target through symlink root, got %+v", got)
+	}
+}

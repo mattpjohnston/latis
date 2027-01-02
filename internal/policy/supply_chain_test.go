@@ -59,7 +59,7 @@ func TestSupplyChainPolicyScope(t *testing.T) {
 		t.Errorf("combined scope = %q", got)
 	}
 	pol.Pack = model.PackAll
-	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v4" {
+	if got := pol.AuditScopeKey(); got != "nsa-hybrid-2026+all-v5" {
 		t.Errorf("all scope = %q", got)
 	}
 }

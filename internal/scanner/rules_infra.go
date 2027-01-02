@@ -13,6 +13,7 @@ import (
 
 var (
 	reGoModVer      = regexp.MustCompile(`(?m)^go\s+(\d+)\.(\d+)(?:\.(\d+))?`)
+	reGoModDefault  = regexp.MustCompile(`^default=go(\d+)\.(\d+)(?:\.\d+)?$`)
 	reDockerGo      = regexp.MustCompile(`(?i)\bgolang:(\d+)\.(\d+)`)
 	reDockerAlpine  = regexp.MustCompile(`(?i)\balpine:(\d+)\.(\d+)`)
 	reDockerOpenSSL = regexp.MustCompile(`(?i)\bopenssl=(\d+)\.(\d+)`)
@@ -31,7 +32,45 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 
 	switch {
 	case base == "go.mod":
+		inGodebugBlock := false
+		var (
+			explicitState  goMLKEMSetting
+			explicitLine   int
+			explicitExempt bool
+			explicitNote   string
+			defaultTok     string
+			defaultLine    int
+			defaultExempt  bool
+			defaultNote    string
+		)
+		recordGoModGodebugTokens := func(tokens []string, lineNo int, exempt bool, exemptNote string) {
+			for _, tok := range tokens {
+				if unq, err := strconv.Unquote(tok); err == nil {
+					tok = unq
+				}
+				for _, part := range strings.Split(tok, ",") {
+					if eff := effectiveTLSMLKEMSetting(part); eff != goMLKEMUnset {
+						explicitState = eff
+						explicitLine = lineNo
+						explicitExempt = exempt
+						explicitNote = exemptNote
+					}
+					if maj, minVer, ok := parseGoDebugDefaultVersion(part); ok {
+						if maj == 1 && minVer < pol.MinGoMinor {
+							defaultTok = part
+							defaultLine = lineNo
+							defaultExempt = exempt
+							defaultNote = exemptNote
+						} else {
+							defaultTok = ""
+						}
+					}
+				}
+			}
+		}
 		for idx, line := range lines {
+			lineNo := idx + 1
+			exempt, exemptNote := hasInlineExemption(line)
 			if m := reGoModVer.FindStringSubmatch(line); m != nil {
 				maj, _ := strconv.Atoi(m[1])
 				minVer, _ := strconv.Atoi(m[2])
@@ -39,19 +78,142 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 					fp.Pins |= model.PinGoModPre124
 					fp.Findings = append(fp.Findings, model.Finding{
 						Fingerprint: policy.Fingerprint(policy.RuleDepFloor, relPath, fmt.Sprintf("go-%d.%d", maj, minVer)),
-						RuleID:      policy.RuleDepFloor, File: relPath, Line: idx + 1,
+						RuleID:      policy.RuleDepFloor, File: relPath, Line: lineNo,
 						Message:     fmt.Sprintf("Go %d.%d predates Go 1.%d default X25519MLKEM768 TLS support", maj, minVer, pol.MinGoMinor),
 						Remediation: fmt.Sprintf("Upgrade `go.mod` to `go 1.%d` or newer (Go 1.26+ adds SecP384r1MLKEM1024).", pol.MinGoMinor),
 						Severity:    model.SeverityWarning, Posture: model.PostureQuantumVulnerable, IsTest: isTest,
 					})
 				}
 			}
+			code := line
+			if cIdx := strings.Index(code, "//"); cIdx >= 0 {
+				code = code[:cIdx]
+			}
+			code = strings.TrimSpace(code)
+			if code == "" {
+				continue
+			}
+			if inGodebugBlock {
+				if closeIdx := strings.Index(code, ")"); closeIdx >= 0 {
+					inGodebugBlock = false
+					before := strings.TrimSpace(code[:closeIdx])
+					if before != "" {
+						recordGoModGodebugTokens(strings.Fields(before), lineNo, exempt, exemptNote)
+					}
+					continue
+				}
+				recordGoModGodebugTokens(strings.Fields(code), lineNo, exempt, exemptNote)
+				continue
+			}
+			fields := strings.Fields(code)
+			if len(fields) == 0 || fields[0] != "godebug" {
+				continue
+			}
+			rest := strings.TrimSpace(code[len("godebug"):])
+			if strings.HasPrefix(rest, "(") {
+				inner := rest[1:]
+				if closeIdx := strings.Index(inner, ")"); closeIdx >= 0 {
+					recordGoModGodebugTokens(strings.Fields(inner[:closeIdx]), lineNo, exempt, exemptNote)
+				} else {
+					inGodebugBlock = true
+					recordGoModGodebugTokens(strings.Fields(inner), lineNo, exempt, exemptNote)
+				}
+				continue
+			}
+			recordGoModGodebugTokens(strings.Fields(rest), lineNo, exempt, exemptNote)
+		}
+		// In Go, explicit godebug settings override default=go1.x regardless of order.
+		if explicitState.disables() {
+			fp.TLS.HasClassicalOnlyKEX = true
+			msg := "go.mod godebug directive disables Go's post-quantum X25519MLKEM768 key exchange (`tlsmlkem=0`)"
+			if explicitState == goMLKEMBisectConditional {
+				msg = "go.mod godebug directive sets a stack-dependent `tlsmlkem=0` bisect pattern, conditionally disabling Go's post-quantum X25519MLKEM768 key exchange"
+			}
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "gomod-godebug-tlsmlkem0"),
+				RuleID:      policy.RuleTLSKEX, File: relPath, Line: explicitLine,
+				Message:     msg,
+				Remediation: "Remove `tlsmlkem=0` from `go.mod` `godebug` directives unless tied to a time-bounded waiver.",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: explicitExempt, ExemptNote: explicitNote, IsTest: isTest,
+			})
+		} else if explicitState == goMLKEMUnset && defaultTok != "" {
+			fp.TLS.HasClassicalOnlyKEX = true
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "gomod-godebug-"+defaultTok),
+				RuleID:      policy.RuleTLSKEX, File: relPath, Line: defaultLine,
+				Message:     fmt.Sprintf("go.mod `godebug %s` reverts Go TLS defaults to pre-1.%d behavior (disables default X25519MLKEM768)", defaultTok, pol.MinGoMinor),
+				Remediation: fmt.Sprintf("Remove `godebug %s` or raise it to `default=go1.%d` or newer.", defaultTok, pol.MinGoMinor),
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: defaultExempt, ExemptNote: defaultNote, IsTest: isTest,
+			})
 		}
 
 	case strings.HasPrefix(base, "dockerfile"):
+		var (
+			stageState  goMLKEMSetting
+			stageLine   int
+			stageExempt bool
+			stageNote   string
+		)
+		flushDockerStageGoDebug := func() {
+			if !stageState.disables() {
+				return
+			}
+			fp.TLS.HasClassicalOnlyKEX = true
+			msg := "Dockerfile ENV sets GODEBUG with `tlsmlkem=0`, disabling Go's post-quantum X25519MLKEM768 key exchange"
+			if stageState == goMLKEMBisectConditional {
+				msg = "Dockerfile ENV sets GODEBUG with a stack-dependent `tlsmlkem=0` bisect pattern, conditionally disabling Go's post-quantum X25519MLKEM768 key exchange"
+			}
+			fp.Findings = append(fp.Findings, model.Finding{
+				Fingerprint: policy.Fingerprint(policy.RuleTLSKEX, relPath, "docker-godebug-tlsmlkem0"),
+				RuleID:      policy.RuleTLSKEX, File: relPath, Line: stageLine,
+				Message:     msg,
+				Remediation: "Remove `tlsmlkem=0` from Dockerfile `ENV GODEBUG` unless tied to a time-bounded waiver.",
+				Severity:    model.SeverityError, Posture: model.PostureQuantumVulnerable,
+				Exempted: stageExempt, ExemptNote: stageNote, IsTest: isTest,
+			})
+			stageState = goMLKEMUnset
+			stageLine = 0
+			stageExempt = false
+			stageNote = ""
+		}
+		escapeChar, instructions := parseDockerfileLogicalInstructions(lines)
+		for _, inst := range instructions {
+			trimmed := strings.TrimSpace(inst.text)
+			keyword, rest, hasRest := cutDockerfileKeyword(trimmed)
+			switch {
+			case strings.EqualFold(keyword, "FROM"):
+				flushDockerStageGoDebug()
+			case strings.EqualFold(keyword, "ENV") && hasRest:
+				for _, val := range dockerfileEnvGODEBUGValues(rest, escapeChar) {
+					eff := effectiveTLSMLKEMSetting(val)
+					switch {
+					case eff.disables():
+						stageState = eff
+						stageLine = inst.startLine
+						stageExempt = inst.exempt
+						stageNote = inst.exemptNote
+					case eff == goMLKEMEnabled:
+						stageState = goMLKEMEnabled
+						stageLine = 0
+						stageExempt = false
+						stageNote = ""
+					case !strings.Contains(val, "$GODEBUG") && !strings.Contains(val, "${GODEBUG}"):
+						stageState = goMLKEMUnset
+						stageLine = 0
+						stageExempt = false
+						stageNote = ""
+					}
+				}
+			}
+		}
+		flushDockerStageGoDebug()
+
 		for idx, line := range lines {
 			lineNo := idx + 1
-			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "#") {
 				continue
 			}
 			exempt, exemptNote := hasInlineExemption(line)
@@ -207,4 +369,190 @@ func scanRuntimeManifest(relPath string, lines []string, pol policy.Policy, fp *
 			}
 		}
 	}
+}
+
+type dockerfileInstruction struct {
+	startLine  int
+	text       string
+	exempt     bool
+	exemptNote string
+}
+
+// parseDockerfileLogicalInstructions joins BuildKit-style line continuations
+// (trailing escape character followed by optional spaces/tabs, skipping
+// intermediate blank and comment lines) while preserving inner argument
+// whitespace and the starting physical line number of each instruction.
+func parseDockerfileLogicalInstructions(lines []string) (byte, []dockerfileInstruction) {
+	escapeChar := byte('\\')
+	inDirectives := true
+	sawEscapeDirective := false
+
+	var instructions []dockerfileInstruction
+	var cur strings.Builder
+	inCont := false
+	startLine := 0
+	exempt := false
+	exemptNote := ""
+
+	stripContinuation := func(raw string) (string, bool) {
+		end := len(raw)
+		for end > 0 && (raw[end-1] == ' ' || raw[end-1] == '\t') {
+			end--
+		}
+		if end > 0 && raw[end-1] == escapeChar {
+			return raw[:end-1], true
+		}
+		return raw, false
+	}
+
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		instructions = append(instructions, dockerfileInstruction{
+			startLine:  startLine,
+			text:       cur.String(),
+			exempt:     exempt,
+			exemptNote: exemptNote,
+		})
+		cur.Reset()
+		inCont = false
+		startLine = 0
+		exempt = false
+		exemptNote = ""
+	}
+
+	for idx, rawLine := range lines {
+		lineNo := idx + 1
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+
+		if inDirectives {
+			if strings.HasPrefix(trimmed, "#") {
+				body := strings.TrimSpace(trimmed[1:])
+				if k, v, ok := strings.Cut(body, "="); ok {
+					key := strings.TrimSpace(k)
+					switch {
+					case strings.EqualFold(key, "escape"):
+						v = strings.TrimSpace(v)
+						if !sawEscapeDirective && (v == `\` || v == "`") {
+							escapeChar = v[0]
+							sawEscapeDirective = true
+						}
+						continue
+					case strings.EqualFold(key, "syntax"), strings.EqualFold(key, "check"):
+						continue
+					}
+				}
+			}
+			inDirectives = false
+		}
+
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			if inCont {
+				if ex, note := hasInlineExemption(line); ex && !exempt {
+					exempt = true
+					exemptNote = note
+				}
+			}
+			continue
+		}
+
+		if ex, note := hasInlineExemption(line); ex && !exempt {
+			exempt = true
+			exemptNote = note
+		}
+		frag, continues := stripContinuation(line)
+		if !inCont {
+			startLine = lineNo
+			cur.WriteString(strings.TrimLeft(frag, " \t"))
+		} else {
+			cur.WriteString(frag)
+		}
+		if continues {
+			inCont = true
+			continue
+		}
+		flush()
+	}
+	flush()
+	return escapeChar, instructions
+}
+
+func cutDockerfileKeyword(s string) (keyword, rest string, hasRest bool) {
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, "", false
+	}
+	rest = strings.TrimLeft(s[i:], " \t")
+	return s[:i], rest, rest != ""
+}
+
+func dockerfileEnvGODEBUGValues(body string, escapeChar byte) []string {
+	firstTok, afterFirst, hasAfter := cutDockerfileKeyword(body)
+	if firstTok == "" {
+		return nil
+	}
+	if !strings.Contains(firstTok, "=") {
+		if firstTok == "GODEBUG" && hasAfter {
+			return []string{afterFirst}
+		}
+		return nil
+	}
+	tokens := splitDockerfileEnvTokens(body, escapeChar)
+	var vals []string
+	for _, tok := range tokens {
+		k, v, ok := strings.Cut(tok, "=")
+		if ok && k == "GODEBUG" {
+			vals = append(vals, v)
+		}
+	}
+	return vals
+}
+
+func splitDockerfileEnvTokens(s string, escapeChar byte) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == escapeChar && quote == '"' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			inTok = true
+		case ' ', '\t':
+			if inTok {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			if c == escapeChar && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+				inTok = true
+				continue
+			}
+			cur.WriteByte(c)
+			inTok = true
+		}
+	}
+	if inTok {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
