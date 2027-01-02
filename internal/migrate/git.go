@@ -29,9 +29,36 @@ func runGitWithEnv(ctx context.Context, repoRoot string, extraEnv []string, args
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return "", gitutil.FormatHelperError(gitOpLabel(args), err, string(out), gitReadOnlyHint(args))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func gitOpLabel(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-c" || arg == "--config-env" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if (arg == "worktree" || arg == "remote") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			return "git " + arg + " " + args[i+1]
+		}
+		return "git " + arg
+	}
+	return "git"
+}
+
+func gitReadOnlyHint(args []string) string {
+	switch gitOpLabel(args) {
+	case "git push", "git commit", "git add", "git checkout", "git reset", "git branch", "git worktree add", "git worktree remove":
+		return "git status"
+	default:
+		return ""
+	}
 }
 
 func gitCommitDateEnv(getenv func(string) string) []string {
@@ -65,7 +92,7 @@ func runGitStdout(ctx context.Context, repoRoot string, args ...string) (string,
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return strings.TrimSpace(stdout.String()), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return "", gitutil.FormatHelperError(gitOpLabel(args), err, stderr.String(), gitReadOnlyHint(args))
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
@@ -165,7 +192,7 @@ func gitHashObjectBytes(ctx context.Context, repoRoot string, data []byte) (stri
 	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git hash-object: %w (%s)", err, strings.TrimSpace(string(out)))
+		return "", gitutil.FormatHelperError("git hash-object", err, string(out), "")
 	}
 	return strings.TrimSpace(string(out)), nil
 }

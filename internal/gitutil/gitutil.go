@@ -213,13 +213,13 @@ func LookupRef(ctx context.Context, repoRoot, ref string) (sha string, exists bo
 		return "", false, ctxErr
 	}
 	if existsErr == nil {
-		return "", true, fmt.Errorf("lookup git ref %s: ref exists but hash lookup failed: %w (%s)", ref, cmdErr, strings.TrimSpace(stderr.String()))
+		return "", true, FormatHelperError(fmt.Sprintf("lookup git ref %s: ref exists but hash lookup failed", ref), cmdErr, stderr.String(), "")
 	}
 	var exitErr *exec.ExitError
 	if errors.As(existsErr, &exitErr) && exitErr.ExitCode() == 2 {
 		return "", false, nil
 	}
-	return "", false, fmt.Errorf("lookup git ref %s: %w (%s)", ref, existsErr, strings.TrimSpace(string(existsOut)))
+	return "", false, FormatHelperError(fmt.Sprintf("lookup git ref %s", ref), existsErr, string(existsOut), "")
 }
 
 // VerifyWorktreeRoot verifies that dir is an existing directory equal to the canonical
@@ -294,11 +294,7 @@ func VerifyRepoRoot(ctx context.Context, dir string) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			return fmt.Errorf("repository path %q is not a git repository: %w (%s)", dir, err, detail)
-		}
-		return fmt.Errorf("repository path %q is not a git repository: %w", dir, err)
+		return FormatHelperError(fmt.Sprintf("repository path %q is not a git repository", dir), err, stderr.String(), "")
 	}
 	normOut := strings.ReplaceAll(stdout.String(), "\r\n", "\n")
 	normOut = strings.TrimSuffix(normOut, "\n")

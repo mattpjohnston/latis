@@ -2663,6 +2663,10 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 		"    echo \"fatal: failed to read '/repo/.git/worktrees/other/commondir': No such file or directory\" >&2\n" +
 		"    exit 128\n" +
 		"  fi\n" +
+		"  if [ \"$n\" -eq 1 ] && [ \"$mode\" = \"undefined_err\" ]; then\n" +
+		"    echo \"failed to read .git/worktrees/x/commondir: Undefined error: 0\" >&2\n" +
+		"    exit 128\n" +
+		"  fi\n" +
 		"  if [ \"$n\" -eq 1 ] && [ \"$mode\" = \"mkdir_race\" ]; then\n" +
 		"    echo \"fatal: could not create directory of '.git/worktrees/checkout': No such file or directory\" >&2\n" +
 		"    exit 128\n" +
@@ -2685,6 +2689,7 @@ func TestVerifyReceiptRetriesTransientWorktreeCommonDirError(t *testing.T) {
 		mode string
 	}{
 		{"commondir_missing", "transient"},
+		{"commondir_undefined_err", "undefined_err"},
 		{"worktrees_mkdir_race", "mkdir_race"},
 	} {
 		if rmErr := os.Remove(countFile); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {

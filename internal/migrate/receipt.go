@@ -868,22 +868,9 @@ func verifyGitBindings(ctx context.Context, absRepo string, r *receipt.Receipt) 
 
 const worktreeAddRetryBackoff = 50 * time.Millisecond
 
-// isTransientWorktreeCommonDirError reports transient races inside .git/worktrees/
-// when concurrent processes add or remove worktrees (missing commondir or missing
-// .git/worktrees/ parent directory during mkdir).
-func isTransientWorktreeCommonDirError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "worktrees") &&
-		(strings.Contains(msg, "commondir") ||
-			(strings.Contains(msg, "could not create directory of") && strings.Contains(msg, "no such file or directory")))
-}
-
 func retryTransientWorktreeAdd(ctx context.Context, backoff time.Duration, addFn func() error, cleanupFn func()) error {
 	err := addFn()
-	if err == nil || !isTransientWorktreeCommonDirError(err) {
+	if err == nil || !errors.Is(err, gitutil.ErrWorktreeMetadataRace) {
 		return err
 	}
 	if cleanupFn != nil {

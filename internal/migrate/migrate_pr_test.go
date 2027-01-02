@@ -11,6 +11,7 @@ import (
 
 	"github.com/mattpjohnston/latis/internal/migrate"
 	"github.com/mattpjohnston/latis/internal/plan"
+	"github.com/mattpjohnston/latis/internal/testutil"
 )
 
 func TestMigrateOpenPRsOnlyOnVerifiedSteps(t *testing.T) {
@@ -325,4 +326,199 @@ func TestMigrateOpenPRsRejectsUnverifiedStackedBaseAncestry(t *testing.T) {
 	if strings.TrimSpace(originRefs) != "main" {
 		t.Fatalf("origin must contain only main (no unverified ancestry leaked), got:\n%s", originRefs)
 	}
+}
+
+func TestMigrateOpenPRsRedactsGHErrorCredentials(t *testing.T) {
+	t.Parallel()
+
+	apiKeySecret := "demoHeader123"
+	basicSecret := "demoBasic123"
+	urlKeySecret := "signed-url-012345"
+	pctKeySecret := "demoSigned123"
+	ghTokenSecret := "ghp" + "_SynthToken012345"
+	hookSecret := "demoPush123"
+	badURLSecret := "bad-url-secret-999"
+	secrets := []string{apiKeySecret, basicSecret, urlKeySecret, pctKeySecret, ghTokenSecret, hookSecret, badURLSecret}
+
+	failingScript := "#!/bin/sh\nprintf '%s\\n' " +
+		"'Post https://api.example.invalid/up?key=" + urlKeySecret + "&%6Bey=" + pctKeySecret + "&exp=1: connection refused' " +
+		"'gh: X-API-Key: " + apiKeySecret + "' 'gh: Authorization: Basic " + basicSecret + "' 'auth " + ghTokenSecret + "' >&2\nexit 1\n"
+	unknownScript := "#!/bin/sh\nprintf 'gh: X-API-Key: " + apiKeySecret + "\\nproxy rejected payload\\n' >&2\nexit 1\n"
+	badURLScript := "#!/bin/sh\necho 'not-a-url?%6Bey=" + badURLSecret + "'\n"
+
+	assertSanitized := func(t *testing.T, label, text, wantReason string) {
+		t.Helper()
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s leaked credential %q:\n%s", label, secret, text)
+			}
+		}
+		if wantReason != "" && !strings.Contains(text, wantReason) {
+			t.Errorf("%s lost expected reason %q:\n%s", label, wantReason, text)
+		}
+	}
+	newVulnRepo := func(t *testing.T) string {
+		t.Helper()
+		return initGitRepo(t, map[string]string{
+			"nginx/legacy.conf": "server {\n  ssl_protocols TLSv1.2;\n  ssl_ecdh_curve prime256v1;\n}\n",
+		})
+	}
+	fixNginxRunner := funcRunner{
+		name: "fix-ok",
+		fn: func(_ context.Context, req migrate.AgentRequest) (migrate.AgentResponse, error) {
+			writeRepoFile(t, req.RepoRoot, "nginx/legacy.conf", "server {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768;\n}\n")
+			return migrate.AgentResponse{Output: "fixed"}, nil
+		},
+	}
+
+	ghCases := []struct {
+		name, script, wantJSON, wantMD string
+		resume, installGateOnly        bool
+	}{
+		{"gh_pr_create_failure", failingScript, "connection refused", "connection refused", false, false},
+		{"gh_pr_list_resume_failure", failingScript, "connection refused", "connection refused", true, false},
+		{"install_gate_gh_pr_create_failure", failingScript, "", "connection refused", false, true},
+		{"unrecognized_gh_error", unknownScript, `gh pr create for w2-tls-proxy (pqc/w2-tls-proxy -\u003e main) failed: exit status 1 (helper output omitted because it can contain credentials; run \"gh auth status\" to inspect)`, `gh pr create for w2-tls-proxy (pqc/w2-tls-proxy -> main) failed: exit status 1 (helper output omitted because it can contain credentials; run "gh auth status" to inspect)`, false, false},
+		{"malformed_pr_url", badURLScript, "returned malformed PR URL", "returned malformed PR URL", false, false},
+	}
+	for _, tc := range ghCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := newVulnRepo(t)
+			installFakeGHScript(t, repo, tc.script)
+			reportFile := filepath.Join(t.TempDir(), "report.json")
+			opts := migrate.Options{
+				RepoRoot:        repo,
+				Policy:          defaultPolicy(t),
+				BaseBranch:      "main",
+				MaxRetries:      0,
+				Resume:          tc.resume,
+				InstallGate:     tc.installGateOnly,
+				InstallGateOnly: tc.installGateOnly,
+				OpenPRs:         true,
+				ReportPath:      reportFile,
+				Runner:          fixNginxRunner,
+			}
+			rep, err := migrate.Run(t.Context(), opts)
+			if tc.installGateOnly {
+				if err == nil {
+					t.Fatal("expected install-gate gh pr create failure, got nil")
+				}
+				assertSanitized(t, "install-gate error", err.Error(), tc.wantMD)
+				return
+			}
+			if err != nil {
+				t.Fatalf("migrate.Run: %v", err)
+			}
+			if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+				t.Fatalf("expected failed step with 0 PRs opened, got summary=%+v", rep.Summary)
+			}
+			rawJSON, err := os.ReadFile(reportFile)
+			if err != nil {
+				t.Fatalf("read JSON report: %v", err)
+			}
+			assertSanitized(t, tc.name+" JSON", string(rawJSON), tc.wantJSON)
+			assertSanitized(t, tc.name+" Markdown", migrate.RenderMarkdown(rep), tc.wantMD)
+		})
+	}
+
+	t.Run("local_git_push_hook_rejection_drops_remote_secret", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		bareOrigin := filepath.Join(t.TempDir(), "forbidden.git")
+		mustGit(t, t.TempDir(), "init", "--bare", bareOrigin)
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		hookScript := "#!/bin/sh\necho 'X-API-Key: " + hookSecret + "' >&2\necho 'docs/pypi-publishing-guide.md requires approval' >&2\nexit 1\n"
+		if err := testutil.WriteExecutableFile(filepath.Join(bareOrigin, "hooks", "pre-receive"), []byte(hookScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		installFakeGH(t, repo)
+		reportFile := filepath.Join(t.TempDir(), "hook-report.json")
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			ReportPath: reportFile,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(hook): %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected failed step on hook rejection, got summary=%+v", rep.Summary)
+		}
+		rawJSON, err := os.ReadFile(reportFile)
+		if err != nil {
+			t.Fatalf("read hook JSON report: %v", err)
+		}
+		assertSanitized(t, "hook JSON", string(rawJSON), "blocked by a hook or branch rule")
+		assertSanitized(t, "hook Markdown", migrate.RenderMarkdown(rep), "blocked by a hook or branch rule")
+		if strings.Contains(string(rawJSON), "no permission") {
+			t.Fatalf("forbidden.git remote path misclassified hook rejection as no permission:\n%s", string(rawJSON))
+		}
+	})
+
+	t.Run("local_ref_lock_conflict", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		// Branch "pqc" conflicts with creating worktree branch "pqc/w2-tls-proxy".
+		mustGit(t, repo, "branch", "pqc")
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(ref lock): %v", err)
+		}
+		if !rep.HasFailures() {
+			t.Fatal("expected failed step on local ref lock conflict")
+		}
+		md := migrate.RenderMarkdown(rep)
+		if !strings.Contains(md, "ref lock conflict") || strings.Contains(md, "rejected as not up to date") {
+			t.Fatalf("unexpected ref lock diagnosis:\n%s", md)
+		}
+	})
+
+	t.Run("remote_ref_lock_conflict", func(t *testing.T) {
+		t.Parallel()
+		repo := newVulnRepo(t)
+		bareOrigin := filepath.Join(t.TempDir(), "origin.git")
+		mustGit(t, t.TempDir(), "init", "--bare", bareOrigin)
+		mustGit(t, repo, "remote", "add", "origin", bareOrigin)
+		mustGit(t, repo, "push", "-u", "origin", "main")
+		mustGit(t, repo, "push", "origin", "HEAD:refs/heads/pqc")
+		installFakeGH(t, repo)
+		reportFile := filepath.Join(t.TempDir(), "remote-ref-lock.json")
+		rep, err := migrate.Run(t.Context(), migrate.Options{
+			RepoRoot:   repo,
+			Policy:     defaultPolicy(t),
+			BaseBranch: "main",
+			MaxRetries: 0,
+			OpenPRs:    true,
+			ReportPath: reportFile,
+			Runner:     fixNginxRunner,
+		})
+		if err != nil {
+			t.Fatalf("migrate.Run(remote ref lock): %v", err)
+		}
+		if !rep.HasFailures() || rep.Summary.PRsOpened != 0 {
+			t.Fatalf("expected failed step on remote ref lock conflict, got summary=%+v", rep.Summary)
+		}
+		rawJSON, err := os.ReadFile(reportFile)
+		if err != nil {
+			t.Fatalf("read remote ref lock JSON report: %v", err)
+		}
+		md := migrate.RenderMarkdown(rep)
+		for label, text := range map[string]string{"JSON": string(rawJSON), "Markdown": md} {
+			if !strings.Contains(text, "ref lock conflict") || strings.Contains(text, "blocked by a hook or branch rule") {
+				t.Fatalf("unexpected remote ref lock diagnosis in %s:\n%s", label, text)
+			}
+		}
+	})
 }

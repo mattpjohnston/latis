@@ -1,13 +1,11 @@
 package migrate
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
-	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/mattpjohnston/latis/internal/gitutil"
@@ -157,7 +155,7 @@ func openPullRequest(
 	title := fmt.Sprintf("%s(wave-%d): %s", titlePrefix, step.Wave, step.Title)
 	url, err := runGHPRCreate(ctx, repoRoot, originURL, step.BaseBranch, step.Branch, title, body.String(), step.ID)
 	if err != nil {
-		if isGHPRAlreadyExistsError(err) {
+		if errors.Is(err, gitutil.ErrPRAlreadyExists) {
 			if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
 				return existingURL, pushedSHA, true, nil
 			}
@@ -298,7 +296,7 @@ func openGatePullRequest(
 	body := fmt.Sprintf("Installs the Latis PR downgrade gate via `latis init`.\n\nFiles:\n- %s\n", strings.Join(files, "\n- "))
 	url, err := runGHPRCreate(ctx, repoRoot, originURL, baseBranch, gateBranch, title, body, gateBranch)
 	if err != nil {
-		if isGHPRAlreadyExistsError(err) {
+		if errors.Is(err, gitutil.ErrPRAlreadyExists) {
 			if existingURL := strings.TrimSpace(existing.PRURL); existingURL != "" {
 				return existingURL, pushedSHA, true, nil
 			}
@@ -313,14 +311,6 @@ func openGatePullRequest(
 	return url, pushedSHA, false, nil
 }
 
-func isGHPRAlreadyExistsError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "pull request") && strings.Contains(msg, "already exists")
-}
-
 func runGHPRCreate(ctx context.Context, repoRoot, originURL, base, head, title, body, label string) (string, error) {
 	args := []string{"pr", "create"}
 	if repoSpec := gitutil.GHRepoSpecifier(originURL); repoSpec != "" {
@@ -332,26 +322,20 @@ func runGHPRCreate(ctx context.Context, repoRoot, originURL, base, head, title, 
 		"--title", title,
 		"--body", body,
 	)
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.Dir = repoRoot
-	cmd.Env = gitutil.CleanGHEnv(os.Environ())
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errDetail := strings.TrimSpace(stderr.String())
-		if errDetail == "" {
-			errDetail = strings.TrimSpace(stdout.String())
+	stdout, err := gitutil.RunGH(ctx, repoRoot, args...)
+	if err != nil {
+		if label == head {
+			return "", fmt.Errorf("gh pr create for %s -> %s failed: %w", head, base, err)
 		}
-		return "", fmt.Errorf("gh pr create for %s failed: %w (%s)", label, err, errDetail)
+		return "", fmt.Errorf("gh pr create for %s (%s -> %s) failed: %w", label, head, base, err)
 	}
-	prURL := strings.TrimSpace(stdout.String())
+	prURL := strings.TrimSpace(string(stdout))
 	if prURL == "" || strings.ContainsAny(prURL, " \t\r\n") {
-		return "", fmt.Errorf("gh pr create for %s returned invalid PR URL %q", label, prURL)
+		return "", fmt.Errorf("gh pr create for %s returned invalid PR URL", label)
 	}
 	parsed, parseErr := url.Parse(prURL)
 	if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", fmt.Errorf("gh pr create for %s returned malformed PR URL %q", label, prURL)
+		return "", fmt.Errorf("gh pr create for %s returned malformed PR URL", label)
 	}
 	return prURL, nil
 }
@@ -371,26 +355,17 @@ func findExistingOpenGHPR(ctx context.Context, repoRoot, originURL, base, head, 
 		"--json", "url,isCrossRepository,headRefOid",
 		"--limit", "20",
 	)
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.Dir = repoRoot
-	cmd.Env = gitutil.CleanGHEnv(os.Environ())
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errDetail := strings.TrimSpace(stderr.String())
-		if errDetail == "" {
-			errDetail = strings.TrimSpace(stdout.String())
-		}
-		return "", fmt.Errorf("gh pr list for %s -> %s failed: %w (%s)", head, base, err, errDetail)
+	stdout, err := gitutil.RunGH(ctx, repoRoot, args...)
+	if err != nil {
+		return "", fmt.Errorf("gh pr list for %s -> %s failed: %w", head, base, err)
 	}
 	var entries []struct {
 		URL               string `json:"url"`
 		IsCrossRepository bool   `json:"isCrossRepository"`
 		HeadRefOid        string `json:"headRefOid"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil {
-		return "", fmt.Errorf("parse gh pr list output for %s -> %s: %w", head, base, err)
+	if err := json.Unmarshal(stdout, &entries); err != nil {
+		return "", fmt.Errorf("gh pr list for %s -> %s returned invalid JSON", head, base)
 	}
 	for _, entry := range entries {
 		// Never adopt a fork PR or a PR pointing at a different commit SHA.
@@ -400,7 +375,7 @@ func findExistingOpenGHPR(ctx context.Context, repoRoot, originURL, base, head, 
 		prURL := strings.TrimSpace(entry.URL)
 		parsed, parseErr := url.Parse(prURL)
 		if parseErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return "", fmt.Errorf("gh pr list for %s -> %s returned malformed PR URL %q", head, base, prURL)
+			return "", fmt.Errorf("gh pr list for %s -> %s returned malformed PR URL", head, base)
 		}
 		return prURL, nil
 	}
